@@ -2617,6 +2617,9 @@ mod tests {
                 }
             }
         }
+        // 没有可用编码器：目录已建但没内容，立即撤掉，别在 /tmp 留空壳
+        // （残留堆积会吃满 tmpfs 配额，进而让整个会话的外部命令全部失败）。
+        let _ = std::fs::remove_dir_all(&dir);
         None
     }
 
@@ -2651,6 +2654,9 @@ mod tests {
             Err(e) => panic!("注入 DMA-BUF 失败后仍应回退成功，实际报错: {e}"),
         }
         let _ = std::fs::remove_file(&video);
+        if let Some(dir) = video.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     #[test]
@@ -2676,6 +2682,9 @@ mod tests {
             Err(e) => panic!("NV12 路径不应受 DMA-BUF 钩子影响: {e}"),
         }
         let _ = std::fs::remove_file(&video);
+        if let Some(dir) = video.parent() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 
     /// 硬解候选（测试用固定表，不依赖本机插件）。

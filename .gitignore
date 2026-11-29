@@ -1,25 +1,41 @@
-# Cargo / Rust build artifacts
-/target/
-/apps/liuguang-gui/target/
-
-# Packaging build outputs
-/.rpm-vendor/
-/.rpmbuild/
-/packaging/arch/src/
-/packaging/arch/pkg/
-/packaging/arch/gui/src/
-/packaging/arch/gui/pkg/
-/dist/
-*.pkg.tar.zst
-*.pkg.tar.xz
-*.rpm
-
-# Python bytecode & editor swap files
-__pycache__/
-*.pyc
+/target
+# GUI crate 不在 workspace 里，单独 cargo build 会自己建 target/
+/apps/liuguang-gui/target
 *.swp
 *.log
+.cargo-home/
+.e2e/
+视频/
+.audit/
+# 团队运行时状态（不是交付物）
+.agent-teams/
 
-# Nix
+# t60：npm 包的构建产物（由 scripts/npm-pack.sh 生成，不入库）
+/vendor/
+/BUILD-INFO
+/liuguang-*.tgz
+
+# RPM 打包产物（源码包用 vendored crates；体积大、可重建）
+/.rpm-vendor/
+/.rpmbuild/
+.work/
+dist/
+
+# Arch 打包（makepkg）产物：源码就是工作树，构建目录与包体都可重建
+packaging/arch/src/
+packaging/arch/pkg/
+packaging/arch/gui/src/
+packaging/arch/gui/pkg/
+*.pkg.tar.zst
+*.pkg.tar.xz
+
+# Python 缓存
+__pycache__/
+*.pyc
+
+# Clean open-source export directory
+/liuguang-oss/
+
+# Nix build results
 result
 result-*

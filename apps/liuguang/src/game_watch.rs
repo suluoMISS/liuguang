@@ -23,6 +23,7 @@
 //! 启动器/过图/短时切出不会让壁纸反复启停。
 
 use std::path::Path;
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// 采样间隔（单次扫 `/proc` 不主动读 `environ` 时仅微秒～毫秒级）。
@@ -33,6 +34,10 @@ pub const CONFIRM_SAMPLES: u8 = 2;
 
 /// 连续未命中多少次才判定「游戏结束」。
 pub const ABSENT_SAMPLES: u8 = 4;
+
+/// 后台扫描的兜底超时：真机上扫一遍 `/proc` 只要几毫秒，扫这么久还没回来
+/// 说明进程卡住了，直接放弃这一轮（下一轮重新派）。
+const SCAN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Steam 运行时（`steamrt64/pv-runtime`）的容器辅助进程：只要 Steam 客户端开着
 /// 就一直在跑，与「有没有游戏」无关。
@@ -779,6 +784,15 @@ pub enum Action {
 pub struct Controller {
     detector: Option<Detector>,
     last_scan: Option<Instant>,
+    /// 常驻扫描线程的请求通道：`/proc` 扫描在真机上要 8–12ms（进程多时更久），
+    /// **绝不能放在主线程**——它会把每一次 `wl_surface.frame` 回调的派发推迟
+    /// 一个扫描耗时，表现为壁纸每 2 秒掉一次节拍（真机实测 gap 33ms → 45ms）。
+    ///
+    /// 线程在第一次需要扫描时惰性启动，之后常驻复用；`Drop` 时丢掉发送端，
+    /// 线程收完当前一轮就自然退出，不会留下悬挂线程。
+    scan_req: Option<mpsc::Sender<Detector>>,
+    scan_rx: Option<mpsc::Receiver<Vec<Hit>>>,
+    scan_started: Option<Instant>,
     hits: Vec<Hit>,
     streak: u8,
     misses: u8,
@@ -792,6 +806,9 @@ impl Controller {
         Self {
             detector: enabled.then(|| Detector::new(extra, ignore)),
             last_scan: None,
+            scan_req: None,
+            scan_rx: None,
+            scan_started: None,
             hits: Vec::new(),
             streak: 0,
             misses: 0,
@@ -815,6 +832,9 @@ impl Controller {
         if !enabled {
             self.detector = None;
             self.last_scan = None;
+            self.scan_req = None;
+            self.scan_rx = None;
+            self.scan_started = None;
             self.hits.clear();
             self.streak = 0;
             self.misses = 0;
@@ -841,17 +861,72 @@ impl Controller {
         if cfg!(test) {
             return Action::Unchanged;
         }
-        let Some(detector) = &self.detector else {
+        if self.detector.is_none() {
             return Action::Unchanged;
-        };
+        }
+        // 上一轮的后台扫描回来了吗？回来就消费结果并更新滞回状态。
+        if let Some(rx) = &self.scan_rx {
+            match rx.try_recv() {
+                Ok(hits) => {
+                    self.scan_rx = None;
+                    self.scan_started = None;
+                    return self.apply_hits(hits);
+                }
+                Err(mpsc::TryRecvError::Empty) => {
+                    if self.scan_started.is_some_and(|started| {
+                        now.saturating_duration_since(started) > SCAN_TIMEOUT
+                    }) {
+                        self.scan_rx = None;
+                        self.scan_started = None;
+                    }
+                    return Action::Unchanged;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.scan_rx = None;
+                    self.scan_started = None;
+                }
+            }
+        }
         if let Some(last) = self.last_scan {
             if now.duration_since(last) < SAMPLE_INTERVAL {
                 return Action::Unchanged;
             }
         }
         self.last_scan = Some(now);
-        let hits = detector.scan();
-        self.apply_hits(hits)
+        let Some(detector) = self.detector.clone() else {
+            return Action::Unchanged;
+        };
+        let Some(req) = self.ensure_scanner() else {
+            return Action::Unchanged;
+        };
+        if req.send(detector).is_ok() {
+            self.scan_started = Some(now);
+        }
+        Action::Unchanged
+    }
+
+    /// 惰性启动常驻扫描线程，返回请求发送端。
+    fn ensure_scanner(&mut self) -> Option<&mpsc::Sender<Detector>> {
+        if self.scan_req.is_some() {
+            return self.scan_req.as_ref();
+        }
+        let (req_tx, req_rx) = mpsc::channel::<Detector>();
+        let (res_tx, res_rx) = mpsc::channel::<Vec<Hit>>();
+        let spawned = std::thread::Builder::new()
+            .name("liuguang-game-scan".to_owned())
+            .spawn(move || {
+                while let Ok(detector) = req_rx.recv() {
+                    if res_tx.send(detector.scan()).is_err() {
+                        break;
+                    }
+                }
+            });
+        if spawned.is_err() {
+            return None;
+        }
+        self.scan_req = Some(req_tx);
+        self.scan_rx = Some(res_rx);
+        self.scan_req.as_ref()
     }
 
     /// 喂一次扫描结果（单测直接调它验证滞回）。

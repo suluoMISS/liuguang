@@ -172,6 +172,23 @@ pub struct DisplayConfig {
     pub device: String,
     /// 模式选择字符串，见 [`ModeSelection`]。
     pub mode: String,
+    /// 按内容帧率匹配输出刷新率。
+    ///
+    /// 默认开启，但**只在合成器提供控制协议时生效**（当前是 Denial 的
+    /// `outputs.get` / `outputs.apply`），其它合成器上是空操作：
+    ///
+    /// - 30/60 fps 的内容会被切到 60 Hz（每帧恰好 2 个 / 1 个刷新周期，画面完全均匀）；
+    /// - 只有整数倍无法满足时（例如 120 fps 在 60/165 Hz 两档面板上）才退回
+    ///   "最接近整数倍"的一档；
+    /// - 切换只在换壁纸时发生一次，静态壁纸恢复该输出的最高刷新率。
+    ///
+    /// 这是 165 Hz 面板上"动态壁纸看起来一顿一顿"的直接解法：合成器每个 vblank
+    /// 都合成一次时，30 fps 在 165 Hz 上只能交替保持 5 / 6 个刷新周期。
+    ///
+    /// **默认关闭**：切换输出模式会让屏幕黑一下（Denial 实测 0.4–1.8 秒），还会
+    /// 打断正在进行的 DMA-BUF 导入；在乎"切壁纸要立刻看到画面"的用户不应默认
+    /// 打开。打开后建议配合"静态恢复最高档"一起使用。
+    pub match_content_refresh: bool,
     /// 是否等待垂直同步再提交。
     ///
     /// **实现状态（2026-10-28 更正）**：
@@ -190,6 +207,7 @@ impl Default for DisplayConfig {
             backend: DisplayBackendKind::Auto,
             device: "auto".to_string(),
             mode: "preferred".to_string(),
+            match_content_refresh: false,
             vsync: true,
         }
     }
@@ -236,18 +254,36 @@ pub struct MediaConfig {
     /// **实现状态：未生效** —— 解码器由元素可用性 + VA 能力探测决定，
     /// 该字段当前不参与选择。
     pub preferred_decoder: String,
-    /// 每输出视频帧率上限。
+    /// 每输出视频帧率上限。`0`（默认）= **跟随源帧率**，且不超过输出刷新率。
     ///
     /// **实现状态：生效**（`VideoOptions::fps_limit`）。
     ///
-    /// 建议与面板刷新率一致（60Hz 面板 ⇒ 60）。设得比源帧率低会触发跳帧，
-    /// 而解码器仍按**源帧率**解码 ⇒ 白费 CPU（真机实测：4K60 源 + 上限 30 ⇒ 82%）。
+    /// `0` 的含义是"完整播放"：30/60/120fps 素材都按自己的帧率提交，不人为
+    /// 减半；上限只用来防止"面板显示不了那么快"（如 60Hz 面板播放 120fps
+    /// 素材）与 CPU 降载。设成 1..=240 的固定值则会**主动跳帧**——解码器仍按
+    /// 源帧率解码，所以用固定上限压帧率并不省 CPU（真机实测：4K60 源 + 上限
+    /// 30 ⇒ 82%），只该在明确想省电时使用。
     pub video_fps_limit: u32,
     /// 静音（首版忽略音频输出）。
     ///
     /// **实现状态：部分** —— 管线本就不输出音频，故 `mute = true` 天然满足；
     /// `mute = false`（要求放音）无法满足，见 [`Config::pending_implementation`]。
     pub mute: bool,
+    /// 是否把播放节奏对齐到**输出刷新率的整数分频**（默认 `false`）。
+    ///
+    /// **实现状态：生效**（`VideoPlayer::set_pace_rate`）。
+    ///
+    /// 起因：165 Hz 面板播 30 fps 内容时，每帧要占 5.5 个刷新周期，合成器只能
+    /// 交替停留 5/6 个周期（真机实测提交间隔 30.3 / 36.4 ms 两簇）——播放器一侧
+    /// 零丢帧、零延迟，慢摇镜头仍会一顿一顿。开启后把呈现压到刷新率的整数分频
+    /// （`165/6 = 27.5 fps`，即 0.917 倍速），每帧恒定 6 个周期，代价是整段慢
+    /// 8.3%（壁纸无音轨，速度不敏感）。
+    ///
+    /// 只在"放慢不超过 10%"时生效：`60 Hz + 30 fps`、`120 Hz + 60 fps` 这类本来
+    /// 就是整数倍的情形不做任何改变；`144 Hz + 60 fps` 需要提速才能整分频，也
+    /// 保持原速。每帧的换算在 [`VideoPlayer`] 内部按媒体时间轴缩放完成，不是
+    /// "延迟出队"的补丁，因此丢帧判据与 fps 上限语义不变。
+    pub refresh_matched_pacing: bool,
     /// 允许软件解码回退。
     ///
     /// **实现状态：生效**（与 `hardware_decode` 共同构成解码策略）。
@@ -304,11 +340,13 @@ impl Default for MediaConfig {
             preferred_decoder: "vaapi".to_string(),
             // **60**：面板就是 60Hz，设 60 ⇒ 60fps 源无需跳帧（1 拉 1 呈）。
             // 设 30 会让 60fps 源每两帧跳一次，而解码器仍按源帧率解码 ⇒ 白费 CPU。
-            video_fps_limit: 60,
+            video_fps_limit: 0,
             mute: true,
             software_decode_fallback: true,
             video_vaapi: "auto".to_string(),
             video_dmabuf_rgb: "auto".to_string(),
+            // 默认关：改变播放速度属于观感取向，交给用户显式开启。
+            refresh_matched_pacing: false,
             allowed_roots: Vec::new(),
             transcode: "auto".to_string(),
             transcode_max_width: 0,
@@ -855,12 +893,8 @@ impl Config {
     ///
     /// 设计理由：避免"写了配置却什么都没发生"的静默失效配置面；
     /// 既然当前不能全部实现，就必须让缺口可被程序读出，而不是只写在文档里。
-    pub const PENDING_IMPLEMENTATION_OPTIONS: &'static [&'static str] = &[
-        "display.vsync",
-        "media.mute",
-        "media.preferred_decoder",
-        "slideshow.enabled",
-    ];
+    pub const PENDING_IMPLEMENTATION_OPTIONS: &'static [&'static str] =
+        &["display.vsync", "media.mute", "media.preferred_decoder"];
 
     /// 从 TOML 文本解析（不做 I/O）。
     ///
@@ -950,7 +984,7 @@ impl Config {
     /// | `media.mute` | `mute = false` | 无音频输出，无法满足"放音" |
     /// | `media.preferred_decoder` | 取值非默认（非 `vaapi`） | 解码器选择不使用该字段 |
     /// | `performance.pause_when_display_off` | `= true`（默认） | ——（2026-10-20 已实现：熄屏即停拉帧） |
-    /// | `slideshow.enabled` | `= false` | 关闭轮换不生效（调度器照常排期） |
+    /// | `slideshow.enabled` | `= false` | ——（2026-11-29 已实现：目录轮换停止，播放列表照旧） |
     ///
     /// **曾经在这里、现在已实现的**（2026-10-20 接线，别再放回来）：
     /// `performance.preload_next`、`performance.max_cache_mb`（`PreloadCache` 已接入
@@ -973,9 +1007,6 @@ impl Config {
         if self.media.preferred_decoder != MediaConfig::default().preferred_decoder {
             out.push("media.preferred_decoder");
         }
-        if !self.slideshow.enabled {
-            out.push("slideshow.enabled");
-        }
         out
     }
 
@@ -996,10 +1027,13 @@ impl Config {
         self.display.mode_selection()?;
 
         // media
-        if self.media.video_fps_limit == 0 || self.media.video_fps_limit > 240 {
+        if self.media.video_fps_limit > 240 {
             return Err(ConfigError::invalid_field(
                 "media.video_fps_limit",
-                format!("应在 1..=240，实际: {}", self.media.video_fps_limit),
+                format!(
+                    "应在 0..=240（0 = 跟随源帧率），实际: {}",
+                    self.media.video_fps_limit
+                ),
             ));
         }
         if self.media.preferred_decoder.trim().is_empty() {
@@ -1278,7 +1312,7 @@ vsync = true
 [media]
 hardware_decode = "auto"
 preferred_decoder = "vaapi"
-video_fps_limit = 60
+video_fps_limit = 0
 mute = true
 software_decode_fallback = true
 
@@ -1435,7 +1469,7 @@ fallback_image = "/srv/wallpapers/fallback.png"
         let cases: &[(&str, &str)] = &[
             ("[display]\ndevice = \"card0\"", "display.device"),
             ("[display]\nmode = \"1920x\"", "display.mode"),
-            ("[media]\nvideo_fps_limit = 0", "media.video_fps_limit"),
+            ("[media]\nvideo_fps_limit = 241", "media.video_fps_limit"),
             ("[media]\nvideo_fps_limit = 300", "media.video_fps_limit"),
             (
                 "[performance]\nframe_queue_size = 99",
@@ -1651,7 +1685,8 @@ fallback_image = "/srv/wallpapers/fallback.png"
                 "{done} 已实现，仍被当作缺口上报"
             );
         }
-        // 默认值本身没有"要求放音"或"关闭轮换"，因此不该出现在列表里。
+        // 默认值本身没有"要求放音"，因此不该出现在列表里;
+        // 关闭轮换已在 2026-11-29 接线（不再是缺口）。
         assert!(!pending.contains(&"media.mute"));
         assert!(!pending.contains(&"slideshow.enabled"));
         assert!(!pending.contains(&"media.preferred_decoder"));
@@ -1667,18 +1702,12 @@ fallback_image = "/srv/wallpapers/fallback.png"
         // 反向：用户显式要求的"未实现行为"必须出现。
         let mut cfg = Config::default();
         cfg.media.mute = false;
-        cfg.slideshow.enabled = false;
         cfg.media.preferred_decoder = "openh264".into();
         cfg.display.vsync = false;
         let pending = cfg.pending_implementation();
         // `vsync = false` 要求非阻塞提交（不等 flip）：这是**未实现**的行为，
         // 必须报出来，而不是静默继续用阻塞提交。
-        for expect in [
-            "display.vsync",
-            "media.mute",
-            "slideshow.enabled",
-            "media.preferred_decoder",
-        ] {
+        for expect in ["display.vsync", "media.mute", "media.preferred_decoder"] {
             assert!(pending.contains(&expect), "应报告 {expect}: {pending:?}");
         }
     }
@@ -1689,7 +1718,6 @@ fallback_image = "/srv/wallpapers/fallback.png"
     fn every_registered_gap_is_reachable() {
         let mut cfg = Config::default();
         cfg.media.mute = false;
-        cfg.slideshow.enabled = false;
         cfg.media.preferred_decoder = "x".into();
         cfg.display.vsync = false;
         let mut covered: Vec<&'static str> = cfg.pending_implementation();

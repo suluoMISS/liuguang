@@ -1,6 +1,6 @@
 pkgbase = liuguang
 	pkgdesc = Linux 动态壁纸（桌面 Wayland 壁纸层 / 无头 DRM-KMS）
-	pkgver = 0.3.3
+	pkgver = 0.3.4
 	pkgrel = 1
 	url = https://github.com/suluoMISS/liuguang
 	install = liuguang.install
@@ -28,6 +28,7 @@ pkgbase = liuguang
 	optdepends = intel-media-driver: Intel 核显的 VA-API 驱动（iHD）
 	optdepends = libva-nvidia-driver: NVIDIA 的 VA-API 驱动（NVDEC）
 	options = !lto
+	options = !debug
 	backup = etc/liuguang/config.toml
 
 pkgname = liuguang

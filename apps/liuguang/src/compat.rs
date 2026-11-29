@@ -26,6 +26,7 @@
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use liuguang_ipc::protocol::{CompatInfo, CompatState, MediaDetails};
@@ -940,10 +941,117 @@ pub fn classify_format(
     Compatibility::Playable
 }
 
-/// 探测 + 分类（扫描期与 `get_media`/播放前共用）。
+/// 探测缓存条数上限：超过就整体清空（命中率靠"同一素材连续被判定两次"）。
+const PROBE_CACHE_CAPACITY: usize = 64;
+
+/// 探测缓存的键：路径 + 文件身份 + 解码路径。
 ///
-/// `kind` 与 `scan.rs`/`get_media` 同口径（`"image"` / `"video"`）。
+/// 为什么必须带 `len`/`modified`：素材被替换（同名换文件）时必须重新探测，
+/// 否则会把旧结论（如"可播"）套到新文件上，播放期才炸。
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct ProbeKey {
+    path: std::path::PathBuf,
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    consumer: &'static str,
+    kind: &'static str,
+}
+
+type ProbeCache =
+    std::sync::Mutex<std::collections::HashMap<ProbeKey, (Option<MediaDetails>, Compatibility)>>;
+
+fn probe_cache() -> &'static ProbeCache {
+    static CACHE: std::sync::OnceLock<ProbeCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// 取缓存键（拿不到文件元数据时返回 `None`，调用方直接走未缓存路径）。
+fn probe_cache_key(path: &Path, kind: &str, caps: &HardwareCaps) -> Option<ProbeKey> {
+    let meta = std::fs::metadata(path).ok()?;
+    let kind: &'static str = if kind == "video" { "video" } else { "image" };
+    Some(ProbeKey {
+        path: path.to_path_buf(),
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        consumer: caps.consumer.as_str(),
+        kind,
+    })
+}
+
+/// 探测 + 分类（扫描期与 `get_media`/播放前共用）。结果按文件身份缓存。
+///
+/// 真机上 `ffprobe` 单次 70–140 ms，而一次换壁纸会在"受理"与"真正上屏"两处各判一次，
+/// 两次都落在主线程上就是可见的冻结（实测切换窗口 200 ms 空档）。缓存键含文件大小与
+/// mtime：素材被替换时会重新探测。
 pub fn classify_path(
+    path: &Path,
+    kind: &str,
+    caps: &HardwareCaps,
+) -> (Option<MediaDetails>, Compatibility) {
+    let key = probe_cache_key(path, kind, caps);
+    if let Some(key) = key.as_ref()
+        && let Ok(cache) = probe_cache().lock()
+        && let Some(hit) = cache.get(key)
+    {
+        return hit.clone();
+    }
+    let result = classify_path_uncached(path, kind, caps);
+    if let Some(key) = key
+        && let Ok(mut cache) = probe_cache().lock()
+    {
+        if cache.len() >= PROBE_CACHE_CAPACITY {
+            cache.clear();
+        }
+        cache.insert(key, result.clone());
+    }
+    result
+}
+
+/// 未缓存的探测 + 分类实现（逻辑与改动前逐字一致）。
+/// 预热媒体探测缓存：在后台线程里对一批视频跑一次 [`classify_path`]。
+///
+/// 切壁纸的受理路径要判一次容器格式（ffprobe 单次 70–140 ms），冷缓存时这一下
+/// 卡在主线程上，用户看到的就是"切过去要顿一下"。扫描完成后调用本函数，把库里
+/// 的常见素材先探一遍，之后的切换就只是查表。
+///
+/// 进程内只允许一个预热线程（重复调用直接忽略）；线程退出时复位，后续重新扫描
+/// 可以再次预热。
+pub fn warm_probe_cache(paths: Vec<PathBuf>, transcode_max_width: u32) {
+    if paths.is_empty() {
+        return;
+    }
+    if WARM_RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let caps = HardwareCaps::detect(transcode_max_width);
+    let spawned = std::thread::Builder::new()
+        .name("liuguang-probe-warm".to_owned())
+        .spawn(move || {
+            let started = std::time::Instant::now();
+            let mut warmed = 0usize;
+            for path in paths {
+                if !path.is_file() {
+                    continue;
+                }
+                let _ = classify_path(&path, "video", &caps);
+                warmed += 1;
+            }
+            tracing::info!(
+                entries = warmed,
+                elapsed_ms = started.elapsed().as_millis(),
+                "媒体探测缓存已在后台预热（切壁纸不再现探容器）"
+            );
+            WARM_RUNNING.store(false, Ordering::Release);
+        });
+    if spawned.is_err() {
+        WARM_RUNNING.store(false, Ordering::Release);
+    }
+}
+
+/// 进程级去重：同一时刻只跑一个预热线程。
+static WARM_RUNNING: AtomicBool = AtomicBool::new(false);
+
+fn classify_path_uncached(
     path: &Path,
     kind: &str,
     caps: &HardwareCaps,
@@ -1399,6 +1507,36 @@ mod tests {
 
     fn caps() -> HardwareCaps {
         HardwareCaps::default()
+    }
+
+    /// 探测缓存必须按"文件身份"建键：同一路径换了内容（大小/mtime 变化）要重新探测，
+    /// 否则会把旧结论套到新文件上。同时确认两种解码路径各自独立成键。
+    #[test]
+    fn probe_cache_key_tracks_file_identity_and_consumer() {
+        let dir = std::env::temp_dir().join(format!("lg-probe-cache-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("建临时目录");
+        let path = dir.join("clip.mp4");
+        std::fs::write(&path, b"first").expect("写文件");
+        let vaapi = HardwareCaps {
+            consumer: DecodeConsumer::Vaapi,
+            ..caps()
+        };
+        let gst = HardwareCaps {
+            consumer: DecodeConsumer::GStreamer,
+            ..caps()
+        };
+        let first = probe_cache_key(&path, "video", &vaapi).expect("应能拿到缓存键");
+        let same = probe_cache_key(&path, "video", &vaapi).expect("应能拿到缓存键");
+        assert_eq!(first, same, "同一文件同一路径的键必须稳定");
+        let other_consumer = probe_cache_key(&path, "video", &gst).expect("应能拿到缓存键");
+        assert_ne!(
+            first, other_consumer,
+            "不同解码路径的结论不同，必须分开缓存"
+        );
+        std::fs::write(&path, b"second contents").expect("改文件");
+        let changed = probe_cache_key(&path, "video", &vaapi).expect("应能拿到缓存键");
+        assert_ne!(first, changed, "文件被替换后必须重新探测");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

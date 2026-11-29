@@ -1,17 +1,22 @@
 # RPM 打包与部署（Fedora）
 
-本文档说明如何从源码生成 Fedora RPM 源码包与二进制包（`.rpm`），并完成无桌面展示屏（`system` 模式）安装与验收。
+**这是 Liuguang 的正式交付形态。** npm 方案（`packaging/npm/`、`scripts/npm-pack.sh`、
+`package.json`）已**弃用**，仅作历史保留 —— 用户明确要求用 RPM（Fedora 原生管理方式）。
 
 ---
 
-## 1. RPM 打包优势
+## 1. 为什么是 RPM 而不是 npm
 
-| 能力 | 原生 RPM 管理 |
-|---|---|
-| 安装与升级 | `sudo dnf install ./x.rpm` · `dnf upgrade` |
-| 状态查询 | `rpm -q liuguang` · `rpm -qi` · `rpm -ql` |
-| 完整性校验 | `rpm -V` 自动比对安装文件与权限 |
-| 系统集成 | 声明式 `sysusers`、`%systemd_*` 宏、`%config(noreplace)` |
+| 需求 | npm | RPM |
+|---|---|---|
+| 安装 | `npm i -g ./x.tgz` | `sudo dnf install ./x.rpm` |
+| 查询 | `npm ls -g` | `rpm -q liuguang` · `rpm -qi` · `rpm -ql` |
+| 校验文件完整性 | 无 | `rpm -V` |
+| 升级 | 手动 | `dnf upgrade` |
+| 卸载 | `npm uninstall -g` | `dnf remove` |
+| 系统集成（用户/组/systemd/配置） | 靠脚本 | 声明式（sysusers / %systemd_* / %config） |
+
+Fedora 上 RPM 是**原生**方式：`dnf` 会做依赖求解、事务、回滚提示，`rpm -V` 能发现文件被改。
 
 ---
 
@@ -53,11 +58,15 @@ RPM_TOPDIR=/var/tmp/rpm bash scripts/rpm-build.sh   # 指定 _topdir
 
 ### 2.3 构建结构说明（几个不明显但重要的点）
 
-- **源码包支持离线 vendored crates**（`.rpm-vendor/`）：
-  `%build` 使用 `cargo build --offline` ⇒ 隔离构建环境无需外网即可复现。
-- **入包内容采用白名单归档**（`scripts/rpm-build.sh`），避免把本地构建缓存（`target/`、`dist/` 等）打进 SRPM。
-- **`.cargo/config.toml` 只写进打包暂存目录**，不会污染工作区源码树。
-- **`_topdir` 会在 `$HOME` 不可写时自动回退到工作区 `.rpmbuild/`**。
+- **源码包携带 vendored crates**（`.rpm-vendor/`，336 MB 未压缩 / 40 MB tarball），
+  `%build` 用 `cargo build --offline` ⇒ **构建机无需外网**，可复现。
+- **入包内容是白名单**，不是黑名单。仓库里有 `视频/`（2.1 GB 素材）、`target/`（15 GB）、
+  `.audit/`（4.8 GB）、`.git/`（2.1 GB）—— 黑名单漏一个就是几个 GB（实测曾打出 2.1 GB tarball）。
+- **`vendor/` 是 npm 方案放的预编译二进制**，与 cargo vendor 无关 ⇒ RPM 用独立的
+  `.rpm-vendor/`，两者互不干扰。
+- **`.cargo/config.toml` 只写进打包暂存目录**，绝不写进仓库（否则会改掉本机开发配置）。
+- **`_topdir` 会在 `$HOME` 不可写时退化到工作区内的 `.rpmbuild/`**
+  （`/tmp` 在部分环境里跨调用会被清理 —— 实测踩过）。
 
 ---
 

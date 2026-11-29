@@ -32,10 +32,12 @@ liuguang check-config ~/.config/liuguang/config.toml
 |---|---|---|
 | `hardware_decode` | `"auto"` | `auto` / `required` / `disabled` |
 | `preferred_decoder` | `"vaapi"` | 解码器策略标识 |
-| `video_fps_limit` | `60` | 呈现帧率上限；高刷屏播放 120fps 素材可设为 `120` 或 `0`（不限制） |
+| `video_fps_limit` | `0` | 视频提交帧率上限。`0` = 跟随源帧率、只受输出刷新率收窄（30/60/120 fps 素材都按自身帧率播放）；`1..=240` = 固定上限，会主动跳帧（仅在明确省电时使用）。CPU 降载档位在此基准上再减半 |
+| `match_content_refresh` | `false` | 按内容帧率切换输出刷新率（仅合成器提供控制协议时生效，当前为 Denial）：30/60 fps 切到 60 Hz 以获得完全均匀的节奏；代价是切换瞬间屏幕会短暂黑屏，故默认关闭 |
 | `software_decode_fallback` | `true` | 硬件无法解码时是否允许退回软解（超规格素材建议配合 `transcode`） |
 | `video_vaapi` | `"auto"` | `auto` / `off` / `/dev/dri/renderDNN`；`auto` 优先挑选与显示同卡的渲染节点 |
 | `video_dmabuf_rgb` | `"auto"` | `auto` / `always` / `never`；合成器仅采样亮度平面时自动开启 GPU NV12→RGB 转换 |
+| `refresh_matched_pacing` | `false` | 把播放节奏压到刷新率的整数分频（165 Hz + 30 fps ⇒ 27.5 fps，慢 8.3% 但每帧恒定 6 个刷新周期）；只接受“放慢不超过 10%”，从不提速 |
 | `transcode` | `"auto"` | `auto` / `off` / ffmpeg 路径；将 8K H.264 / 10bit 转成可硬解缓存 |
 | `transcode_max_width` | `0` | 0 为原尺寸；非 0 时等比限宽转码（如 `3840`） |
 | `transcode_crf_or_bitrate` | `"hevc_nvenc -b:v 20M"` | 转码编码器与参数（首词为主编码器，不可用时自动退回 `libx265`） |
@@ -62,7 +64,7 @@ liuguang check-config ~/.config/liuguang/config.toml
 
 | 段/键 | 默认值 | 说明 |
 |---|---|---|
-| `slideshow.enabled` | `true` | 是否按间隔自动轮换（未锁定时生效） |
+| `slideshow.enabled` | `true` | 是否按间隔自动轮换目录内容（`false` 时只保留手动切换与播放列表轮换） |
 | `slideshow.directory` | `"/srv/wallpapers"` | 默认轮换目录，同时自动合并为媒体库来源 |
 | `slideshow.interval_seconds` | `600` | 轮换时间间隔（秒） |
 | `slideshow.order` | `"shuffle"` | `"sequential"` 或 `"shuffle"` |

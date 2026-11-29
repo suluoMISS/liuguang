@@ -6,7 +6,7 @@
 #   若日后需要调试符号，删掉这行并加 BuildRequires: rust-debugger-common。
 
 Name:           liuguang
-Version:        0.3.3
+Version:        0.3.4
 Release:        1%{?dist}
 Summary:        Dynamic wallpaper engine: Wayland layer (desktop) and DRM/KMS (headless)
 
@@ -162,6 +162,12 @@ install -d %{buildroot}/srv/wallpapers/videos
 %{_bindir}/liuguangctl
 
 %changelog
+* Sat Nov 28 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.3.4-1
+- thumbnail/cache: decode PNG covers with the built-in streaming scaler (no GStreamer needed); bound thumbnail (256 MiB / 30 d) and transcode (2 GiB / 30 d) disk caches, prune in background and expose bytes via get_metrics
+- daemon: bound pending wallpaper/playback/runtime-source queues and return BUSY when full; explicit Runtime::shutdown() release order; drop idle thumbnail worker wakeups; split pure helpers into daemon/util
+- ipc/tui/gui: report and display thumbnail/transcode disk cache usage
+- vaapi: release idle shared device caches (upstream memory retention fix)
+- ci/tests: install Ubuntu build deps, add dedicated GUI job; skip hardware-dependent assertions when the hardware is unavailable
 * Fri Nov 27 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.3.3-1
 - vaapi/convert: fix R/B swap on Mesa/Intel (UvDialect::Gr88 swaps_uv=false) and calibrate dual-GPU color
 - vaapi/display/wayland: negotiate compositor DMA-BUF modifiers before GBM allocation; wait cfg_ready, clamp 24.8 viewport source, tolerance on fractional scaling, and pool_id release guard

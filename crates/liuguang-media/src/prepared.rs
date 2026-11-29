@@ -85,6 +85,14 @@ impl PreloadCache {
         self.insert(path, prepare_image_fitted(path, max_width, max_height)?)
     }
 
+    /// 插入一张**已经解码好**的帧（后台预解码线程的交付路径）。
+    ///
+    /// 预算判定与 LRU 记账与 [`Self::preload_sized`] 完全一致，只是把耗时的
+    /// 解码留在了调用方线程之外。
+    pub fn insert_frame(&mut self, path: &Path, frame: CpuFrame) -> Result<(), MediaError> {
+        self.insert(path, frame)
+    }
+
     fn insert(&mut self, path: &Path, frame: CpuFrame) -> Result<(), MediaError> {
         let bytes = frame.data.len();
         if bytes > self.lru.max_bytes() {

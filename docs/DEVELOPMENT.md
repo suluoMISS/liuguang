@@ -69,3 +69,53 @@ cargo test -p liuguang --features vaapi --lib
 2. **严禁业务代码 `unwrap()` / `expect()`**：非 `#[cfg(test)]` 代码开启了 Clippy `unwrap_used = "deny"` 与 `expect_used = "deny"`，所有运行时错误均应通过 `Result` 优雅降级并向用户返回可操作提示。
 3. **`liuguang-core` 纯净边界**：禁止引入 GTK、DRM、GStreamer、Wayland 等重型系统依赖，保证纯逻辑可跨环境快速测试。
 4. **中文交互文案**：用户可见提示、状态说明与错误提示统一使用清晰中文，明确告知原因与后续可操作动作。
+
+---
+
+## 6. 本仓库与公开仓库的关系
+
+本仓库（本机开发主线，`main`）与公开仓库
+[`suluoMISS/liuguang`](https://github.com/suluoMISS/liuguang)（`public/main`，跟踪
+`origin/main`）是**两条独立历史**：本仓库从 `ambient-*` 时代延续，包含完整开发过程与
+`docs/archive/` 等内部材料；公开仓库是从某个版本点导出的干净镜像。
+
+因此：
+
+- **不要**把 `main` 直接 `push` 到 `origin`（历史无关，`--force` 会覆盖公开主线与已发布 tag）。
+- 发布镜像走 `public/main` 分支（`git branch --track public/main origin/main`，已建好）。
+- `origin` 的 push refspec 已限定为 `refs/heads/public/main:refs/heads/main`，
+  在 `main` 上误敲 `git push origin` 也只会推 `public/main`。
+
+### CI 覆盖
+
+公开仓库的 GitHub Actions（`.github/workflows/ci.yml`）跑两个 job：
+
+- `checks`：装 `pkg-config` + glib/GStreamer/`gbm`/`libva`/FFmpeg 开发包与
+  `gstreamer1.0-vaapi` 后，跑核心 workspace 的 fmt / clippy / test 以及
+  gstreamer、gles 两条 feature 矩阵；
+- `gui`：装 GTK4、libadwaita、gdk-pixbuf 与 `xvfb`，在 `apps/liuguang-gui`
+  （独立 workspace）里跑 fmt / clippy / test（有头用例走 `xvfb-run`）。
+
+本地复现：核心侧 `./scripts/ci.sh`；GUI 侧进 `apps/liuguang-gui` 跑
+`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test`。
+
+### 发布到公开仓库的推荐流程
+
+```bash
+# 1) 把要公开的改动以干净提交放进 public/main
+git switch public/main
+git checkout main -- <要公开的路径...>       # 只取需要的文件，不带内部材料
+git status                                    # 确认没有 docs/archive/、.work/ 等
+git commit -m "feat: …"
+
+# 2) 本地校验（与 CI 同口径）
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+
+# 3) 推送（凭证由本机 gh 提供）
+git -c credential.helper='!f() { echo username=x-access-token; echo password='"$(gh auth token)"'; }; f' push origin public/main:main
+```
+
+只同步个别文件时，用 `git diff main public/main -- <路径>` 先看差异，再决定取舍；
+**永远不要**用 `git push --force` 覆盖公开仓库。

@@ -22,6 +22,9 @@
 # `Config::pending_implementation()` 一一对应。
 
 [display]
+# 按内容帧率切换输出刷新率（需要合成器控制协议，当前仅 Denial）。
+# 开启后 30/60 fps 壁纸会切到 60 Hz 以获得完全均匀的节奏，代价是切换瞬间屏幕会黑一下。
+match_content_refresh = false
 backend = "auto"                # auto | wayland | drm：auto = 有 WAYLAND_DISPLAY 用桌面壁纸层，否则 DRM/KMS
 device = "auto"                 # 自动检测，不写死 card0/cardN（仅 backend="drm" 时有意义）
 mode = "preferred"              # preferred 或 宽x高[@刷新率Hz]，如 1920x1080@60（wayland 下只接受合成器当前模式）
@@ -30,11 +33,12 @@ vsync = true                    # 生效：true=阻塞提交等 flip（对齐 vb
 [media]
 hardware_decode = "auto"        # auto | required | disabled（生效：映射解码策略）
 preferred_decoder = "vaapi"     # [未生效] 解码器按元素可用性 + VA 能力探测决定
-video_fps_limit = 60            # 与面板刷新率一致；低于源帧率会跳帧且不省 CPU
+video_fps_limit = 0             # 0 = 跟随源帧率（不超过输出刷新率）；写固定值会主动跳帧
 mute = true                     # 生效（管线本就不输出音频）；false（要求放音）[未生效]
 software_decode_fallback = true # 生效（与 hardware_decode 共同构成解码策略）
 video_vaapi = "auto"             # 生效（需 --features vaapi）：auto | off | /dev/dri/renderD129（须与合成器同卡）
 video_dmabuf_rgb = "auto"          # 生效（需 --features vaapi）：合成器只采样到 Y 时先把帧转成 RGB；auto | always | never
+refresh_matched_pacing = false  # 生效：高刷屏把播放节奏对齐刷新率整数分频（165Hz+30fps → 27.5fps，慢 8.3%，但抖动消失）
 transcode = "auto"                 # 生效：auto=用 ffmpeg 把硬件解不动的素材（8K H.264 / 10bit）转成 8bit HEVC 缓存 | off=关闭 | /path/to/ffmpeg（也可用 LIUGUANG_TRANSCODE=off）
 transcode_max_width = 0            # 生效：0=保持原分辨率；非 0 时等比缩到该宽度（例如 3840 把 8K 降到 4K，转码更快、画质仍够用）
 transcode_crf_or_bitrate = "hevc_nvenc -b:v 20M"  # 生效：编码器 + 参数（首个词是编码器，其余原样传给 ffmpeg；失败自动退 libx265，空串回落 hevc_nvenc）
@@ -60,7 +64,7 @@ game_ignore_processes = []       # 明确不是游戏的特征，优先于所有
                                  # 例：["QQ", "chromium", "electron"]
 
 [slideshow]
-enabled = true                  # 生效（true）；false（关闭轮换）[未生效]
+enabled = true                  # 关掉目录轮换设 false（播放列表仍按自己的间隔轮换）
 directory = "/srv/wallpapers"
 interval_seconds = 600
 order = "shuffle"               # sequential | shuffle

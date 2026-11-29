@@ -1351,6 +1351,12 @@ pub struct MetricsResult {
     /// 当前排队的解码任务数（`0` = 空闲；上限见 `ErrorKind::Busy`）。
     #[serde(default, skip_serializing_if = "is_zero_u32")]
     pub thumb_queue_depth: u32,
+    /// 最近一次清理后的缩略图磁盘缓存占用（字节；`0` = 还没清理过）。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub thumb_disk_bytes: u64,
+    /// 最近一次清理后的转码磁盘缓存占用（字节；`0` = 还没清理过）。
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub transcode_disk_bytes: u64,
 }
 
 /// `u64` 是否为 0（serde 跳过零值字段用）。
@@ -1922,10 +1928,14 @@ mod tests {
         .unwrap();
         assert_eq!(old.thumb_requests, 0);
         assert_eq!(old.thumb_queue_depth, 0);
+        assert_eq!(old.thumb_disk_bytes, 0);
+        assert_eq!(old.transcode_disk_bytes, 0);
         // 零值整个省略（不改变既有载荷形状）。
         let encoded = serde_json::to_value(&old).unwrap();
         assert!(encoded.get("thumb_requests").is_none());
         assert!(encoded.get("thumb_queue_depth").is_none());
+        assert!(encoded.get("thumb_disk_bytes").is_none());
+        assert!(encoded.get("transcode_disk_bytes").is_none());
     }
 
     #[test]

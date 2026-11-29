@@ -987,6 +987,8 @@ impl MockControl {
                 thumb_decoded: 1,
                 thumb_avg_ms: 42,
                 thumb_queue_depth: 0,
+                thumb_disk_bytes: 0,
+                transcode_disk_bytes: 0,
                 channels: Vec::new(),
                 cpu_percent: 3.5,
                 mem_bytes: 42 * 1024 * 1024,

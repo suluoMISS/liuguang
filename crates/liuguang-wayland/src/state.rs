@@ -5,10 +5,11 @@
 //! 助手驱动队列后读 `WlState` 快照。
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 use wayland_client::{
     Connection, Dispatch, Proxy, QueueHandle, WEnum,
@@ -26,15 +27,22 @@ use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_dmabuf_feedback_v1::{self, ZwpLinuxDmabufFeedbackV1},
     zwp_linux_dmabuf_v1::{self, ZwpLinuxDmabufV1},
 };
+use wayland_protocols::wp::presentation_time::client::{wp_presentation, wp_presentation_feedback};
 use wayland_protocols::wp::viewporter::client::{wp_viewport, wp_viewporter};
 
 use liuguang_core::types::FrameKeepalive;
+use liuguang_display::PresentPressure;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::{
     zwlr_foreign_toplevel_handle_v1, zwlr_foreign_toplevel_manager_v1,
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
 use super::pool::Pool;
+
+/// 翻转节拍诊断保留的样本数（约等于 60 Hz 下 4 秒）。
+///
+/// 只用于诊断取中位数/分位数：容量固定，长时间运行不会增长。
+pub(crate) const FLIP_TRACE_CAPACITY: usize = 240;
 
 // ---------------------------------------------------------------------------
 // udata 类型
@@ -43,6 +51,10 @@ use super::pool::Pool;
 /// `wl_output` 的用户数据：registry 全局名。
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct OutputUdata(pub u32);
+
+/// `wp_presentation_feedback` 的用户数据：所属输出的 registry 全局名。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct FeedbackUdata(pub u32);
 
 /// `wl_surface` 的用户数据（预留：surface 事件目前无路由需求）。
 #[allow(dead_code)]
@@ -109,6 +121,152 @@ pub(crate) const FRACTIONAL_SCALE_DENOM: u64 = 120;
 // 输出条目
 // ---------------------------------------------------------------------------
 
+/// 合成器报告的**真实上屏时刻**统计（`wp_presentation` 反馈）。
+///
+/// 与 `flip_gaps_ms`（wl_surface.frame 回调）互补：回调只说明"合成器处理完了
+/// 这次提交"，而呈现反馈带的是扫描出时刻、vblank 序号与刷新周期，能直接看出
+/// 面板是否按内容节拍在翻。
+#[derive(Debug, Default)]
+pub(crate) struct PresentTrace {
+    /// 已收到 `presented` 的次数。
+    pub presented: u64,
+    /// 被合成器丢弃的反馈数（例如被更新的帧合并）。
+    pub discarded: u64,
+    /// 合成器报告的刷新周期（纳秒；0 = 未知）。
+    pub refresh_ns: u32,
+    /// 上次上屏时刻（CLOCK_MONOTONIC，纳秒）。
+    pub last_ns: Option<u64>,
+    /// 上次 vblank 序号（用于数漏拍）。
+    pub last_seq: Option<u64>,
+    /// 相邻两次上屏之间被跳过的 vblank 数（>0 说明合成器漏了整拍）。
+    pub seq_skips: u64,
+    /// 带 `VSYNC` 标志的上屏次数。
+    pub vsync: u64,
+    /// 相邻上屏间隔（毫秒，容量固定）。
+    pub intervals_ms: VecDeque<f32>,
+    /// 相邻上屏的 vblank 序号增量之和 / 次数（用于判断合成器是否按刷新率连续推进）。
+    pub seq_delta_sum: u64,
+    pub seq_delta_count: u64,
+    /// 已请求但尚未收到结果的反馈（保持代理存活）。
+    pub pending: VecDeque<wp_presentation_feedback::WpPresentationFeedback>,
+}
+
+/// 一次呈现反馈汇总（攒满样本时打日志用）。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PresentSummary {
+    pub presented: u64,
+    pub p50_ms: f32,
+    pub p95_ms: f32,
+    pub max_ms: f32,
+    pub refresh_hz: f32,
+    pub seq_skips: u64,
+    pub vsync: u64,
+    pub discarded: u64,
+    /// 相邻上屏的 vblank 序号平均增量（1=合成器只在该帧上屏时推进；>1=按刷新率连续推进）。
+    pub seq_delta_avg: f32,
+    /// 间隔偏离中位数的分布：<2ms / 2–5ms / 5–10ms / 10–20ms / ≥20ms。
+    pub jitter: [u64; 5],
+}
+
+impl PresentTrace {
+    /// 样本容量（约 30 Hz × 8 秒，或 165 Hz × 1.5 秒）。
+    const CAPACITY: usize = 240;
+
+    /// 记录一次上屏；样本攒满一趟返回汇总。
+    pub(crate) fn record_presented(
+        &mut self,
+        presented_ns: u64,
+        refresh_ns: u32,
+        sequence: u64,
+        vsync: bool,
+    ) -> Option<PresentSummary> {
+        self.presented = self.presented.saturating_add(1);
+        if vsync {
+            self.vsync = self.vsync.saturating_add(1);
+        }
+        if refresh_ns != 0 {
+            self.refresh_ns = refresh_ns;
+        }
+        if let Some(prev) = self.last_seq
+            && sequence > prev
+        {
+            self.seq_skips = self.seq_skips.saturating_add(sequence - prev - 1);
+            self.seq_delta_sum = self.seq_delta_sum.saturating_add(sequence - prev);
+            self.seq_delta_count = self.seq_delta_count.saturating_add(1);
+        }
+        self.last_seq = Some(sequence);
+        if let Some(prev) = self.last_ns
+            && presented_ns > prev
+        {
+            let ms = (presented_ns - prev) as f32 / 1_000_000.0;
+            if self.intervals_ms.len() >= Self::CAPACITY {
+                self.intervals_ms.pop_front();
+            }
+            self.intervals_ms.push_back(ms);
+        }
+        self.last_ns = Some(presented_ns);
+        // 诊断友好：每 30 个间隔先打一次，攒满容量后再按容量打。
+        let len = self.intervals_ms.len();
+        (len >= 30 && ((len % 30 == 0) || len == Self::CAPACITY)).then(|| self.summary())
+    }
+
+    /// 记录一次被丢弃的反馈。
+    pub(crate) fn record_discarded(&mut self) {
+        self.discarded = self.discarded.saturating_add(1);
+    }
+
+    fn summary(&self) -> PresentSummary {
+        let mut v: Vec<f32> = self.intervals_ms.iter().copied().collect();
+        v.sort_by(f32::total_cmp);
+        let pick = |q: f32| -> f32 {
+            if v.is_empty() {
+                return 0.0;
+            }
+            let idx = ((v.len() - 1) as f32 * q).round() as usize;
+            v[idx.min(v.len() - 1)]
+        };
+        PresentSummary {
+            presented: self.presented,
+            p50_ms: pick(0.5),
+            p95_ms: pick(0.95),
+            max_ms: v.last().copied().unwrap_or(0.0),
+            refresh_hz: if self.refresh_ns == 0 {
+                0.0
+            } else {
+                1_000_000_000.0 / self.refresh_ns as f32
+            },
+            seq_skips: self.seq_skips,
+            vsync: self.vsync,
+            discarded: self.discarded,
+            seq_delta_avg: if self.seq_delta_count == 0 {
+                0.0
+            } else {
+                self.seq_delta_sum as f32 / self.seq_delta_count as f32
+            },
+            jitter: {
+                let median = pick(0.5);
+                let mut buckets = [0u64; 5];
+                for ms in self.intervals_ms.iter().copied() {
+                    let delta = (ms - median).abs();
+                    let idx = if delta < 2.0 {
+                        0
+                    } else if delta < 5.0 {
+                        1
+                    } else if delta < 10.0 {
+                        2
+                    } else if delta < 20.0 {
+                        3
+                    } else {
+                        4
+                    };
+                    buckets[idx] += 1;
+                }
+                buckets
+            },
+        }
+    }
+}
+
 /// 一个 wl_output 的全部运行时状态。
 #[derive(Debug)]
 pub(crate) struct OutputEntry {
@@ -146,18 +304,42 @@ pub(crate) struct OutputEntry {
     /// `wp_viewport.set_source/set_destination` 让合成器做缩放。
     /// 与 `pool` 分开是因为两者尺寸语义不同（前者=帧，后者=逻辑屏幕×缩放）。
     pub frame_pool: Option<Pool>,
-    /// 上一帧 commit 后是否还在等 frame 回调（单帧 in-flight 背压）。
-    pub frame_pending: bool,
-    /// 当前追踪的 `wl_surface.frame` 回调及其代次。
-    pub frame_callback: Option<(u64, wl_callback::WlCallback)>,
-    /// 单调递减/递增代次，用于忽略过期 `frame_callback` 事件。
+    /// 已提交但尚未呈现的 `wl_surface.frame` 回调（按 commit 顺序）。
+    ///
+    /// 每个已提交的 frame 请求**恰好**收到一次 done，且通知按 commit 顺序投递
+    /// （wayland.xml），所以队列长度就是"在飞帧数"。必须保留**所有**未到的代理：
+    /// 只留最新的那个会让旧回调的事件不可观测，在飞计数永久卡住。
+    ///
+    /// 元组是 `(代次, 提交时刻, 回调)`：提交时刻用来判断最老的这帧是不是已经
+    /// 明显迟到（遮挡时合成器可能约 1 次/秒才回调），迟到了就不再逐帧空等。
+    pub frame_callbacks: VecDeque<(u64, Instant, wl_callback::WlCallback)>,
+    /// 单调递增代次：surface 重建后旧代次的回调只出队、不计入统计。
     pub frame_gen: u64,
+    /// 呈现背压计数（frame_waits / commits_coalesced / frame_wait_timeouts）。
+    pub pressure: PresentPressure,
     /// layer surface 被合成器 `Closed`，需要按需重建（`wl_output` 仍活着）。
     pub needs_recreate: bool,
     /// 尺寸/缩放/旋转变化，需要重绘标志。
     pub needs_repaint: bool,
     /// 已提交帧计数（PresentToken.sequence 递增源）。
     pub sequence: u64,
+    /// 最近一次 `wl_surface.frame` 回调到达时刻（≈ 上一次真正翻转）。
+    pub flip_last: Option<Instant>,
+    /// 最近若干次翻转间隔（毫秒）。节拍诊断用；容量固定，避免无界增长。
+    pub flip_gaps_ms: VecDeque<f32>,
+    /// 最近一次提交（`wl_surface.commit`）时刻，用于统计"提交→翻转"延迟。
+    pub commit_at: Option<Instant>,
+    /// 最近若干次"提交→翻转"延迟（毫秒）。
+    pub flip_latency_ms: VecDeque<f32>,
+    /// 累计翻转回调次数。
+    pub flips: u64,
+    /// 合成器呈现反馈（`wp_presentation`；`LIUGUANG_PRESENT_TRACE=1` 才有数据）。
+    pub present: PresentTrace,
+    /// Denial 帧时间线会话（协议在位才建；`None` = 合成器不支持）。
+    pub timeline: Option<crate::timeline::OutputTimeline>,
+    /// 相邻两次提交的间隔（µs，最近 240 个）：客户端自身的节拍是否均匀。
+    /// 合成器按到达时刻呈现（VRR）时，这里的抖动会原样被用户看到。
+    pub commit_gaps_us: VecDeque<u32>,
     /// 全局被移除 → true。
     pub dead: bool,
 }
@@ -185,14 +367,47 @@ impl OutputEntry {
             pending_configure: None,
             pool: None,
             frame_pool: None,
-            frame_pending: false,
-            frame_callback: None,
+            frame_callbacks: VecDeque::new(),
             frame_gen: 0,
+            pressure: PresentPressure::default(),
             needs_recreate: false,
             needs_repaint: false,
             sequence: 0,
+            flip_last: None,
+            flip_gaps_ms: VecDeque::new(),
+            commit_at: None,
+            flip_latency_ms: VecDeque::new(),
+            flips: 0,
+            present: PresentTrace::default(),
+            timeline: None,
+            commit_gaps_us: VecDeque::new(),
             dead: false,
         }
+    }
+
+    /// 记录一次提交，维护"提交间隔"样本（客户端自身节拍）。
+    pub(crate) fn note_commit(&mut self, at: Instant) {
+        if let Some(previous) = self.commit_at {
+            let gap = at.saturating_duration_since(previous).as_micros();
+            self.commit_gaps_us
+                .push_back(u32::try_from(gap.min(u128::from(u32::MAX))).unwrap_or(u32::MAX));
+            while self.commit_gaps_us.len() > 240 {
+                self.commit_gaps_us.pop_front();
+            }
+        }
+        self.commit_at = Some(at);
+    }
+
+    /// 提交间隔的中位/p95（µs）。
+    pub(crate) fn commit_gap_percentiles(&self) -> (u32, u32) {
+        if self.commit_gaps_us.is_empty() {
+            return (0, 0);
+        }
+        let mut sorted: Vec<u32> = self.commit_gaps_us.iter().copied().collect();
+        sorted.sort_unstable();
+        let p50 = sorted[sorted.len() / 2];
+        let p95 = sorted[sorted.len().saturating_mul(95) / 100];
+        (p50, p95)
     }
 
     /// 输出键：优先 `wl_output.name`，否则 `output-<global>`。
@@ -200,6 +415,52 @@ impl OutputEntry {
         self.name
             .clone()
             .unwrap_or_else(|| format!("output-{}", self.global))
+    }
+
+    /// 已提交但尚未呈现的帧数（= 在飞帧数，呈现背压的判据）。
+    pub(crate) fn frames_in_flight(&self) -> usize {
+        self.frame_callbacks.len()
+    }
+
+    /// 最老的未呈现帧已经等了多久（没有在飞帧时为 `None`）。
+    pub(crate) fn oldest_frame_age(&self, now: Instant) -> Option<Duration> {
+        self.frame_callbacks
+            .front()
+            .map(|(_, committed_at, _)| now.saturating_duration_since(*committed_at))
+    }
+
+    /// 丢弃最老的、已经超过 `lost_after` 仍未呈现的帧回调，返回丢弃个数。
+    ///
+    /// 遮挡/隐藏时合成器可能约 1 次/秒才回调（Smithay `HIDDEN_FRAME_INTERVAL`），
+    /// 协议也允许不可见 surface 永远不发 done。**不能**让在飞计数被这种迟到的
+    /// 回调永久卡住：超过 3 个刷新周期就认定这条回调丢了，从队列里摘掉继续准入。
+    pub(crate) fn drop_lost_frame_callbacks(
+        &mut self,
+        now: Instant,
+        lost_after: Duration,
+    ) -> usize {
+        let mut dropped = 0;
+        while let Some((_, committed_at, _)) = self.frame_callbacks.front() {
+            if now.saturating_duration_since(*committed_at) < lost_after {
+                break;
+            }
+            self.frame_callbacks.pop_front();
+            dropped += 1;
+        }
+        dropped
+    }
+
+    /// 摘下一个已完成的 frame 回调；`None` = 过期/重复事件（surface 已重建）。
+    pub(crate) fn take_frame_callback(
+        &mut self,
+        frame_gen: u64,
+    ) -> Option<wl_callback::WlCallback> {
+        crate::pressure::take_matching(
+            &mut self.frame_callbacks,
+            frame_gen,
+            |(pending_gen, _, _)| *pending_gen,
+        )
+        .map(|(_pending_gen, _committed_at, callback)| callback)
     }
 
     /// 按 `wl_output.transform` 旋转后的有效逻辑/显示模式尺寸（90°/270° 交换宽高）。
@@ -296,9 +557,10 @@ fn destroy_scale_objects(entry: &mut OutputEntry) {
 
 /// 销毁某个输出关联的 surface/layer/scale/pool/frame_callback 资源（输出移除或 Closed 共用）。
 pub(crate) fn destroy_output_surface_resources(entry: &mut OutputEntry) {
-    entry.frame_callback.take();
+    // 在飞回调随旧 surface 一起作废：清空后在飞帧数归 0，新 surface 的第一帧
+    // 立刻可以提交（旧实现要等满 100ms 的 frame 回调超时）。
+    entry.frame_callbacks.clear();
     entry.frame_gen = entry.frame_gen.wrapping_add(1);
-    entry.frame_pending = false;
     destroy_scale_objects(entry);
     if let Some(layer) = entry.layer.take() {
         if layer.is_alive() {
@@ -482,6 +744,8 @@ pub(crate) struct WlState {
     pub dmabuf_pending_formats: Vec<DmabufFormat>,
     /// v4 在一个反馈事务内收到的 `main_device` 对应 render 节点。
     pub dmabuf_pending_main_device: Option<PathBuf>,
+    /// `denial_frame_timeline_v1` 管理器（可选全局；Denial 才有）。
+    pub timeline_manager: Option<crate::timeline::DenialFrameTimelineManagerV1>,
     /// 最近一次已生效的 `main_device` 渲染节点。
     pub dmabuf_main_device: Option<PathBuf>,
     /// 是否已完成至少一轮 v4 feedback `done`。
@@ -895,13 +1159,112 @@ impl Dispatch<wl_callback::WlCallback, FrameUdata> for WlState {
         _: &Connection,
         _: &QueueHandle<Self>,
     ) {
-        // 仅当回调函数属于当前最新一代提交时解除背压，忽略过期或已销毁回调的晚到事件。
+        // 先按代次把这个回调从在飞队列里摘下：命中 = 该提交确实在飞（在飞帧数 -1）；
+        // 未命中 = 过期/重复/迟到事件（surface 已重建），只忽略、绝不影响计数。
         if let Some(entry) = state.outputs.get_mut(&udata.0) {
+            if entry.take_frame_callback(udata.1).is_none() {
+                return;
+            }
+            // 只有"最新一代"的翻转才计入节拍：两帧同时在飞时合成器可能在同一个
+            // vblank 里回两个 done，旧代次不该把 gap 统计污染成 0ms。
             if entry.frame_gen == udata.1 {
-                entry.frame_pending = false;
-                entry.frame_callback.take();
+                // 节拍诊断：回调到达 ≈ 该帧真正翻转。记录与上次翻转的间隔，
+                // 以及"提交 → 翻转"的延迟（合成器漏掉一次 vblank 时延迟会多
+                // 出一整个刷新周期，是判断"单元抖动来自合成器还是客户端"的直接证据）。
+                let now = Instant::now();
+                if let Some(last) = entry.flip_last {
+                    let gap = now.saturating_duration_since(last).as_secs_f32() * 1000.0;
+                    push_bounded(&mut entry.flip_gaps_ms, gap);
+                }
+                if let Some(at) = entry.commit_at {
+                    let delay = now.saturating_duration_since(at).as_secs_f32() * 1000.0;
+                    push_bounded(&mut entry.flip_latency_ms, delay);
+                }
+                entry.flip_last = Some(now);
+                entry.flips = entry.flips.saturating_add(1);
             }
         }
+    }
+}
+
+impl Dispatch<wp_presentation_feedback::WpPresentationFeedback, FeedbackUdata> for WlState {
+    fn event(
+        state: &mut Self,
+        proxy: &wp_presentation_feedback::WpPresentationFeedback,
+        event: wp_presentation_feedback::Event,
+        data: &FeedbackUdata,
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
+        match event {
+            wp_presentation_feedback::Event::Presented {
+                tv_sec_hi,
+                tv_sec_lo,
+                tv_nsec,
+                refresh,
+                seq_hi,
+                seq_lo,
+                flags,
+            } => {
+                let secs = (u64::from(tv_sec_hi) << 32) | u64::from(tv_sec_lo);
+                let presented_ns = secs
+                    .saturating_mul(1_000_000_000)
+                    .saturating_add(u64::from(tv_nsec));
+                let sequence = (u64::from(seq_hi) << 32) | u64::from(seq_lo);
+                let vsync = matches!(
+                    flags,
+                    WEnum::Value(kind)
+                        if kind.contains(wp_presentation_feedback::Kind::Vsync)
+                );
+                if let Some(entry) = state.outputs.get_mut(&data.0) {
+                    let _ = entry.present.pending.pop_front();
+                    if let Some(s) =
+                        entry
+                            .present
+                            .record_presented(presented_ns, refresh, sequence, vsync)
+                    {
+                        tracing::info!(
+                            output = entry.key(),
+                            presented = s.presented,
+                            interval_p50_ms = s.p50_ms,
+                            interval_p95_ms = s.p95_ms,
+                            interval_max_ms = s.max_ms,
+                            refresh_hz = s.refresh_hz,
+                            vblank_skips = s.seq_skips,
+                            vblank_delta_avg = s.seq_delta_avg,
+                            jitter_lt2 = s.jitter[0],
+                            jitter_2_5 = s.jitter[1],
+                            jitter_5_10 = s.jitter[2],
+                            jitter_10_20 = s.jitter[3],
+                            jitter_ge20 = s.jitter[4],
+                            vsync_frames = s.vsync,
+                            discarded = s.discarded,
+                            "显示呈现反馈（wp_presentation）"
+                        );
+                    }
+                }
+            }
+            wp_presentation_feedback::Event::Discarded => {
+                if let Some(entry) = state.outputs.get_mut(&data.0) {
+                    let _ = entry.present.pending.pop_front();
+                    entry.present.record_discarded();
+                }
+            }
+            _ => {}
+        }
+        let _ = proxy;
+    }
+}
+
+impl Dispatch<wp_presentation::WpPresentation, ()> for WlState {
+    fn event(
+        _state: &mut Self,
+        _proxy: &wp_presentation::WpPresentation,
+        _event: <wp_presentation::WpPresentation as Proxy>::Event,
+        _data: &(),
+        _conn: &Connection,
+        _qh: &QueueHandle<Self>,
+    ) {
     }
 }
 
@@ -1330,4 +1693,15 @@ mod tests {
         assert_eq!(surface_buffer_scale(false, 2), 2);
         assert_eq!(surface_buffer_scale(false, 0), 1);
     }
+}
+
+/// 固定容量环形写入：超过 [`FLIP_TRACE_CAPACITY`] 后丢最旧的一条。
+///
+/// 诊断统计必须**有界**：翻转回调每秒最多几百次，长时间运行的壁纸进程不能让
+/// 这个缓冲区随运行时长增长（否则又成了一个"只增不减"的内存泄漏源）。
+fn push_bounded(buffer: &mut VecDeque<f32>, value: f32) {
+    if buffer.len() >= FLIP_TRACE_CAPACITY {
+        buffer.pop_front();
+    }
+    buffer.push_back(value);
 }

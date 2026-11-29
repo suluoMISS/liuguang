@@ -34,10 +34,18 @@ mod ffi;
 pub mod producer;
 
 pub use convert::RgbConverter;
-pub use decoder::{DecodedSurface, StreamInfo, VaapiDecoder, forget_all_devices, forget_device};
+pub use decoder::{
+    DecodedSurface, StreamInfo, VaapiDecoder, forget_all_devices, forget_device,
+    release_idle_devices, warm_shared_device,
+};
 pub use device::VaDevice;
 pub use export::{ExportedPlane, ExportedSurface, export_surface};
 pub use producer::VaapiProducer;
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 /// 本 crate 的错误类型。
 #[derive(Debug, thiserror::Error)]
@@ -108,6 +116,81 @@ pub fn probe_node(node: &std::path::Path) -> bool {
             tracing::debug!(node = %node.display(), %error, "渲染节点不支持 VA-API");
             false
         }
+    }
+}
+
+/// 能力探测结果的缓存时长（只对**失败**结果生效：成功一次就永久可信）。
+///
+/// 失败往往是瞬时的：驱动刚装好、设备刚 reset、`LIBVA_DRIVER_NAME` 刚改过。
+/// 一分钟足够覆盖一次壁纸切换的密集探测，又不至于让可用的节点长期被跳过。
+const PROBE_FAILURE_TTL: Duration = Duration::from_secs(60);
+
+/// 一次探测的结论与时间。
+struct ProbeEntry {
+    ok: bool,
+    at: Instant,
+}
+
+fn probe_cache() -> &'static Mutex<HashMap<PathBuf, ProbeEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, ProbeEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// 缓存里的结论现在还算不算数。
+fn probe_entry_is_fresh(entry: &ProbeEntry, now: Instant) -> bool {
+    entry.ok || now.saturating_duration_since(entry.at) < PROBE_FAILURE_TTL
+}
+
+/// 带缓存的 [`probe_node`]：每个节点真正 `vaInitialize` 一次，之后直接读结论。
+///
+/// 视频壁纸每次切换都要确认候选节点能不能开 VA-API，而一次 `vaInitialize`
+/// 在真机上要 230–350ms（`nvidia` 驱动上更久）。地址空间与设备句柄都随
+/// `VaDevice` 的 `Drop` 释放，留下的结论不会过期——除非驱动被重载或节点被拔掉，
+/// 那时调用 [`forget_probe_cache`] 重探。
+#[must_use]
+pub fn probe_node_cached(node: &std::path::Path) -> bool {
+    let now = Instant::now();
+    if let Ok(cache) = probe_cache().lock()
+        && let Some(entry) = cache.get(node)
+        && probe_entry_is_fresh(entry, now)
+    {
+        return entry.ok;
+    }
+    // 探测本身要在锁外做：`vaInitialize` 慢，持锁会挡住其它节点的查询。
+    let ok = probe_node(node);
+    if let Ok(mut cache) = probe_cache().lock() {
+        cache.insert(
+            node.to_path_buf(),
+            ProbeEntry {
+                ok,
+                at: Instant::now(),
+            },
+        );
+    }
+    ok
+}
+
+/// 丢掉某个节点的探测缓存（节点被拔掉、驱动重启后调用）。
+pub fn forget_probe_cache_for(node: &std::path::Path) {
+    if let Ok(mut cache) = probe_cache().lock() {
+        cache.remove(node);
+    }
+}
+
+/// 预热一个渲染节点：能力探测 + 共享设备上下文都提前建好。
+///
+/// 两笔成本都是真机首次切换要付的钱（`vaInitialize` 190–350ms、
+/// `av_hwdevice_ctx_create` 220–400ms）；放在启动后台线程里付掉，
+/// 用户第一次切到视频壁纸就不用等。返回是否预热成功。
+#[must_use]
+pub fn warm_device(node: &std::path::Path) -> bool {
+    probe_node_cached(node) && warm_shared_device(node)
+}
+
+/// 丢掉全部探测缓存（系统休眠恢复、整块 GPU 掉线后调用）。
+pub fn forget_probe_cache() {
+    if let Ok(mut cache) = probe_cache().lock() {
+        cache.clear();
     }
 }
 
@@ -348,6 +431,35 @@ mod tests {
         assert!(
             matches!(error, VaapiError::OpenNode { .. }),
             "实际: {error}"
+        );
+    }
+
+    #[test]
+    fn probe_cache_keeps_success_but_expires_failure() {
+        let now = Instant::now();
+        let fresh_success = ProbeEntry {
+            ok: true,
+            at: now - Duration::from_secs(60 * 60),
+        };
+        let fresh_failure = ProbeEntry {
+            ok: false,
+            at: now - Duration::from_secs(30),
+        };
+        let stale_failure = ProbeEntry {
+            ok: false,
+            at: now - PROBE_FAILURE_TTL - Duration::from_secs(1),
+        };
+        assert!(
+            probe_entry_is_fresh(&fresh_success, now),
+            "成功结论不随时间过期"
+        );
+        assert!(
+            probe_entry_is_fresh(&fresh_failure, now),
+            "一分钟内的失败结论要复用，避免反复付 vaInitialize"
+        );
+        assert!(
+            !probe_entry_is_fresh(&stale_failure, now),
+            "过期的失败结论必须重探，否则驱动装好后节点会被长期跳过"
         );
     }
 

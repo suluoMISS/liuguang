@@ -55,7 +55,10 @@ flowchart TB
 3. **VA-API 零拷贝直通（`feature = "vaapi"`）**：
    - `liuguang-vaapi::VaapiDecoder` 通过 FFmpeg VA-API 硬件解码并调用 `vaExportSurfaceHandle` 导出 DMA-BUF 文件描述符与修饰符；
    - 通过 `zwp_linux_dmabuf_v1` 直接交给合成器扫描输出（并借助 `create_immed` 同步导入降低帧间等待，4K60 稳定满帧）；
-   - **GPU NV12→RGB 修正**：对仅把多平面 YUV 当作亮度单通道渲染导致整屏发红的合成器，`RgbConverter` 在 EGL/GLES2 内直接读取 Y/UV 平面并以 BT.601 着色器输出到 `XRGB8888` DMA-BUF（依然保持零拷贝），同时在着色器内实时完成 `fit`/`zoom`/`offset`/`rotation` 与 `brightness`（0.1–1.0）变换，**调参下一帧即时生效、无管线重启闪烁**。
+   - **GPU NV12→RGB 修正**：对仅把多平面 YUV 当作亮度单通道渲染导致整屏发红的合成器，`RgbConverter` 在 EGL/GLES2 内直接读取 Y/UV 平面并以 BT.601 着色器输出到 `XRGB8888` DMA-BUF（依然保持零拷贝），同时在着色器内实时完成 `fit`/`zoom`/`offset`/`rotation` 与 `brightness`（0.1–1.0）变换，**调参下一帧即时生效、无管线重启闪烁**；
+   - **源侧跳帧**：`fps_limit`（默认跟随输出刷新率）生效时，播放器下发"丢弃水位"，VA-API 生产者在**导出与 GPU 转换之前**就丢掉水位之下的源帧。4K120 源配 60fps 输出时，一半的源帧注定不会呈现，此前仍会逐个做 NV12→RGB 转换（每帧 `glFinish`），把预读线程拖到队列见底、播放器只能"迟到丢弃"；现在这些帧只花一次解码，`skipped` 计数在 `status` 里可见、`dropped_late` 归零。
+   - **切换异步化**：换壁纸时不在主线程里建管线。`show_entry` 推进单调递增的 `switch_generation`，主线程只做"读配置 + 排候选节点 + 取输出尺寸/transform"的快照（微秒级），随后把 `VaapiProducer::open`（冷启动 1.2s、热 60–140ms）连同首帧校验交给 `liuguang-video-open` 线程；其间旧管线继续出帧。tick 里 `poll_video_build` 取回结果，**代号不匹配直接丢弃**（用户已切到别的壁纸），匹配才在主线程做一次毫秒级换手：验收首帧 DMA-BUF 修饰符（后端不接受则闩死 CPU 捕获并回落 GStreamer）→ `stop_video` → `attach_video_player`。无可用节点时同样回落 GStreamer；15 秒超时会放弃并保留原画面。真机实测主线程换手 4–14ms。
+     - **等首帧再换手**：建好的播放器先不接进通道（`pending_warmup`），每 tick 用 `poll_frame` 探查；第一个 `Ready` 出现时才 `stop_video` + 安装。新管线的预读线程冷启动（解码 + NV12→XRGB）在真机要 150–200 ms，这一步让旧视频一直动到新画面已能出帧，切换的可见空档从 150–200 ms 压到 1–2 帧；2 秒没出帧则兜底强制换手，失败保留原画面。
 
 > **长时间暂停资源回收**：当通道进入暂停超过 `PAUSE_UNLOAD_DELAY`（20 秒）后，守护进程会自动卸载重型视频解码管线与转换器，大幅回收常驻内存与显存；恢复播放时自动从记录的位置重建。
 
@@ -79,5 +82,5 @@ flowchart TB
 ## 5. 媒体库、缩略图与智能转码
 
 - **媒体索引**：`[library]` 限制允许根目录范围，扫描异步落入后台，支持按分辨率/帧率/编码/位深读取详细元数据；
-- **缩略图服务**：进程内有界 LRU 缓存 + `$XDG_CACHE_HOME/liuguang/thumbs/` 两级磁盘缓存，配合低工人池并发与堆内存回吐（`malloc_trim`）避免打开图库后内存常驻膨胀；
-- **兼容分类与自动转码**：`compat::classify` 识别硬件解码不兼容素材（如 8K H.264、10bit、不兼容容器），通过 `ffmpeg`（优先 `hevc_nvenc`，回落 `libx265`）原子转为高兼容缓存并通过 `MEDIA_PREPARED` 事件通知界面。
+- **缩略图服务**：进程内有界 LRU 缓存 + `$XDG_CACHE_HOME/liuguang/thumbs/` 两级磁盘缓存，配合低工人池并发与堆内存回吐（`malloc_trim`）避免打开图库后内存常驻膨胀。PNG 走内置流式解码器（边解码边降采样，不依赖 GStreamer）；磁盘缓存默认上限 **256 MiB / 30 天**：daemon 启动、每次扫描完成后在后台按 mtime 从旧到新清理；两次扫描之间若用户一直在浏览媒体库（只发 `get_thumbnail`、不触发扫描），每 5 分钟的兜底巡检会按估算占用补一次清理。半成品与陌生文件不动；
+- **兼容分类与自动转码**：`compat::classify` 识别硬件解码不兼容素材（如 8K H.264、10bit、不兼容容器），通过 `ffmpeg`（优先 `hevc_nvenc`，回落 `libx265`）原子转为高兼容缓存并通过 `MEDIA_PREPARED` 事件通知界面。转码缓存默认上限 **2 GiB / 30 天**，排队/进行中/已就绪任务用到的缓存受保护，超过 1 小时的孤儿 `.part` 视为上次异常退出的残留一并清理。两处清理结果写入 `get_metrics.thumb_disk_bytes` / `get_metrics.transcode_disk_bytes`，可直接核对"缓存上限是否生效"。

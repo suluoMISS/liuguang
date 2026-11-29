@@ -11,7 +11,7 @@
 [![Wayland & DRM/KMS](https://img.shields.io/badge/Display-Wayland%20%7C%20DRM--KMS-72e6aa.svg)](docs/DEPLOYMENT.md)
 [![GTK4 + libadwaita](https://img.shields.io/badge/UI-GTK4%20%7C%20Ratatui%20TUI-7a5cff.svg)](docs/GUI.md)
 
-[快速开始](#快速开始) · [双形态运行模式](#双形态桌面模式-vs-无桌面模式) · [界面与特性](#视觉与控制界面) · [文档导航](docs/README.md) · [参与贡献](CONTRIBUTING.md) · [开源协议](#开源协议)
+[快速开始](#快速开始) · [双形态运行模式](#双形态桌面模式-vs-无桌面模式) · [界面与特性](#视觉与控制界面) · [文档导航](docs/README.md) · [开源协议](#开源协议)
 
 </div>
 
@@ -101,9 +101,6 @@
 > 国内网络若 `cargo` 拉取 crates.io 较慢，可先配置 `rsproxy.cn` 镜像（新建 `~/.cargo/config.toml` 写入 `crates-io` 替换源 `https://rsproxy.cn/crates.io-index`）。
 
 ```bash
-git clone https://github.com/suluoMISS/liuguang.git
-cd liuguang
-
 # Arch Linux 本地打包（推荐，打包环境自动启用 vaapi）
 (cd packaging/arch     && makepkg -f)
 (cd packaging/arch/gui && makepkg -f)
@@ -170,32 +167,3 @@ liuguang-gui                                    # 打开 GTK4 图形界面
 本项目基于 **MIT License (`MIT`)** 协议开源，详见 [LICENSE](LICENSE)。
 
 仓库主页：<https://github.com/suluoMISS/liuguang>
-
----
-
-## Nix / NixOS
-
-```bash
-nix run github:suluoMISS/liuguang#liuguang-gui      # 直接运行 GUI
-nix profile add github:suluoMISS/liuguang#liuguang github:suluoMISS/liuguang#liuguang-gui
-```
-
-NixOS（flake）：
-
-```nix
-inputs.liuguang.url = "github:suluoMISS/liuguang";
-modules = [ inputs.liuguang.nixosModules.default ];
-services.liuguang = {
-  enable = true;
-  persona = "user";   # 桌面 Wayland 壁纸层；无头 DRM/KMS 用 "system"
-};
-```
-
-`persona = "system"`（无头）会创建 `liuguang` 用户与 `liuguang-ctl` 组；想让某个用户能用
-`liuguangctl`，需自行加入该组：
-
-```nix
-users.users.你的用户名.extraGroups = [ "liuguang-ctl" ];
-```
-
-也可用 `overlays.default` 获得 `pkgs.liuguang` / `pkgs.liuguang-gui`；`nix develop` 进入开发环境。

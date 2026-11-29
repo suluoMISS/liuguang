@@ -2,8 +2,8 @@
 //!
 //! 通过 `zwlr_layer_shell_v1` 的 Background 层把 CPU 帧推上合成器：
 //!
-//! - 每输出一个 `wl_shm` 三槽池，单帧 in-flight 背压
-//!   （`wl_surface.frame` 回调）；
+//! - 每输出一个 `wl_shm` 三槽池，呈现背压最多两帧在飞
+//!   （`wl_surface.frame` 回调计数，见 `pressure.rs`；在飞时直接提交给合成器合并）；
 //! - 输出键 = `wl_output.name`（与 DRM connector 名一致，如 `eDP-1`）；
 //! - daemon 侧 `present_fitted` 的 16.16 定点 `src` → 模式像素 `dst`
 //!   由 blit 模块双线性重采样（实际运行多为 identity 整行拷贝）；
@@ -18,9 +18,13 @@ mod blit;
 #[cfg(target_os = "linux")]
 mod pool;
 #[cfg(target_os = "linux")]
+mod pressure;
+#[cfg(target_os = "linux")]
 mod state;
 #[cfg(target_os = "linux")]
 mod sys;
+#[cfg(target_os = "linux")]
+pub mod timeline;
 
 #[cfg(target_os = "linux")]
 pub use backend::WaylandBackend;

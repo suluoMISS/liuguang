@@ -25,17 +25,17 @@
 //! 环境变量 `LIUGUANG_TRANSCODE_LIMIT_SECONDS`（仅 e2e 用）会给 ffmpeg 加
 //! `-t <秒>`：验收脚本只转前几秒就够证明链路通了，不必等一整部 8K 素材。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 #[cfg(test)]
 use std::io::Read;
 use std::io::{BufRead, BufReader};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use liuguang_ipc::protocol::PrepareState;
 
@@ -555,6 +555,61 @@ impl Transcoder {
         cleanup_parts_in(&cache_dir())
     }
 
+    /// 当前任务仍可能用到的缓存文件（清理时保护）。
+    ///
+    /// `queued`/`running` 的缓存还没写出来，但它们的 `spec.cache_path` 是清理
+    /// 后马上会被写入的位置；`ready` 的缓存可能被再次 `show`，都不能删。
+    #[must_use]
+    pub fn active_cache_paths(&self) -> HashSet<PathBuf> {
+        self.jobs
+            .values()
+            .filter(|job| {
+                matches!(
+                    job.state,
+                    PrepareState::Queued | PrepareState::Running | PrepareState::Ready
+                )
+            })
+            .map(|job| {
+                job.cache_path
+                    .clone()
+                    .unwrap_or_else(|| job.spec.cache_path.clone())
+            })
+            .collect()
+    }
+
+    /// 后台清理一次缓存目录（daemon 启动、每次转码完成后各调一次）。
+    ///
+    /// 用进程级 `AtomicBool` 去重：上一次没跑完就直接返回。清理失败只记日志，
+    /// 不影响转码本身（缓存不清理是空间问题，不是正确性问题）。
+    pub fn prune_cache_in_background(&self) {
+        static RUNNING: AtomicBool = AtomicBool::new(false);
+        if RUNNING.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let dir = cache_dir();
+        let keep = self.active_cache_paths();
+        let spawned = std::thread::Builder::new()
+            .name("liuguang-transcode-prune".to_string())
+            .spawn(move || {
+                let report = prune_cache(&dir, CACHE_BUDGET_BYTES, CACHE_MAX_AGE, &keep);
+                if report.removed > 0 || report.remaining_bytes > CACHE_BUDGET_BYTES {
+                    tracing::info!(
+                        removed = report.removed,
+                        removed_bytes = report.removed_bytes,
+                        remaining = report.remaining,
+                        remaining_bytes = report.remaining_bytes,
+                        "转码磁盘缓存已按预算清理"
+                    );
+                }
+                RUNNING.store(false, Ordering::Release);
+            });
+        if let Err(error) = spawned {
+            // 起线程失败就放弃这次清理；别把"正在清理"永久置位。
+            RUNNING.store(false, Ordering::Release);
+            tracing::warn!(error = %error, "转码缓存清理线程启动失败");
+        }
+    }
+
     /// 启动期默认 profile（日志/自检用；**不要**拿它算缓存 key —— 见 [`Self::profile_for`]）。
     pub fn profile(&self) -> &TranscodeProfile {
         &self.profile
@@ -1034,6 +1089,141 @@ impl Drop for Transcoder {
 }
 
 /// 清掉某个目录里的 `*.part`（`cleanup_stale_parts` 的纯函数版本，便于单测）。
+/// 转码缓存预算（默认 2 GiB）。
+///
+/// 8K→4K 的 HEVC 片段动辄几百 MB，2 GiB 大约够 6–10 个不同源文件；更多
+/// 素材应当重新转（反正也要按 key 生成），不能无上限占盘。预算是**兜底**：
+/// 正常使用的缓存量远低于它，超了就把最久没用的删掉。
+pub const CACHE_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// 转码缓存最长保留（30 天）。更久没用的缓存重转一份即可。
+pub const CACHE_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// 半成品 `.part` 超过这个时间还没被收尾，按孤儿处理（转码硬超时是 20 分钟）。
+const PART_MAX_AGE: Duration = Duration::from_secs(60 * 60);
+
+/// 最近一次清理后的转码缓存占用（字节），供 `get_metrics` 只读上报。
+static CACHE_BYTES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// 最近一次清理后统计到的转码缓存占用（字节；`0` = 还没清理过）。
+#[must_use]
+pub fn cache_bytes() -> u64 {
+    CACHE_BYTES.load(Ordering::Relaxed)
+}
+
+/// 一次转码缓存清理的结果（给日志/自检用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CachePruneReport {
+    /// 删掉的文件数（含孤儿 `.part`）。
+    pub removed: usize,
+    /// 删掉的字节数。
+    pub removed_bytes: u64,
+    /// 剩下的文件数。
+    pub remaining: usize,
+    /// 剩下的字节数。
+    pub remaining_bytes: u64,
+}
+
+/// 是否是本模块写出的缓存文件名（`<64 位小写十六进制>.<扩展名>[.part]`）。
+fn is_cache_name(name: &str) -> bool {
+    let stem = name.strip_suffix(".part").unwrap_or(name);
+    let stem = stem.rsplit_once('.').map(|(stem, _)| stem).unwrap_or(stem);
+    stem.len() == 64
+        && stem
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// 清理转码缓存目录。
+///
+/// - `keep`：**仍可能被任务用到**的缓存文件（`queued` / `running` / `ready`
+///   三种状态的 job 的 `cache_path`）。它们即使超过预算或年龄也不删——否则
+///   会出现"任务还在排队/马上要播，缓存却被清理掉"的自伤。
+/// - 先删超龄的，再按 mtime 从旧到新删到预算内。
+/// - 只在这个目录里认 `.part`：超过 [`PART_MAX_AGE`] 的视为孤儿（进程被
+///   SIGKILL 留下的）；新鲜的 `.part` 可能是正在写的任务，留着。
+///
+/// 目录不存在或不可读时返回空报告——清理失败不是正确性问题。
+#[must_use]
+pub fn prune_cache(
+    dir: &Path,
+    budget_bytes: u64,
+    max_age: Duration,
+    keep: &HashSet<PathBuf>,
+) -> CachePruneReport {
+    prune_cache_at(dir, budget_bytes, max_age, keep, SystemTime::now())
+}
+
+fn prune_cache_at(
+    dir: &Path,
+    budget_bytes: u64,
+    max_age: Duration,
+    keep: &HashSet<PathBuf>,
+    now: SystemTime,
+) -> CachePruneReport {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return CachePruneReport::default();
+    };
+    let mut report = CachePruneReport::default();
+    let mut live: Vec<(PathBuf, u64, SystemTime, bool)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !is_cache_name(&name) {
+            // 缓存目录里只该有我们写的 `<sha256>.<容器>[.part]`；陌生文件不碰
+            // （用户可能把 XDG_CACHE_HOME 指到奇怪的地方，误删别人的东西最糟）。
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(now);
+        let age = now.duration_since(modified).ok();
+        let is_part = name.ends_with(".part");
+        if is_part {
+            // 半成品要么是孤儿（删），要么可能正在写（留，且不计入预算）。
+            if age.is_some_and(|age| age > PART_MAX_AGE) && std::fs::remove_file(&path).is_ok() {
+                report.removed += 1;
+                report.removed_bytes += meta.len();
+            }
+            continue;
+        }
+        let protected = keep.contains(&path);
+        if !protected && age.is_some_and(|age| age > max_age) {
+            if std::fs::remove_file(&path).is_ok() {
+                report.removed += 1;
+                report.removed_bytes += meta.len();
+            }
+            continue;
+        }
+        live.push((path, meta.len(), modified, protected));
+    }
+    report.remaining = live.len();
+    report.remaining_bytes = live.iter().map(|(_, len, _, _)| *len).sum();
+    if report.remaining_bytes > budget_bytes {
+        // 先淘汰年龄最旧的**未被保护**条目；被保护的不动（它们还要用）。
+        live.sort_by_key(|(_, _, modified, protected)| (*protected, *modified));
+        for (path, len, _, protected) in &live {
+            if report.remaining_bytes <= budget_bytes {
+                break;
+            }
+            if *protected {
+                continue;
+            }
+            if std::fs::remove_file(path).is_ok() {
+                report.removed += 1;
+                report.removed_bytes += len;
+                report.remaining -= 1;
+                report.remaining_bytes -= len;
+            }
+        }
+    }
+    CACHE_BYTES.store(report.remaining_bytes, Ordering::Relaxed);
+    report
+}
+
 fn cleanup_parts_in(dir: &Path) -> usize {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
@@ -1441,17 +1631,96 @@ mod tests {
         }
     }
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "liuguang-transcode-{name}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// 独占的临时目录；**用例结束自动删除**（临时目录不是垃圾场）。
+    fn temp_dir(name: &str) -> crate::testing::TempDir {
+        crate::testing::TempDir::new(&format!("liuguang-transcode-{name}"))
+    }
+
+    /// 缓存清理：超龄的删、孤儿 `.part` 删、`keep` 里的一律保护、陌生文件不碰。
+    #[test]
+    fn prune_cache_drops_stale_and_orphan_parts_but_keeps_active_jobs() {
+        let dir = temp_dir("prune-cache");
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000);
+        let write = |name: &str, bytes: usize, age_secs: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![7u8; bytes]).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(now - std::time::Duration::from_secs(age_secs)))
+                .unwrap();
+            path
+        };
+        let key = |byte: char| byte.to_string().repeat(64);
+        let stale = write(
+            &format!("{}.mkv", key('a')),
+            100,
+            CACHE_MAX_AGE.as_secs() + 60,
+        );
+        let active = write(
+            &format!("{}.mkv", key('b')),
+            500,
+            CACHE_MAX_AGE.as_secs() + 60,
+        );
+        let orphan = write(
+            &format!("{}.mkv.part", key('c')),
+            50,
+            PART_MAX_AGE.as_secs() + 60,
+        );
+        let fresh_part = write(&format!("{}.mkv.part", key('d')), 50, 60);
+        let foreign = write("notes.txt", 5, CACHE_MAX_AGE.as_secs() + 60);
+        let keep: HashSet<PathBuf> = std::iter::once(active.clone()).collect();
+
+        let report = prune_cache_at(&dir, u64::MAX, CACHE_MAX_AGE, &keep, now);
+
+        assert!(!stale.exists(), "超龄缓存应被删除");
+        assert!(active.exists(), "keep 里的缓存即使超龄也要保留");
+        assert!(!orphan.exists(), "超过 1 小时的 .part 视为孤儿");
+        assert!(fresh_part.exists(), "新鲜的 .part 可能正在写，不能删");
+        assert!(foreign.exists(), "陌生文件不属于缓存，不能删");
+        assert_eq!(report.removed, 2);
+        assert_eq!(report.removed_bytes, 150);
+        assert_eq!(report.remaining, 1);
+        assert_eq!(report.remaining_bytes, 500);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_cache_evicts_the_oldest_unprotected_until_within_budget() {
+        let dir = temp_dir("prune-budget");
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000);
+        let write = |byte: char, age_secs: u64| {
+            let path = dir.join(format!("{}.mkv", byte.to_string().repeat(64)));
+            std::fs::write(&path, vec![7u8; 100]).unwrap();
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(now - std::time::Duration::from_secs(age_secs)))
+                .unwrap();
+            path
+        };
+        let oldest = write('a', 300);
+        let protected = write('b', 200);
+        let newest = write('c', 100);
+        let keep: HashSet<PathBuf> = std::iter::once(protected.clone()).collect();
+
+        // 300 字节 > 250 预算：只淘汰最旧的未保护项，保护项与更新的留着。
+        let report = prune_cache_at(&dir, 250, CACHE_MAX_AGE, &keep, now);
+
+        assert!(!oldest.exists(), "预算不够时先淘汰最旧的未保护缓存");
+        assert!(protected.exists(), "保护项不能被预算淘汰");
+        assert!(newest.exists(), "淘汰一个就够，不该多删");
+        assert_eq!(report.removed, 1);
+        assert_eq!(report.remaining_bytes, 200);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_cache_on_missing_dir_reports_nothing() {
+        let dir = temp_dir("prune-missing");
+        std::fs::remove_dir_all(&dir).ok();
+        let report = prune_cache(&dir, 1024, CACHE_MAX_AGE, &HashSet::new());
+        assert_eq!(report, CachePruneReport::default());
     }
 
     #[test]

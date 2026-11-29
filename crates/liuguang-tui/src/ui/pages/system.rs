@@ -35,6 +35,15 @@ pub fn render(f: &mut Frame, area: Rect, st: &AppState) {
             cols,
         ),
         kv(
+            "磁盘缓存",
+            &format!(
+                "缩略图 {:.1} MiB / 转码 {:.1} MiB",
+                m.thumb_disk_bytes as f64 / (1024.0 * 1024.0),
+                m.transcode_disk_bytes as f64 / (1024.0 * 1024.0)
+            ),
+            cols,
+        ),
+        kv(
             "暂停状态",
             st.active_pause_reason().unwrap_or("运行中"),
             cols,

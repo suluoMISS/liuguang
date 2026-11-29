@@ -468,6 +468,18 @@ pub struct ServerHandle {
     socket_path: PathBuf,
 }
 
+impl Drop for IpcServer {
+    /// 绑定者被直接丢弃时把 socket 文件一起删掉。
+    ///
+    /// `ServerHandle` 正常路径自己会删；但没有句柄的绑定（测试、诊断工具、
+    /// 启动失败后的清理）以前会在 `/tmp` 留下 0 字节死 socket——残留堆积正是
+    /// tmpfs 配额耗尽事故的形态之一。`remove_file` 出错（崩溃清理、并发删）
+    /// 一律忽略，不改变丢弃语义。
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.config.socket_path);
+    }
+}
+
 impl ServerHandle {
     /// 请求停机并等待线程退出；清理 socket 文件。
     pub fn shutdown(mut self) {
@@ -779,7 +791,58 @@ mod tests {
     use crate::protocol::{AcceptedResult, ErrorKind};
     use std::sync::atomic::AtomicU32;
 
+    /// 清理上一个（已退出的）测试进程遗留的 socket 文件。
+    ///
+    /// 这些文件是 0 字节，但会一直堆在 /tmp：真实事故是 6301 个残留把 tmpfs
+    /// 配额吃满，随后连 harness 启动 shell 都失败（EDQUOT）。只删"进程已不存在
+    /// 且 5 分钟未改动"的文件，避免误删并发测试进程正在用的 socket。
+    fn cleanup_stale_sockets() {
+        static ONCE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        ONCE.get_or_init(|| {
+            let Ok(entries) = std::fs::read_dir(std::env::temp_dir()) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some(rest) = name.strip_prefix("liuguang-ipc-") else {
+                    continue;
+                };
+                if !rest.ends_with(".sock") {
+                    continue;
+                }
+                let Some(pid) = rest
+                    .trim_end_matches(".sock")
+                    .rsplit('-')
+                    .nth(1)
+                    .and_then(|s| s.parse::<u32>().ok())
+                else {
+                    continue;
+                };
+                // 同进程也可能留下"没人监听"的 socket（子进程被 kill）：连接试一下，
+                // 连不上就是死文件，可以安全删除。
+                if pid == std::process::id() {
+                    if std::os::unix::net::UnixStream::connect(entry.path()).is_err() {
+                        let _ = std::fs::remove_file(entry.path());
+                    }
+                    continue;
+                }
+                let alive = std::path::Path::new(&format!("/proc/{pid}")).exists();
+                let fresh = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age.as_secs() < 300);
+                if !alive && !fresh {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        });
+    }
+
     fn test_socket(name: &str) -> PathBuf {
+        cleanup_stale_sockets();
         let mut p = std::env::temp_dir();
         p.push(format!(
             "liuguang-ipc-{name}-{}-{}.sock",

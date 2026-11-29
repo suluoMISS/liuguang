@@ -276,18 +276,46 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
-    /// 每次用独立临时目录，避免测试之间互相影响（不引第三方 crate）。
-    fn temp_dir(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "liuguang-config-store-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// 测试用的独占临时目录，**Drop 时删除**。
+    ///
+    /// 早先每次 `cargo test` 都往 `$TMPDIR` 里留一份（几万个之后把 /tmp 的
+    /// 用户配额吃满，之后任何需要写临时文件的进程都 `EDQUOT`，表现成一串
+    /// 毫不相干的灵异失败——连 `bash` 都起不来）。测试必须自己收尾。
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!(
+                "liuguang-config-store-{tag}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = std::path::Path;
+
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    impl AsRef<std::path::Path> for TempDir {
+        fn as_ref(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
     }
 
     fn write_config(dir: &Path, body: &str) -> PathBuf {
@@ -320,7 +348,7 @@ remember = "别删我"
 
     #[test]
     fn writes_only_requested_keys_and_keeps_comments() {
-        let dir = temp_dir("keep");
+        let dir = TempDir::new("keep");
         let path = write_config(&dir, BASE);
 
         let mut config = Config::default();
@@ -361,7 +389,7 @@ remember = "别删我"
 
     #[test]
     fn written_file_still_loads() {
-        let dir = temp_dir("reload");
+        let dir = TempDir::new("reload");
         // 不带未知段（`Config` 是 `deny_unknown_fields`，未知顶层段本来就读不进来）
         let path = write_config(&dir, BASE.split("# 用户自己留的未知段").next().unwrap());
 
@@ -391,7 +419,7 @@ remember = "别删我"
 
     #[test]
     fn creates_missing_output_section() {
-        let dir = temp_dir("create");
+        let dir = TempDir::new("create");
         let path = write_config(&dir, "[display]\nbackend = \"auto\"\n");
 
         let mut config = Config::default();
@@ -413,7 +441,7 @@ remember = "别删我"
 
     #[test]
     fn clears_direction_when_none() {
-        let dir = temp_dir("direction");
+        let dir = TempDir::new("direction");
         let path = write_config(
             &dir,
             "[transition]\nenabled = true\neffect = \"slide\"\nduration_ms = 300\neasing = \"linear\"\ndirection = \"left\"\n",
@@ -433,7 +461,7 @@ remember = "别删我"
 
     #[test]
     fn rejects_invalid_toml_without_touching_the_file() {
-        let dir = temp_dir("invalid");
+        let dir = TempDir::new("invalid");
         let path = write_config(&dir, "这不是 TOML [[[\n");
         let before = std::fs::read_to_string(&path).unwrap();
 
@@ -446,7 +474,7 @@ remember = "别删我"
 
     #[test]
     fn empty_preferences_is_a_noop() {
-        let dir = temp_dir("noop");
+        let dir = TempDir::new("noop");
         let path = write_config(&dir, BASE);
         persist(&path, &Config::default(), &BTreeSet::new()).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), BASE);
@@ -454,7 +482,7 @@ remember = "别删我"
 
     #[test]
     fn missing_file_bootstraps_and_directory_reports_read_error() {
-        let dir = temp_dir("missing");
+        let dir = TempDir::new("missing");
         let path = dir.join("nope.toml");
         let mut prefs = BTreeSet::new();
         prefs.insert(Preference::Transitions);
@@ -469,7 +497,7 @@ remember = "别删我"
 
     #[test]
     fn no_temporary_file_is_left_behind() {
-        let dir = temp_dir("tmp");
+        let dir = TempDir::new("tmp");
         let path = write_config(&dir, BASE);
         let mut prefs = BTreeSet::new();
         prefs.insert(Preference::Transitions);

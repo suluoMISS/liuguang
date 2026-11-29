@@ -22,10 +22,10 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use liuguang_media::thumbnail::Thumbnail;
 
@@ -793,7 +793,13 @@ impl Service {
 
 impl Drop for Service {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
+        // `stop` 必须在**等待用的同一把锁**下置位：worker 是"持锁检查 stop →
+        // 无锁外条件 → 原子地 wait 释放锁"，若这里不持锁就置位并 notify，
+        // 通知可能落在 worker 进入 wait 之前（丢唤醒 → 线程永远不醒 → join 卡死）。
+        {
+            let _guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.stop.store(true, Ordering::Release);
+        }
         self.wake.notify_all();
         for handle in self.workers.drain(..) {
             let _ = handle.join();
@@ -835,19 +841,30 @@ fn worker_loop(
                     break job;
                 }
                 counters.queue_depth.store(0, Ordering::Relaxed);
-                let idle_expired = gst_child.is_some()
+                // 有子进程时按短周期复查它的空闲上限（只占刚处理过请求后的
+                // 一个 2s 窗口）；没有子进程时用无超时等待：提交与 Drop 都会
+                // notify，队列检查与等待在同一把锁下，通知不会丢，空闲零唤醒。
+                let child_alive = gst_child.is_some();
+                if child_alive
                     && guard.inflight.is_empty()
-                    && idle_since.elapsed() >= CHILD_IDLE_TIMEOUT;
-                if idle_expired {
+                    && idle_since.elapsed() >= CHILD_IDLE_TIMEOUT
+                {
                     drop(guard);
                     drop(gst_child.take());
                     trim_heap();
                     guard = state.lock().unwrap_or_else(|e| e.into_inner());
                     continue;
                 }
-                guard = match wake.wait_timeout(guard, Duration::from_millis(500)) {
-                    Ok((guard, _)) => guard,
-                    Err(poisoned) => poisoned.into_inner().0,
+                guard = if child_alive {
+                    match wake.wait_timeout(guard, Duration::from_millis(500)) {
+                        Ok((guard, _)) => guard,
+                        Err(poisoned) => poisoned.into_inner().0,
+                    }
+                } else {
+                    match wake.wait(guard) {
+                        Ok(guard) => guard,
+                        Err(poisoned) => poisoned.into_inner(),
+                    }
                 };
             }
         };
@@ -1309,6 +1326,151 @@ fn read_cached_png(path: &Path, limit: usize) -> Option<(Vec<u8>, u32, u32)> {
     Some((bytes, w, h))
 }
 
+/// 缩略图磁盘缓存预算（默认 256 MiB）。
+///
+/// 缩略图单张 ≤ 700 KiB，256 MiB 大约 370 张；再大的浏览历史按 mtime
+/// 从旧到新淘汰。预算是**兜底**，不是配额：正常情况下同时可见的缩略图很少。
+pub const DISK_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
+/// 缩略图磁盘缓存最长保留（30 天）。更久没用过的缩略图重解一次即可。
+pub const DISK_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// 最近一次清理时统计到的磁盘缓存占用（字节）。
+static DISK_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// 上次清理之后**新写入**的字节数（用于估算当前占用并触发下一次清理）。
+///
+/// 只做加法：清理线程重新扫目录后会把 [`DISK_BYTES`] 校正为实测值并清零它；
+/// 两次统计之间与清理并发写入最多让估算短暂偏低，不影响"超预算就清理"。
+static DISK_GROWTH: AtomicU64 = AtomicU64::new(0);
+
+/// 超出预算这么多字节再触发清理，避免刚压到预算边缘时每写一张都扫一遍目录。
+const PRUNE_SLACK_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 当前磁盘缓存占用的估算值（最近一次实测 + 之后新写入的字节）。
+#[must_use]
+pub fn disk_bytes() -> u64 {
+    DISK_BYTES
+        .load(Ordering::Relaxed)
+        .saturating_add(DISK_GROWTH.load(Ordering::Relaxed))
+}
+
+/// 估算占用是否已经超出预算（供 daemon 的空闲维护按时触发清理）。
+#[must_use]
+pub fn needs_prune() -> bool {
+    disk_bytes() > DISK_BUDGET_BYTES.saturating_add(PRUNE_SLACK_BYTES)
+}
+
+/// 一次磁盘缓存清理的结果（给日志/自检用）。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PruneReport {
+    /// 删掉的文件数。
+    pub removed: usize,
+    /// 删掉的字节数。
+    pub removed_bytes: u64,
+    /// 剩下的文件数。
+    pub remaining: usize,
+    /// 剩下的字节数。
+    pub remaining_bytes: u64,
+}
+
+/// 清理缩略图磁盘缓存：先删超过 `max_age` 的，再按 mtime 从旧到新删到预算内。
+///
+/// 为什么按 mtime：缓存文件名是内容哈希（`<sha256>.png`），不带任何顺序；
+/// mtime 是"最后一次被写入/重建"的时间，与 LRU 的"最后使用"足够接近，
+/// 也不必为每次命中再写一次文件元数据（那会把读缓存变成写放大）。
+///
+/// 只处理本模块写出的 `<key>.png`：以 `.` 开头的半成品（`.{key}.{pid}.{seq}
+/// .png.part`）可能是别的进程正在写，陌生文件也可能有别人的用途，都不碰。
+/// 目录不存在或不可读时返回空报告——清理失败不是正确性问题。
+#[must_use]
+pub fn prune_disk(dir: &Path, budget_bytes: u64, max_age: Duration) -> PruneReport {
+    prune_disk_at(dir, budget_bytes, max_age, SystemTime::now())
+}
+
+fn prune_disk_at(dir: &Path, budget_bytes: u64, max_age: Duration, now: SystemTime) -> PruneReport {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return PruneReport::default();
+    };
+    let mut report = PruneReport::default();
+    let mut live: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if name.starts_with('.') || !name.ends_with(".png") {
+            continue;
+        }
+        let modified = meta.modified().unwrap_or(now);
+        let aged = now
+            .duration_since(modified)
+            .map(|age| age > max_age)
+            .unwrap_or(false);
+        if aged {
+            if std::fs::remove_file(entry.path()).is_ok() {
+                report.removed += 1;
+                report.removed_bytes += meta.len();
+            }
+            continue;
+        }
+        live.push((entry.path(), meta.len(), modified));
+    }
+    report.remaining = live.len();
+    report.remaining_bytes = live.iter().map(|(_, len, _)| *len).sum();
+    if report.remaining_bytes > budget_bytes {
+        live.sort_by_key(|(_, _, modified)| *modified);
+        for (path, len, _) in &live {
+            if report.remaining_bytes <= budget_bytes {
+                break;
+            }
+            if std::fs::remove_file(path).is_ok() {
+                report.removed += 1;
+                report.removed_bytes += len;
+                report.remaining -= 1;
+                report.remaining_bytes -= len;
+            }
+        }
+    }
+    DISK_BYTES.store(report.remaining_bytes, Ordering::Relaxed);
+    DISK_GROWTH.store(0, Ordering::Relaxed);
+    report
+}
+
+/// 后台清理一次缩略图磁盘缓存（daemon 启动、每次扫描完成后各调一次）。
+///
+/// 用进程级 `AtomicBool` 去重：上一次还没跑完就直接返回，避免两个线程同时
+/// 遍历/删除同一个目录（删除本身是幂等的，但没必要重复做）。
+pub fn prune_disk_in_background(dir: PathBuf) {
+    static RUNNING: AtomicBool = AtomicBool::new(false);
+    if RUNNING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let spawned = std::thread::Builder::new()
+        .name("liuguang-thumb-prune".to_string())
+        .spawn(move || {
+            let report = prune_disk(&dir, DISK_BUDGET_BYTES, DISK_MAX_AGE);
+            if report.removed > 0 || report.remaining_bytes > DISK_BUDGET_BYTES {
+                tracing::info!(
+                    removed = report.removed,
+                    removed_bytes = report.removed_bytes,
+                    remaining = report.remaining,
+                    remaining_bytes = report.remaining_bytes,
+                    "缩略图磁盘缓存已按预算清理"
+                );
+            }
+            RUNNING.store(false, Ordering::Release);
+        });
+    if let Err(error) = spawned {
+        // 起线程失败就放弃这次清理；别把"正在清理"永久置位。
+        RUNNING.store(false, Ordering::Release);
+        tracing::warn!(error = %error, "缩略图磁盘缓存清理线程启动失败");
+    }
+}
+
 /// 原子写缓存（`O_EXCL` 临时文件 → rename），失败清理临时文件。
 fn write_cache(dir: &Path, key: &str, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
@@ -1332,6 +1494,7 @@ fn write_cache(dir: &Path, key: &str, bytes: &[u8]) -> std::io::Result<()> {
         let _ = std::fs::remove_file(&part);
         return Err(e);
     }
+    DISK_GROWTH.fetch_add(bytes.len() as u64, Ordering::Relaxed);
     Ok(())
 }
 
@@ -1506,6 +1669,51 @@ mod tests {
     }
 
     /// 磁盘缓存命中：**不解码**也返回 PNG（读文件 + 读 IHDR 就够）。
+    /// 磁盘缓存清理：超龄的删、预算不够时淘汰最旧的、半成品与陌生文件不碰。
+    #[test]
+    fn prune_disk_enforces_age_and_budget_without_touching_foreign_files() {
+        let dir = std::env::temp_dir().join(format!("liuguang-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("建缓存目录");
+        let now = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2_000_000_000);
+        let write = |name: &str, bytes: usize, age_secs: u64| {
+            let path = dir.join(name);
+            std::fs::write(&path, vec![7u8; bytes]).expect("写缓存文件");
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(now - std::time::Duration::from_secs(age_secs)))
+                .expect("设置 mtime");
+            path
+        };
+        let aged = write("aged.png", 10, super::DISK_MAX_AGE.as_secs() + 60);
+        let oldest = write("oldest.png", 400, 300);
+        let newest = write("newest.png", 400, 60);
+        let part = write(".abc.png.part", 5, super::DISK_MAX_AGE.as_secs() + 60);
+        let foreign = write("notes.txt", 5, super::DISK_MAX_AGE.as_secs() + 60);
+
+        let report = super::prune_disk_at(&dir, 700, super::DISK_MAX_AGE, now);
+
+        assert!(!aged.exists(), "超龄缩略图应被删除");
+        assert!(!oldest.exists(), "预算不够时应先淘汰最旧的");
+        assert!(newest.exists(), "预算够用时不动最新缩略图");
+        assert!(part.exists(), "半成品可能正在被写，不能删");
+        assert!(foreign.exists(), "陌生文件不属于缓存，不能删");
+        assert_eq!(report.removed, 2);
+        assert_eq!(report.removed_bytes, 410);
+        assert_eq!(report.remaining, 1);
+        assert_eq!(report.remaining_bytes, 400);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prune_disk_on_missing_dir_reports_nothing() {
+        let dir =
+            std::env::temp_dir().join(format!("liuguang-prune-missing-{}", std::process::id()));
+        let report = super::prune_disk(&dir, 1024, super::DISK_MAX_AGE);
+        assert_eq!(report, super::PruneReport::default());
+    }
+
     #[test]
     fn disk_cache_hit_is_served_without_decoding() {
         let dir = std::env::temp_dir().join(format!("liuguang-t39-cache-{}", std::process::id()));

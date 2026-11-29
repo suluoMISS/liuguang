@@ -1,0 +1,27 @@
+# Liuguang —— 由 npm 包生成的 systemd 单元模板（liuguang-setup 会替换 @...@ 占位符）
+# 原文件 packaging/liuguang.service（RPM/手工部署向）**未被修改**；本模板是它的 npm 安装向副本。
+[Unit]
+Description=Liuguang decorative display daemon (DRM/KMS) — @INSTANCE_LABEL@
+Documentation=file:///usr/share/doc/liuguang/README.md
+After=systemd-logind.service
+Conflicts=getty@tty2.service
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=liuguang
+Group=liuguang-ctl
+SupplementaryGroups=video
+ExecStart=@EXEC@ --config @CONFIG@ --socket @SOCKET@ --state-file @STATE@
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=15
+@DIRECTIVES@
+UMask=0027
+CPUWeight=20
+IOWeight=20
+Environment=LIUGUANG_VIDEO_DMABUF=1
+
+[Install]
+WantedBy=multi-user.target

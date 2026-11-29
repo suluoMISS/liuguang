@@ -22,13 +22,14 @@
 
 pkgbase=liuguang
 pkgname=liuguang
-pkgver=0.3.3
+pkgver=0.3.4
 pkgrel=1
 pkgdesc='Linux 动态壁纸（桌面 Wayland 壁纸层 / 无头 DRM-KMS）'
 arch=('x86_64' 'aarch64')
 url='https://github.com/suluoMISS/liuguang'
 license=('MIT')
-options=('!lto')
+# release 构建已 strip 符号：不开 debug 包，避免产出空的 -debug
+options=('!lto' '!debug')
 
 # 源码就是这份 git 工作树：makepkg 在 `packaging/arch/` 里跑，源码树是它的上两级。
 # 这样每次 `makepkg` 打的就是**当前提交**，不会出现"包里的代码和仓库不一致"。

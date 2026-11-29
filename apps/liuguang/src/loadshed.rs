@@ -221,15 +221,48 @@ impl LoadShedder {
 
 /// 该档位下视频提交频率上限（`fps_limit` 的媒体层取值）。
 ///
-/// `base` 是配置值（`media.video_fps_limit`，校验保证 1..=240）。降载时**减半**
-/// 并保底 1fps：再低就没有"动态画面"可言了（壁纸机的降级方向是静态，
+/// `base` 是**已解析的**上限（配置值，或 `video_fps_limit = 0` 时按源帧率与
+/// 输出刷新率算出的值；daemon 侧 `Runtime::video_fps_limit` 负责解析）。降载时
+/// **减半**并保底 1fps：再低就没有"动态画面"可言了（壁纸机的降级方向是静态，
 /// 不是 0.2fps 的幻灯片）。
-pub fn fps_cap(base: u32, level: LoadLevel) -> f64 {
-    let base = f64::from(base.max(1));
+pub fn fps_cap(base: f64, level: LoadLevel) -> f64 {
+    let base = base.clamp(1.0, 240.0);
     match level {
         LoadLevel::Normal => base,
         LoadLevel::Shed => (base / 2.0).max(1.0),
     }
+}
+
+/// 解析"视频提交上限"的最终值（`None` = 不限制）。
+///
+/// - `configured = 0`（默认）= 跟随源帧率，且不超过输出刷新率：30/60/120fps
+///   素材都按自己的帧率提交，不人为减半；输出刷新率未知时按源帧率走。
+/// - `configured = 1..=240` = 用户显式指定的固定上限（会主动跳帧，只在省电
+///   场景该用）。
+/// - CPU 降载档位在解析结果上再减半（见 [`fps_cap`]）。
+///
+/// 抽成纯函数是为了让"0 到底解析成什么"可测，不必构造整个 `Runtime`。
+pub fn resolve_fps_limit(
+    configured: u32,
+    source_fps: Option<f64>,
+    refresh_hz: f64,
+    level: LoadLevel,
+) -> Option<f64> {
+    let base = if configured == 0 {
+        let refresh = if refresh_hz.is_finite() && refresh_hz > 0.0 {
+            refresh_hz.min(240.0)
+        } else {
+            // 刷新率未知：不要凭空设上限，让播放器按源帧率走。
+            240.0
+        };
+        match source_fps {
+            Some(fps) if fps.is_finite() && fps > 0.0 => fps.min(refresh),
+            _ => refresh,
+        }
+    } else {
+        f64::from(configured)
+    };
+    Some(fps_cap(base, level).clamp(1.0, 240.0))
 }
 
 /// 一次 `/proc` 读取（PSI 优先，回退 loadavg）。
@@ -498,12 +531,12 @@ mod tests {
         // "关闭降载"要验证的不变量是 **LoadShedder 永不进入 Shed 档**，
         // 于是 `fps_cap(base, shed.level())` 恒等于配置值 —— 这才是真实行为。
         assert_eq!(
-            fps_cap(30, LoadLevel::Shed),
+            fps_cap(30.0, LoadLevel::Shed),
             15.0,
             "Shed 档固定半速（纯函数契约）"
         );
         assert_eq!(
-            fps_cap(30, shed.level()),
+            fps_cap(30.0, shed.level()),
             30.0,
             "关闭降载时档位恒为 Normal，上限即配置值"
         );
@@ -536,13 +569,55 @@ mod tests {
 
     #[test]
     fn shed_halves_the_submit_rate_but_never_below_one_fps() {
-        assert_eq!(fps_cap(30, LoadLevel::Normal), 30.0);
-        assert_eq!(fps_cap(30, LoadLevel::Shed), 15.0);
-        assert_eq!(fps_cap(1, LoadLevel::Shed), 1.0, "1fps 配置不得被压成 0.5");
+        assert_eq!(fps_cap(30.0, LoadLevel::Normal), 30.0);
+        assert_eq!(fps_cap(30.0, LoadLevel::Shed), 15.0);
         assert_eq!(
-            fps_cap(0, LoadLevel::Shed),
+            fps_cap(1.0, LoadLevel::Shed),
+            1.0,
+            "1fps 配置不得被压成 0.5"
+        );
+        assert_eq!(
+            fps_cap(0.0, LoadLevel::Shed),
             1.0,
             "非法 0 也不该产出 0（=不限速的假象）"
+        );
+    }
+
+    #[test]
+    fn auto_limit_follows_source_fps_and_caps_at_refresh() {
+        // 0 = 跟随源帧率：120fps 素材在 165Hz 面板上就该按 120 提交（完整播放），
+        // 而不是被历史默认值 60 减半。
+        assert_eq!(
+            resolve_fps_limit(0, Some(120.0), 165.002, LoadLevel::Normal),
+            Some(120.0)
+        );
+        assert_eq!(
+            resolve_fps_limit(0, Some(60.0), 165.002, LoadLevel::Normal),
+            Some(60.0)
+        );
+        // 源帧率超过面板刷新率：只能按面板的来（否则全是迟到帧）。
+        assert_eq!(
+            resolve_fps_limit(0, Some(300.0), 60.0, LoadLevel::Normal),
+            Some(60.0)
+        );
+        // 源帧率未知：不设人为上限（按 240 收口）。
+        assert_eq!(
+            resolve_fps_limit(0, None, 165.002, LoadLevel::Normal),
+            Some(165.002)
+        );
+        // 刷新率未知（mock/headless）：按源帧率走。
+        assert_eq!(
+            resolve_fps_limit(0, Some(30.0), 0.0, LoadLevel::Normal),
+            Some(30.0)
+        );
+        // 显式固定值保持旧语义，降载减半。
+        assert_eq!(
+            resolve_fps_limit(60, Some(120.0), 165.002, LoadLevel::Normal),
+            Some(60.0)
+        );
+        assert_eq!(
+            resolve_fps_limit(120, Some(120.0), 165.002, LoadLevel::Shed),
+            Some(60.0)
         );
     }
 

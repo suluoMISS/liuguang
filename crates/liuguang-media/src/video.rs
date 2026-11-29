@@ -33,6 +33,17 @@ use std::collections::VecDeque;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+/// 按系数缩放时长（`factor > 1` 变长、`< 1` 变短）。
+///
+/// 只用于播放节奏换算：非有限/非正系数原样返回，`Duration` 溢出也退回原值
+/// （宁可按原速播，不要因为换算失败卡住时间轴）。
+fn scale_duration(base: Duration, factor: f64) -> Duration {
+    if !factor.is_finite() || factor <= 0.0 {
+        return base;
+    }
+    Duration::try_from_secs_f64(base.as_secs_f64() * factor).unwrap_or(base)
+}
+
 /// 解码器种类（可观测状态的一部分）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DecoderKind {
@@ -268,6 +279,18 @@ const MAX_FILL_PER_CALL: usize = 4;
 pub struct VideoPlayer<P: FrameProducer> {
     producer: P,
     options: VideoOptions,
+    /// 播放节奏系数（`1.0` = 原速呈现；`<1.0` = 按同比例放慢）。
+    ///
+    /// 用途：把播放节奏对齐到**输出刷新率的整数分频**。典型例子是 30 fps 内容
+    /// 播在 165 Hz 面板上——每帧要占 5.5 个刷新周期，合成器只能交替停留 5/6 个
+    /// 周期（实测提交间隔 30.3/36.4 ms 两簇）。压到 `165/6 = 27.5 fps`
+    /// （`rate = 27.5/30 ≈ 0.917`）后每帧恒定 6 个周期，慢摇镜头不再一顿一顿；
+    /// 代价是整段慢 8.3%（壁纸无音轨，速度不敏感）。
+    ///
+    /// 语义：媒体时间轴按 `rate` 缩放——帧的墙钟到期时刻是 `epoch + pts/rate`，
+    /// 水位与过期判据里的"媒体现在"是 `(now - epoch) * rate`，因此丢帧判据、
+    /// fps 上限与循环重播的时间轴语义全部保持一致（不是"延迟出队"那种补丁）。
+    pace_rate: f64,
     queue: VecDeque<QueuedFrame>,
     /// 单调时间轴起点（首次 poll 或循环重播时锚定）。
     epoch: Option<Instant>,
@@ -308,6 +331,7 @@ impl<P: FrameProducer> VideoPlayer<P> {
         Ok(Self {
             producer,
             options,
+            pace_rate: 1.0,
             queue: VecDeque::new(),
             epoch: None,
             paused: false,
@@ -353,6 +377,43 @@ impl<P: FrameProducer> VideoPlayer<P> {
         self.options
     }
 
+    /// 当前播放节奏系数（`1.0` = 原速）。
+    pub const fn pace_rate(&self) -> f64 {
+        self.pace_rate
+    }
+
+    /// 设置播放节奏系数（`now` 用于运行中改节奏时保持媒体位置连续）。
+    ///
+    /// 只接受 `0.5..=2.0` 的有限值；其余按 `1.0`（原速）处理。运行中调用会把
+    /// 时间轴起点重新锚定到"当前媒体位置"，避免改节奏瞬间跳帧或丢帧。
+    pub fn set_pace_rate(&mut self, rate: f64, now: Instant) {
+        let rate = if rate.is_finite() && rate > 0.0 {
+            rate.clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        if (rate - self.pace_rate).abs() <= f64::EPSILON {
+            return;
+        }
+        if let Some(epoch) = self.epoch {
+            // 旧节奏下的媒体位置 = (now - epoch) * 旧 rate；换算成新节奏的 epoch。
+            let media = scale_duration(now.saturating_duration_since(epoch), self.pace_rate);
+            let wall = scale_duration(media, 1.0 / rate);
+            self.epoch = Some(now.checked_sub(wall).unwrap_or(now));
+        }
+        self.pace_rate = rate;
+    }
+
+    /// 媒体时间 → 墙钟时长（`<<1` 时把每一帧都往后摊）。
+    fn wall_span(&self, media: Duration) -> Duration {
+        scale_duration(media, 1.0 / self.pace_rate)
+    }
+
+    /// 墙钟时长 → 媒体时间（过期判据、水位都工作在媒体时间轴上）。
+    fn media_span(&self, wall: Duration) -> Duration {
+        scale_duration(wall, self.pace_rate)
+    }
+
     /// 下一次需要推进本视频源的**绝对**时刻（队首帧到期时间与输出 fps 门控取较晚者）。
     ///
     /// 上层据此休眠：用绝对时刻而非"相对间隔"可避免把 tick 自身耗时累加进
@@ -362,7 +423,7 @@ impl<P: FrameProducer> VideoPlayer<P> {
     pub fn next_deadline(&self) -> Option<Instant> {
         let epoch = self.epoch?;
         let head = self.queue.front()?;
-        let due = epoch.checked_add(head.pts)?;
+        let due = epoch.checked_add(self.wall_span(head.pts))?;
         let gate = self.fps_gate_next_at();
         Some(gate.map_or(due, |g| due.max(g)))
     }
@@ -396,7 +457,7 @@ impl<P: FrameProducer> VideoPlayer<P> {
         let due = self
             .epoch
             .zip(self.queue.front())
-            .and_then(|(epoch, head)| epoch.checked_add(head.pts));
+            .and_then(|(epoch, head)| epoch.checked_add(self.wall_span(head.pts)));
         Some(match due.and_then(|due| due.checked_add(min_gap)) {
             Some(ceiling) => gate.min(ceiling),
             None => gate,
@@ -519,7 +580,7 @@ impl<P: FrameProducer> VideoPlayer<P> {
         let horizon = if self.queue.is_empty() {
             None
         } else {
-            let media_now = now.saturating_duration_since(epoch);
+            let media_now = self.media_span(now.saturating_duration_since(epoch));
             // 有 fps 门控 ⇒ 一个门周期内最多呈现一帧 ⇒ 更老的帧不可能被呈现。
             let age = match self.options.fps_limit {
                 Some(fps) if fps.is_finite() && fps > 0.0 => {
@@ -556,7 +617,7 @@ impl<P: FrameProducer> VideoPlayer<P> {
         let tolerance = self.options.drop_late_tolerance;
         loop {
             let pts = self.queue.front()?.pts;
-            let media_now = now.saturating_duration_since(epoch);
+            let media_now = self.media_span(now.saturating_duration_since(epoch));
             // 过期（pts 早于媒体时间 tolerance 以上）：丢弃继续看下一帧。
             if media_now > pts.saturating_add(tolerance) {
                 tracing::debug!(
@@ -575,7 +636,7 @@ impl<P: FrameProducer> VideoPlayer<P> {
                     self.reanchored += 1;
                     self.consecutive_late = 0;
                     // epoch = now − pts ⇒ 这一帧此刻到期。checked_sub 防 pts 超过进程运行时长。
-                    self.epoch = Some(now.checked_sub(pts).unwrap_or(now));
+                    self.epoch = Some(now.checked_sub(self.wall_span(pts)).unwrap_or(now));
                     tracing::debug!(
                         reanchored = self.reanchored,
                         dropped_late = self.dropped_late,
@@ -684,7 +745,13 @@ impl<P: FrameProducer> MediaSource for VideoPlayer<P> {
             // 判成"迟到"逐帧丢弃 —— 这是"播完一次就卡住/开头跳帧"的修复点。
             if self.reanchor_on_first_frame && !self.queue.is_empty() {
                 self.reanchor_on_first_frame = false;
-                self.epoch = Some(now);
+                // **按队首帧自己的 PTS 重锚**：`epoch = now` 只对"第一帧 pts=0"成立。
+                // 有些文件 seek 回起点后第一帧的 pts 并不为 0（首个关键帧在 1.3s，
+                // 或容器带起始偏移），此时 `due = epoch + pts` 会把整轮开头推迟
+                // 整整一个 pts——真机表现就是每播完一轮冻结 0.3–1.3 秒。
+                // 让这一帧"此刻到期"：`epoch = now − pts`，其后各帧按 PTS 间距推进。
+                let head_pts = self.queue.front().map_or(Duration::ZERO, |f| f.pts);
+                self.epoch = Some(now.checked_sub(self.wall_span(head_pts)).unwrap_or(now));
                 self.last_present_at = None;
             }
             if let Some(poll) = self.schedule_head(now) {
@@ -963,6 +1030,56 @@ mod tests {
 
     fn player(frames: &[(u64, u64)], options: VideoOptions) -> VideoPlayer<ScriptedProducer> {
         VideoPlayer::new(ScriptedProducer::new(frames, 100), options).unwrap()
+    }
+
+    #[test]
+    fn pace_rate_spreads_frames_evenly_without_dropping() {
+        // 30 fps 源（33.3 ms/帧）按 0.5 倍速呈现：每帧恒定 66.7 ms，
+        // 一帧都不该被丢——这是"对齐刷新率整数分频"的地基。
+        let frames: Vec<(Duration, u64)> = (0..20u64)
+            .map(|n| (Duration::from_micros(33_333 * n), n))
+            .collect();
+        let mut p = VideoPlayer::new(
+            SkippingProducer::new(frames),
+            VideoOptions {
+                lag_frames: 0,
+                queue_size: 3,
+                fps_limit: None,
+                drop_late_tolerance: Duration::from_millis(100),
+                looping: false,
+            },
+        )
+        .unwrap();
+        let mut now = Instant::now();
+        p.set_pace_rate(0.5, now);
+        let mut presented_at = Vec::new();
+        for _ in 0..4_000 {
+            match p.poll_frame(now).unwrap() {
+                FramePoll::Ready(_) => presented_at.push(now),
+                FramePoll::Pending { next_in } => {
+                    now += next_in.unwrap_or(Duration::from_millis(1));
+                }
+                FramePoll::Ended => break,
+            }
+        }
+        let st = p.stats();
+        assert!(
+            presented_at.len() >= 15,
+            "0.5 倍速下应几乎全部呈现，实际 {}（dropped_late={}）",
+            presented_at.len(),
+            st.dropped_late
+        );
+        assert_eq!(st.dropped_late, 0, "放慢节奏不该被判成迟到而丢帧");
+        let gaps: Vec<u128> = presented_at
+            .windows(2)
+            .map(|w| w[1].saturating_duration_since(w[0]).as_millis())
+            .collect();
+        for (i, gap) in gaps.iter().enumerate() {
+            assert!(
+                (64..=70).contains(gap),
+                "第 {i} 个呈现间隔应约为 66.7 ms（33.3/0.5），实际 {gap} ms：{gaps:?}"
+            );
+        }
     }
 
     fn frame_num(f: &DisplayFrame) -> u64 {
@@ -1727,6 +1844,100 @@ mod tests {
         );
     }
 
+    /// 第二轮的第一帧 pts 很大（真机：某 30fps 素材 seek 回起点后首帧 pts=1266ms）：
+    /// 重锚必须让这一帧"此刻到期"，否则整轮开头被推迟整整一个 pts（每轮冻结 1.3 s）。
+    struct KeyframeOffsetProducer {
+        pass: usize,
+        pos: usize,
+    }
+
+    impl KeyframeOffsetProducer {
+        fn frames(&self) -> &'static [(u64, u64)] {
+            if self.pass == 0 {
+                &[(0, 0), (33, 1)]
+            } else {
+                &[(1266, 2), (1300, 3)]
+            }
+        }
+    }
+
+    impl FrameProducer for KeyframeOffsetProducer {
+        fn info(&self) -> MediaInfo {
+            MediaInfo {
+                kind: MediaKind::Video,
+                width: 2,
+                height: 2,
+                duration: None,
+                source_fps: Some(30.0),
+                codec: Some("keyframe-offset".into()),
+            }
+        }
+
+        fn next_producer_frame(&mut self) -> Result<VideoPoll, MediaError> {
+            let frames = self.frames();
+            if self.pos >= frames.len() {
+                return Ok(VideoPoll::Ended);
+            }
+            let (pts, n) = frames[self.pos];
+            self.pos += 1;
+            let mock = MockProducer::new(2, 2, 1, Duration::ZERO);
+            Ok(VideoPoll::Frame {
+                pts: Duration::from_millis(pts),
+                frame: mock.make_frame(n),
+            })
+        }
+
+        fn seek_start(&mut self) -> Result<(), MediaError> {
+            self.pass += 1;
+            self.pos = 0;
+            Ok(())
+        }
+
+        fn decoder_kind(&self) -> DecoderKind {
+            DecoderKind::Software
+        }
+    }
+
+    #[test]
+    fn loop_resumes_immediately_when_the_first_frame_pts_is_not_zero() {
+        let mut p = VideoPlayer::new(
+            KeyframeOffsetProducer { pass: 0, pos: 0 },
+            VideoOptions {
+                lag_frames: 0,
+                queue_size: 3,
+                fps_limit: None,
+                drop_late_tolerance: Duration::from_millis(100),
+                looping: true,
+            },
+        )
+        .unwrap();
+        let t0 = Instant::now();
+        assert!(matches!(p.poll_frame(t0).unwrap(), FramePoll::Ready(_)));
+        assert!(matches!(
+            p.poll_frame(t0 + Duration::from_millis(33)).unwrap(),
+            FramePoll::Ready(_)
+        ));
+        // 第一轮播完 → 循环 seek：第二轮首帧 pts=1266ms，但重锚必须让它
+        // **此刻到期**。修前 `epoch = now` ⇒ due = now + 1266ms ⇒ 调用方拿到
+        // Pending{next_in≈1266ms}，真机表现就是每播完一轮冻结 1.3 秒。
+        let after_seek = t0 + Duration::from_millis(66);
+        match p.poll_frame(after_seek).unwrap() {
+            FramePoll::Ready(f) => assert_eq!(frame_num(&f), 2),
+            FramePoll::Pending { next_in } => {
+                panic!("循环首帧 pts 不为 0 时不得把整轮推迟：next_in={next_in:?}")
+            }
+            other => panic!("期望 Ready(2)，实际 {other:?}"),
+        }
+        // 紧随其后的一帧仍按 PTS 间距（1300-1266=34ms）到期。
+        match p
+            .poll_frame(after_seek + Duration::from_millis(34))
+            .unwrap()
+        {
+            FramePoll::Ready(f) => assert_eq!(frame_num(&f), 3),
+            other => panic!("期望 Ready(3)，实际 {other:?}"),
+        }
+    }
+
     #[test]
     fn queue_never_exceeds_bound() {
         let mut p = player(
@@ -1794,11 +2005,12 @@ mod tests {
             },
         );
         let t0 = Instant::now();
-        assert!(matches!(
-            p.poll_frame(t0).unwrap(),
-            FramePoll::Pending { .. }
-        ));
-        // t0+1s：三帧全部过期丢弃（单轮即可把已入队的三帧全部判过期）。
+        // 首帧 pts=200ms：按"此刻到期"呈现（异步重锚：不是先挂起 200ms）。
+        match p.poll_frame(t0).unwrap() {
+            FramePoll::Ready(f) => assert_eq!(frame_num(&f), 1),
+            other => panic!("首帧应立即呈现，实际 {other:?}"),
+        }
+        // t0+1s：余下两帧全部过期丢弃。
         let late = t0 + Duration::from_secs(1);
         let mut rounds = 0;
         let mut ended = false;
@@ -1814,8 +2026,8 @@ mod tests {
             }
         }
         let stats = p.stats();
-        assert_eq!(stats.dropped_late, 3, "三帧应全部按过期丢弃");
-        assert_eq!(stats.presented, 0, "过期帧不得呈现");
+        assert_eq!(stats.dropped_late, 2, "迟到的两帧应全部按过期丢弃");
+        assert_eq!(stats.presented, 1, "首帧已按时刻呈现");
         assert!(ended, "流末尾应在有限轮次内上报 Ended");
     }
 
@@ -1832,13 +2044,14 @@ mod tests {
             },
         );
         let t0 = Instant::now();
-        assert!(matches!(
-            p.poll_frame(t0).unwrap(),
-            FramePoll::Pending { .. }
-        ));
-        match p.poll_frame(t0 + Duration::from_millis(600)).unwrap() {
-            FramePoll::Ready(f) => assert_eq!(frame_num(&f), 2),
-            other => panic!("期望 Ready(2)，实际 {other:?}"),
+        match p.poll_frame(t0).unwrap() {
+            FramePoll::Ready(f) => assert_eq!(frame_num(&f), 1),
+            other => panic!("首帧应立即呈现，实际 {other:?}"),
+        }
+        // t0+1s：媒体时间 1200ms ⇒ pts=500 过期丢弃，pts=1500 尚未到期。
+        match p.poll_frame(t0 + Duration::from_secs(1)).unwrap() {
+            FramePoll::Pending { .. } => {}
+            other => panic!("期望 Pending（1500ms 未到期），实际 {other:?}"),
         }
         let stats = p.stats();
         assert_eq!(stats.dropped_late, 1);

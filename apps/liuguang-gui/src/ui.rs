@@ -941,6 +941,22 @@ pub fn blank_texture(width: i32, height: i32) -> gdk::Texture {
     })
 }
 
+/// 把 glibc 空闲的堆页归还给内核。
+///
+/// 为什么需要它：缩略图解码每次申请/释放 0.5 MB 级缓冲，glibc 的多 arena
+/// 策略会把峰值保留下来——进程 RSS 停在几百 MB 而实际存活对象只有几十 MB。
+/// `malloc_trim(0)` 在空闲时刻调用一次即可回收（glibc 会对所有 arena 加锁，
+/// 因此不要在高频路径调用）。
+#[allow(unsafe_code)]
+pub fn trim_heap() {
+    #[cfg(target_env = "gnu")]
+    // SAFETY: `malloc_trim` 只遍历 glibc 的 arena 并 madvise 空闲页，无参数、
+    // 无指针交换，从任意线程调用都是安全的；它不会影响仍存活的分配。
+    unsafe {
+        libc::malloc_trim(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

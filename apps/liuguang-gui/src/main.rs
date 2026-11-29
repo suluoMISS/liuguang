@@ -120,6 +120,8 @@ pub struct App {
     pub socket: PathBuf,
     pub cpu: gtk::Label,
     pub mem: gtk::Label,
+    /// 磁盘缓存占用（缩略图 / 转码），与守护进程 `get_metrics` 对应。
+    pub cache: gtk::Label,
     pub fps: gtk::Label,
     pub status_left: gtk::Label,
     pub thumb_accents: RefCell<HashMap<String, (u8, u8, u8)>>,
@@ -215,7 +217,7 @@ impl App {
         // 每张封面纹理 ≈ `max_width × max_height × 4` 字节（HiDPI 下 480×300 ≈ 0.55 MB）。
         // 40 张（≈22 MB）足以覆盖当前可视区与相邻滚动缓冲，
         // 更远的多余纹理淘汰后由 `refresh_visible` 重新请求（有磁盘缓存，代价只有 base64 解码）。
-        const TEXTURE_CACHE_CAP: usize = 48;
+        const TEXTURE_CACHE_CAP: usize = 32;
         let mut textures = self.textures.borrow_mut();
         textures.insert(key.clone(), texture);
         let mut order = self.texture_order.borrow_mut();
@@ -930,8 +932,9 @@ fn build_ui(gtk_app: &adw::Application, args: Args) {
 
     let cpu = gtk::Label::new(Some("CPU —"));
     let mem = gtk::Label::new(Some("内存 —"));
+    let cache = gtk::Label::new(Some("缓存 —"));
     let fps = gtk::Label::new(Some("— fps"));
-    for label in [&cpu, &mem, &fps] {
+    for label in [&cpu, &mem, &cache, &fps] {
         label.add_css_class("mono");
         label.add_css_class("small");
         label.set_xalign(0.0);
@@ -947,6 +950,7 @@ fn build_ui(gtk_app: &adw::Application, args: Args) {
     telemetry_box.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
     telemetry_box.append(&cpu);
     telemetry_box.append(&mem);
+    telemetry_box.append(&cache);
     let telemetry_pop = gtk::Popover::new();
     telemetry_pop.set_child(Some(&telemetry_box));
     let telemetry_btn = gtk::MenuButton::new();
@@ -1113,6 +1117,7 @@ fn build_ui(gtk_app: &adw::Application, args: Args) {
         socket: socket.clone(),
         cpu: cpu.clone(),
         mem: mem.clone(),
+        cache: cache.clone(),
         fps: fps.clone(),
         status_left: status_left.clone(),
         thumb_accents: RefCell::new(HashMap::new()),
@@ -1556,6 +1561,14 @@ fn build_ui(gtk_app: &adw::Application, args: Args) {
         });
     }
     window.present();
+
+    // 堆回收：缩略图解码会反复申请 0.5MB 级临时缓冲，glibc 的 arena 在峰值后
+    // 往往不还给内核（实测 GUI 稳态 RSS 350MB 里有 ~97MB 是 [heap]）。每 30s
+    // 空闲时调一次 malloc_trim，把空闲页交回去；对帧率没有影响（无解码进行中）。
+    glib::timeout_add_seconds_local(30, || {
+        ui::trim_heap();
+        glib::ControlFlow::Continue
+    });
     if std::env::var_os("LIUGUANG_GUI_DEBUG").is_some() {
         eprintln!(
             "[window] 恢复 {}x{} maximized={} 实际={}x{}",
@@ -2531,6 +2544,16 @@ fn update_statusbar(app: &Rc<App>) {
             .set_text(&format!("CPU {:.0}%", metrics.cpu_percent));
         app.mem
             .set_text(&format!("内存 {}", ui::human_size(metrics.mem_bytes)));
+        // 磁盘缓存：`get_metrics` 新增的 `thumb_disk_bytes` / `transcode_disk_bytes`
+        // （daemon 每 5 分钟兜底巡检后由清理线程上报，读到的就是当前实际占用）。
+        app.cache.set_text(&format!(
+            "缓存 缩略图 {} · 转码 {}",
+            ui::human_size(metrics.thumb_disk_bytes),
+            ui::human_size(metrics.transcode_disk_bytes)
+        ));
+        app.cache.set_tooltip_text(Some(
+            "磁盘缓存占用：缩略图（thumb_disk_bytes）与转码产物（transcode_disk_bytes）",
+        ));
         app.fps.set_text(&format!("{:.1} fps", metrics.fps));
     }
     let paused = status.as_ref().is_some_and(|status| status.paused);

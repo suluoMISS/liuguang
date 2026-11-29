@@ -6,8 +6,9 @@
 use std::collections::HashMap;
 use std::ffi::{CString, c_int};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::{VaapiError, ffi};
 
@@ -159,6 +160,58 @@ impl Drop for SharedDevice {
     }
 }
 
+/// 最近一次"取设备"的单调时刻（毫秒），用于闲置回收。
+///
+/// 共享设备缓存把 VA display / CUDA 上下文活到进程退出，换来切换壁纸时省掉
+/// 220–400ms 的 `vaInitialize`；但暂停/切静态之后它仍然占着驱动侧几百 MB。
+/// 这里记录最后使用时间，让 daemon 在"确实没人播视频"时把缓存整体拆掉。
+static LAST_DEVICE_USE_MS: AtomicU64 = AtomicU64::new(0);
+
+fn process_clock() -> &'static Instant {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now)
+}
+
+fn now_ms() -> u64 {
+    process_clock().elapsed().as_millis() as u64
+}
+
+fn mark_device_used() {
+    LAST_DEVICE_USE_MS.store(now_ms(), Ordering::Relaxed);
+}
+
+/// 拆掉闲置超过 `idle` 的共享 VA-API 设备缓存，返回拆掉的条目数。
+///
+/// 只在**没有解码器引用它**的时候才有意义：缓存里的那份 `AVBufferRef` 被移除时，
+/// 若仍有解码器持有自己的 `av_buffer_ref`，底层上下文会活到最后一份引用消失，
+/// 因此"提前清缓存"永远不会把正在用的设备拆掉——最坏情况只是下次要重新初始化。
+///
+/// 调用方必须是 daemon 主线程（不要从预读线程里调）：`vaTerminate`/`cuCtxDestroy`
+/// 的线程归属见 `producer.rs` 里 `Prefetch::returned` 的说明。
+pub fn release_idle_devices(idle: Duration) -> usize {
+    let now = now_ms();
+    let last = LAST_DEVICE_USE_MS.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < idle.as_millis() as u64 {
+        return 0;
+    }
+    let removed = match devices().lock() {
+        Ok(mut cache) => {
+            let before = cache.len();
+            cache.clear();
+            before
+        }
+        Err(_) => 0,
+    };
+    if removed > 0 {
+        tracing::info!(
+            removed,
+            idle_secs = idle.as_secs(),
+            "VA-API 设备缓存已闲置回收（下次播放视频会重新初始化）"
+        );
+    }
+    removed
+}
+
 fn devices() -> &'static Mutex<HashMap<PathBuf, SharedDevice>> {
     static DEVICES: OnceLock<Mutex<HashMap<PathBuf, SharedDevice>>> = OnceLock::new();
     DEVICES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -178,6 +231,8 @@ fn shared_device(render_node: &Path) -> Result<*mut ffi::AvBufferRef, VaapiError
         if reference.is_null() {
             return Err(VaapiError::Ffmpeg("av_buffer_ref 失败".into()));
         }
+        drop(cache);
+        mark_device_used();
         return Ok(reference);
     }
 
@@ -224,20 +279,42 @@ fn shared_device(render_node: &Path) -> Result<*mut ffi::AvBufferRef, VaapiError
         return Err(VaapiError::Ffmpeg("av_buffer_ref 失败".into()));
     }
     cache.insert(key, SharedDevice { reference: created });
+    drop(cache);
+    mark_device_used();
     Ok(reference)
 }
 
 /// 丢弃某个节点的共享设备（节点被拔掉/驱动重启/EGL CONTEXT_LOST 后调用；下次打开会重新初始化）。
+///
+/// 设备缓存与能力探测缓存同生共死：设备都重建了，探测结论也不能再信。
 pub fn forget_device(render_node: &Path) {
     if let Ok(mut cache) = devices().lock() {
         cache.remove(render_node);
     }
+    crate::forget_probe_cache_for(render_node);
 }
 
 /// 清空全部缓存的共享 VA-API 设备（系统休眠恢复或长阻塞重置时调用）。
 pub fn forget_all_devices() {
     if let Ok(mut cache) = devices().lock() {
         cache.clear();
+    }
+    crate::forget_probe_cache();
+}
+
+/// 预热共享设备缓存：真机首次 `av_hwdevice_ctx_create` 要 220–400ms，
+/// 放在 daemon 启动后台线程里付掉，用户第一次切到视频壁纸就不用等。
+///
+/// 返回是否预热成功。失败只是让下次真正打开时再试一次，不影响播放。
+pub fn warm_shared_device(render_node: &Path) -> bool {
+    match shared_device(render_node) {
+        Ok(mut reference) => {
+            // SAFETY: `shared_device` 返回我们拥有的引用，这里立即释放自己那一份，
+            // 缓存里的那份仍然有效（下次打开时 `av_buffer_ref` 复用）。
+            unsafe { ffi::av_buffer_unref(&raw mut reference) };
+            true
+        }
+        Err(_) => false,
     }
 }
 

@@ -372,6 +372,7 @@ fn security_path_checks() {
         resp.error.unwrap().code,
         liuguang_ipc::ErrorKind::UnknownOutput
     );
+    let _ = std::fs::remove_file(&outside);
     d.stop();
 }
 

@@ -26,9 +26,13 @@ mod gpu_pressure;
 mod loadshed;
 mod power_watch;
 mod probe;
+#[cfg(target_os = "linux")]
+mod refresh_match;
 mod scan;
 mod show;
 mod sysstat;
+#[cfg(test)]
+mod testing;
 mod thumb;
 #[cfg_attr(not(feature = "vaapi"), allow(dead_code))]
 mod transcode;

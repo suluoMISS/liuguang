@@ -50,6 +50,36 @@ const MAX_INFLIGHT: usize = 6;
 // 抖动（4K60 实测仍稳定 60fps），同时比 3 少常驻一个输出缓冲（2560×1600 ≈ 16.4 MB）。
 const DEFAULT_PREFETCH: usize = 2;
 
+/// 当前存活的预读线程数（诊断：单输出应当恒为 1）。
+///
+/// 多个并发预读线程意味着旧管线没有被释放——每多一个就多一份解码器 /
+/// EGL 上下文 / 输出缓冲（4K 上可达上百 MB），是内存回归的第一嫌疑。
+static PREFETCH_ALIVE: AtomicUsize = AtomicUsize::new(0);
+
+/// 线程生命周期守卫：不论从哪个分支退出都减计数并留一行日志。
+struct PrefetchAlive;
+
+impl PrefetchAlive {
+    fn enter(depth: usize) -> Self {
+        let alive = PREFETCH_ALIVE.fetch_add(1, Ordering::Relaxed) + 1;
+        tracing::info!(alive, depth, "解码预读线程启动");
+        if alive > 1 {
+            // 两个线程同时活着是**正常**的：换壁纸时新管线先建好、等首帧出来才拆旧管线
+            // （warm-up 换手），这段窗口里本来就会同时存在新、旧两条预读线程。
+            // 只有长时间不回落才值得怀疑，所以这里降到 debug（用 `alive` 观察即可）。
+            tracing::debug!(alive, "同时存在多个解码预读线程（换壁纸换手窗口内属正常）");
+        }
+        Self
+    }
+}
+
+impl Drop for PrefetchAlive {
+    fn drop(&mut self) {
+        let alive = PREFETCH_ALIVE.fetch_sub(1, Ordering::Relaxed) - 1;
+        tracing::info!(alive, "解码预读线程退出");
+    }
+}
+
 /// 预读深度允许范围（内存：每帧 4K RGB 输出 BO 约 33MB）。
 const MIN_PREFETCH: usize = 1;
 /// 见 [`MIN_PREFETCH`]。
@@ -123,6 +153,8 @@ enum StepOutcome {
     Throttled,
     /// 流到头（要 seek 回起点才能继续）。
     EndOfSegment,
+    /// 按丢帧水位跳过了一帧（没做导出/转换）：继续推进即可。
+    Skipped,
 }
 
 /// 逐帧回读的像素（仅诊断探针：`examples/rgb_convert_probe.rs`）。
@@ -130,6 +162,22 @@ struct Capture {
     width: u32,
     height: u32,
     rgba: Vec<u8>,
+}
+
+/// 丢弃水位的原子编码：`None` ↔ `u64::MAX`（微秒）。
+fn pack_horizon(horizon: Option<Duration>) -> u64 {
+    horizon.map_or(u64::MAX, |at| {
+        u64::try_from(at.as_micros()).unwrap_or(u64::MAX)
+    })
+}
+
+/// 该帧是否落在水位之下（注定不会被呈现，可在转换前丢掉）。
+fn frame_below_horizon(pts: Duration, horizon_us: u64) -> bool {
+    if horizon_us == u64::MAX {
+        return false;
+    }
+    let pts_us = u64::try_from(pts.as_micros()).unwrap_or(u64::MAX);
+    pts_us < horizon_us
 }
 
 /// 同步解码链：解一帧 → 导出 dma-buf →（可选）GPU 转成 XRGB8888。
@@ -159,6 +207,13 @@ struct SyncPipeline {
     exported: Arc<AtomicU64>,
     /// 未归还的解码表面数（非 RGB 路径的背压来源）。
     surface_inflight: Arc<AtomicUsize>,
+    /// 丢弃水位（媒体时间，微秒；`u64::MAX` = 未设置）。
+    ///
+    /// 早于它解码帧**不做导出/转换**直接丢掉：高帧率源（如 4K120）配低输出帧率
+    /// （60fps 门控）时，一半的源帧注定不会被呈现，转换它们纯属白烧 GPU。
+    drop_horizon: Arc<AtomicU64>,
+    /// 源侧跳过的帧数（诊断，上报为 `skipped`）。
+    skipped: Arc<AtomicU64>,
 }
 
 impl SyncPipeline {
@@ -196,6 +251,13 @@ impl SyncPipeline {
             return Ok(StepOutcome::EndOfSegment);
         };
         let pts = surface.pts;
+        // 源侧跳帧：水位之下的帧注定不会被呈现，连导出/转换都不做（4K120 源
+        // 配 60fps 门控时省掉一半 GPU 转换与 glFinish）。
+        if frame_below_horizon(pts, self.drop_horizon.load(Ordering::Relaxed)) {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            drop(surface);
+            return Ok(StepOutcome::Skipped);
+        }
         let exported_surface =
             export::export_surface(self.decoder.display(), surface.surface_id())?;
         self.ensure_converter(exported_surface.width, exported_surface.height)?;
@@ -330,13 +392,20 @@ impl SyncPipeline {
 
     /// 回退路径的 `next_producer_frame` 主体。
     fn poll(&mut self) -> Result<VideoPoll, liuguang_media::MediaError> {
-        match self.step(false)? {
-            StepOutcome::Frame(produced) => Ok(VideoPoll::Frame {
-                pts: produced.pts,
-                frame: produced.frame,
-            }),
-            StepOutcome::Throttled => Ok(VideoPoll::NeedMore),
-            StepOutcome::EndOfSegment => Ok(VideoPoll::Ended),
+        // 同步回退路径没有预读线程，跳过一帧就在这次调用里继续推进：一次
+        // `NeedMore` 会让上层空转一轮调度，没必要为"注定被丢的源帧"多付。
+        loop {
+            match self.step(false)? {
+                StepOutcome::Frame(produced) => {
+                    return Ok(VideoPoll::Frame {
+                        pts: produced.pts,
+                        frame: produced.frame,
+                    });
+                }
+                StepOutcome::Throttled => return Ok(VideoPoll::NeedMore),
+                StepOutcome::EndOfSegment => return Ok(VideoPoll::Ended),
+                StepOutcome::Skipped => continue,
+            }
         }
     }
 
@@ -390,6 +459,8 @@ enum PrefetchStep {
     Throttled,
     /// 流到头：线程自己 seek 回起点继续（沿用 looping 语义）。
     EndOfSegment,
+    /// 按丢帧水位跳过了一帧（没做导出/转换）：立刻继续推进。
+    Skipped,
 }
 
 /// 预读线程看到的"帧源"。
@@ -496,6 +567,7 @@ impl PrefetchSource for VaapiPipeline {
                 }
                 Ok(PrefetchStep::Throttled)
             }
+            StepOutcome::Skipped => Ok(PrefetchStep::Skipped),
             StepOutcome::EndOfSegment => Ok(PrefetchStep::EndOfSegment),
         }
     }
@@ -690,6 +762,7 @@ impl Prefetch {
         let handle = std::thread::Builder::new()
             .name("vaapi-prefetch".to_string())
             .spawn(move || {
+                let _alive = PrefetchAlive::enter(depth);
                 let Ok(mut source) = handoff_rx.recv() else {
                     return;
                 };
@@ -781,6 +854,12 @@ impl Prefetch {
 
 impl Drop for Prefetch {
     fn drop(&mut self) {
+        tracing::debug!(
+            delivered = self.delivered,
+            finished = self.finished,
+            depth = self.depth,
+            "正在拆除解码预读管线"
+        );
         self.ctl.stop();
         if let Some(handle) = self.handle.take() {
             // 线程最多等一次 park 检查点（暂停时 20ms）；若它正在 seek，等它做完再释放
@@ -871,6 +950,8 @@ fn run_prefetch_worker(
                     return;
                 }
             }
+            // 按水位跳过的帧不产生事件，直接推进下一帧（解码器已经吃掉一帧）。
+            Ok(PrefetchStep::Skipped) => continue,
             // 背压时槽位/表面要等显示侧归还（60fps 下每帧一次），2ms 的粒度足够：
             // 只把"醒来看看有没有空位"的唤醒次数砍半，不引入可观的补充延迟
             // （队列里还有 3 帧缓冲，够 50ms 的余量）。
@@ -947,6 +1028,10 @@ pub struct VaapiProducer {
     start_paused: bool,
     /// 管线：同步 / 预读线程接管。
     pipeline: Option<Pipeline>,
+    /// 丢帧水位（微秒；`u64::MAX` = 未设置），与管线共享。
+    drop_horizon: Arc<AtomicU64>,
+    /// 源侧跳过帧数，与管线共享。
+    skipped: Arc<AtomicU64>,
 }
 
 impl VaapiProducer {
@@ -983,6 +1068,8 @@ impl VaapiProducer {
         let exported = Arc::new(AtomicU64::new(0));
         let surface_inflight = Arc::new(AtomicUsize::new(0));
         let slot_inflight = Arc::new(AtomicUsize::new(0));
+        let drop_horizon = Arc::new(AtomicU64::new(u64::MAX));
+        let skipped = Arc::new(AtomicU64::new(0));
         let pipeline = SyncPipeline {
             decoder,
             converter: None,
@@ -994,6 +1081,8 @@ impl VaapiProducer {
             render_transform: RenderTransform::default(),
             exported: Arc::clone(&exported),
             surface_inflight: Arc::clone(&surface_inflight),
+            drop_horizon: Arc::clone(&drop_horizon),
+            skipped: Arc::clone(&skipped),
         };
         Ok(Self {
             info,
@@ -1006,6 +1095,8 @@ impl VaapiProducer {
             rgb: false,
             start_paused: false,
             pipeline: Some(Pipeline::Local(Box::new(pipeline))),
+            drop_horizon,
+            skipped,
         })
     }
 
@@ -1229,6 +1320,15 @@ impl FrameProducer for VaapiProducer {
     ///
     /// 暂停必须**立刻停手**（硬指标：暂停时 CPU ≤1%）：置标志 + `unpark`，
     /// 线程在 1ms 内停下，连解码都不再发起。
+    fn set_drop_horizon(&mut self, horizon: Option<std::time::Duration>) {
+        self.drop_horizon
+            .store(pack_horizon(horizon), Ordering::Relaxed);
+    }
+
+    fn skipped_frames(&self) -> u64 {
+        self.skipped.load(Ordering::Relaxed)
+    }
+
     fn set_playing(&mut self, playing: bool) -> Result<(), liuguang_media::MediaError> {
         self.start_paused = !playing;
         if let Some(Pipeline::Prefetch(prefetch)) = self.pipeline.as_ref() {
@@ -1288,9 +1388,44 @@ impl std::fmt::Debug for VaapiProducer {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn drop_horizon_below_comparison_is_inclusive_at_the_watermark() {
+        let horizon = pack_horizon(Some(Duration::from_millis(33)));
+        assert_eq!(horizon, 33_000);
+        assert!(!frame_below_horizon(Duration::ZERO, u64::MAX));
+        assert!(!frame_below_horizon(Duration::from_millis(33), u64::MAX));
+        assert!(frame_below_horizon(Duration::from_millis(30), horizon));
+        assert!(!frame_below_horizon(Duration::from_millis(33), horizon));
+        assert!(!frame_below_horizon(Duration::from_millis(40), horizon));
+    }
     use std::time::Instant;
 
     use liuguang_core::types::{CpuFrame, PixelFormat};
+
+    #[test]
+    fn horizon_packing_and_comparison() {
+        assert_eq!(pack_horizon(None), u64::MAX);
+        assert_eq!(pack_horizon(Some(Duration::from_millis(33))), 33_000);
+        // 未设水位：一帧都不跳。
+        assert!(!frame_below_horizon(Duration::ZERO, u64::MAX));
+        assert!(!frame_below_horizon(Duration::from_secs(10), u64::MAX));
+        // 水位之下：跳过（4K120 源 + 60fps 门控时约一半的帧走这条）。
+        assert!(frame_below_horizon(
+            Duration::from_millis(30),
+            pack_horizon(Some(Duration::from_millis(33))),
+        ));
+        // 水位之上：照常转换。
+        assert!(!frame_below_horizon(
+            Duration::from_millis(40),
+            pack_horizon(Some(Duration::from_millis(33))),
+        ));
+        // 恰好等于水位：保留（边界帧可能就是下一个该呈现的）。
+        assert!(!frame_below_horizon(
+            Duration::from_millis(33),
+            pack_horizon(Some(Duration::from_millis(33))),
+        ));
+    }
 
     /// 无 GPU 的假帧源：按固定步长产出 CPU 帧，每 `segment` 帧报告一次 EOF。
     struct ScriptedSource {

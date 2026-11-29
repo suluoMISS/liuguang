@@ -4,8 +4,10 @@
 //!
 //! - `wl_shm` CPU 帧三槽池（每输出一个，[`super::pool`]）；
 //! - `zwlr_layer_shell_v1` Background 层、anchor 四边、exclusive_zone=-1；
-//! - **单帧 in-flight 背压**：commit 前等待上一个 `wl_surface.frame`
-//!   回调（100ms 超时放行，丢帧而非堆积）；
+//! - **呈现背压：最多两帧在飞**（[`super::pressure`]）：上一帧未呈现时直接
+//!   commit 交给合成器合并（mpv/gstreamer 的 wl 输出同策略），只有两帧都在飞
+//!   才短暂等待（32ms），超时跳过本帧（`Throttled`）；静态图仍是一次性提交，
+//!   不引入任何周期性 commit；
 //! - 输出键 = `wl_output.name`（niri/Hyprland/sway 与 DRM connector 名一致，
 //!   如 `eDP-1`），取不到回退 `output-<global>`；
 //! - 事件泵由 `present_fitted` 与 `outputs()` 驱动（合成器回调 → RefCell
@@ -13,7 +15,7 @@
 //! - 合成器断连 → `exited=true`：`outputs()` 返回空（daemon 转入
 //!   HeadlessReady），`present` 返回 `Failed`。
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::os::fd::{AsFd, AsRawFd};
 use std::time::{Duration, Instant};
 
@@ -21,7 +23,10 @@ use liuguang_core::config::ModeSelection;
 use liuguang_core::types::{
     DisplayFrame, DisplayMode, DmaBufFrame, OutputId, OutputInfo, PixelFormat, PresentToken,
 };
-use liuguang_display::{CommitStats, DisplayBackend, DisplayError, FullscreenToplevel};
+use liuguang_display::{
+    CommitStats, DisplayBackend, DisplayError, FullscreenToplevel, PresentBackpressure,
+    PresentPressure,
+};
 use wayland_client::{
     Connection, EventQueue, Proxy, QueueHandle,
     globals::{BindError, GlobalList, registry_queue_init},
@@ -30,6 +35,7 @@ use wayland_client::{
 use wayland_protocols::wp::linux_dmabuf::zv1::client::{
     zwp_linux_buffer_params_v1, zwp_linux_dmabuf_v1,
 };
+use wayland_protocols::wp::presentation_time::client::wp_presentation;
 use wayland_protocols_wlr::foreign_toplevel::v1::client::zwlr_foreign_toplevel_manager_v1;
 use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_shell_v1::{self, Layer},
@@ -37,14 +43,20 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 use super::pool::Pool;
+use super::pressure::{self, Admission, Decision, MAX_FRAMES_IN_FLIGHT};
 use super::state::{
     DmabufParamsUdata, FractionalUdata, FrameUdata, LayerUdata, OutputEntry, OutputUdata,
     SurfaceUdata, WlRef, WlState,
 };
+use super::timeline::TimelineUdata;
 use super::{blit, sys};
 use blit::{DstRect, SrcRect};
 
-/// frame 回调背压等待上限；超时放行（丢帧不堆积）。
+/// 严格单帧策略（[`PresentBackpressure::Strict`]）的等待上限；超时放行（丢帧不堆积）。
+///
+/// 默认策略（两帧在飞）只在队列满时等 [`pressure::full_queue_wait`]（按刷新周期算，
+/// 165Hz 时 16ms）：100ms 的空等正是切换瞬间 200–350ms 冻结的来源之一（旧实现每次
+/// present 都可能撞上）。
 const FRAME_WAIT: Duration = Duration::from_millis(100);
 /// 事件泵的单片时长（t19）。
 ///
@@ -65,6 +77,15 @@ const SLOT_WAIT: Duration = Duration::from_millis(250);
 /// 初始化等待全部 configure 的截止。
 const INIT_CONFIGURE_WAIT: Duration = Duration::from_secs(1);
 
+/// 背压日志的限流间隔：遮挡/锁屏时每帧都会被限流，不节流会刷爆 journal。
+const PRESSURE_LOG_INTERVAL: Duration = Duration::from_millis(1000);
+
+/// 背压心跳日志的间隔（每 N 次 present 打一行累计计数）。
+///
+/// 60fps ≈ 3s、165fps ≈ 1.1s 一行，给真机验收提供"切换窗口前后"的计数序列；
+/// 静止（无提交）时**不会**产生任何日志，也不会有任何周期性提交。
+const PRESSURE_LOG_EVERY: u64 = 180;
+
 /// Wayland/wlroots 合成器的显示后端。
 ///
 /// `globals` 保留在字段里：`GlobalList` 持有 registry 代理，Drop 不发
@@ -77,6 +98,18 @@ pub struct WaylandBackend {
     qh: QueueHandle<WlState>,
     queue: RefCell<EventQueue<WlState>>,
     wl: WlRef,
+    /// 呈现背压策略（`present_*` 都是 `&self`，用 `Cell` 做运行期切换）。
+    backpressure: Cell<PresentBackpressure>,
+    /// 已受理的 present 次数（心跳日志用）。
+    present_count: Cell<u64>,
+    /// 上次背压日志时刻（限流）。
+    pressure_log_at: Cell<Option<Instant>>,
+    /// 队列满等待上限的显式覆盖（`LIUGUANG_WAYLAND_BACKPRESSURE_WAIT_MS`，A/B 用）。
+    full_wait_override: Cell<Option<Duration>>,
+    /// `wp_presentation`（可选全局；用于采集合成器报告的**真实上屏时刻**）。
+    presentation: Option<wp_presentation::WpPresentation>,
+    /// 是否采集呈现反馈（`LIUGUANG_PRESENT_TRACE=1` 打开；默认关，零开销）。
+    present_trace: bool,
 }
 
 /// 选出与帧内存字节序一致的 `wl_shm` 格式（零转换上传），且必须由合成器广播过。
@@ -172,6 +205,22 @@ impl WaylandBackend {
             tracing::debug!("分数缩放协议可用（wp_fractional_scale_v1 + wp_viewport）");
         }
 
+        // 呈现反馈（可选）：合成器报告的扫描出时刻 / vblank 序号 / 刷新周期。
+        // 只在 `LIUGUANG_PRESENT_TRACE=1` 时请求，稳态零开销。
+        let presentation =
+            match globals.bind::<wp_presentation::WpPresentation, WlState, _>(&qh, 1..=2, ()) {
+                Ok(v) => {
+                    tracing::debug!("wp_presentation 可用（呈现反馈）");
+                    Some(v)
+                }
+                Err(e) => {
+                    tracing::debug!("合成器无 wp_presentation（无呈现反馈）: {e}");
+                    None
+                }
+            };
+        let present_trace = std::env::var_os("LIUGUANG_PRESENT_TRACE")
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+
         // 零拷贝（可选）：zwp_linux_dmabuf_v1，支持 v1..=3 旧格式事件及 v4 feedback 对象。
         let dmabuf_global: Option<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1> =
             match globals.bind::<zwp_linux_dmabuf_v1::ZwpLinuxDmabufV1, WlState, _>(&qh, 1..=4, ())
@@ -211,6 +260,21 @@ impl WaylandBackend {
             }
         };
 
+        // 帧时间线（可选，仅 Denial）：私有协议，用未来真实的呈现机会做定向提交。
+        // 没有该全局（wlroots/GNOME）⇒ 静默降级为普通提交，行为与以前一致。
+        wl.timeline_manager = match globals
+            .bind::<crate::timeline::DenialFrameTimelineManagerV1, WlState, _>(&qh, 1..=1, ())
+        {
+            Ok(manager) => {
+                tracing::info!("合成器支持 denial_frame_timeline_v1（按呈现机会定向提交）");
+                Some(manager)
+            }
+            Err(e) => {
+                tracing::debug!("合成器无 denial_frame_timeline_v1（不做定向提交）: {e}");
+                None
+            }
+        };
+
         // 多实例 wl_output：显式遍历初始 globals 绑定（后续热插走
         // Dispatch<WlRegistry> 转发，见 state.rs）。
         let registry = globals.registry().clone();
@@ -245,12 +309,28 @@ impl WaylandBackend {
             }
         }
 
+        let backpressure = present_backpressure_from_env();
+        let full_wait_override = full_wait_override_from_env();
+        tracing::info!(
+            policy = ?backpressure,
+            max_in_flight = MAX_FRAMES_IN_FLIGHT,
+            min_full_wait_ms = pressure::MIN_FULL_QUEUE_WAIT.as_millis(),
+            full_wait_override_ms = full_wait_override.map(|d| d.as_millis()),
+            "呈现背压策略"
+        );
+
         let backend = Self {
             conn,
             globals,
             qh,
             queue: RefCell::new(queue),
             wl: RefCell::new(wl),
+            backpressure: Cell::new(backpressure),
+            present_count: Cell::new(0),
+            pressure_log_at: Cell::new(None),
+            full_wait_override: Cell::new(full_wait_override),
+            presentation,
+            present_trace,
         };
 
         if !backend.wl.borrow().outputs.is_empty() {
@@ -340,29 +420,36 @@ impl WaylandBackend {
                 // 事件队列还有积压，立刻处理下一批。
                 continue;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                return;
-            }
             // 无待处理事件：prepare_read → poll fd → read → 回到循环顶部。
+            //
+            // **零截止的泵（`deadline == now`，`ensure_alive()`/`outputs()` 走的
+            // 就是这条）也必须读一次 socket。** 只在内存里 dispatch 的话，合成器
+            // 在首帧之后补发的 configure 永远读不到 ⇒ 不被 ack ⇒ 它不渲染这张
+            // layer surface ⇒ 一个 `wl_surface.frame` 回调都不会回来（真机上就是
+            // "两帧之后 in_flight 永久 = 2"）。`poll(0)` 不阻塞：有数据就读一批。
+            let now = Instant::now();
+            let remaining = deadline.saturating_duration_since(now);
+            let mut read_something = false;
             if let Some(guard) = self.conn.prepare_read() {
-                let remaining = deadline.saturating_duration_since(now);
                 let timeout_ms = if remaining.is_zero() {
                     0
                 } else {
                     remaining.as_millis().clamp(1, 1000) as i32
                 };
                 if sys::poll_readable(guard.connection_fd().as_raw_fd(), timeout_ms) {
-                    if let Err(err) = guard.read() {
-                        let would_block = matches!(
-                            &err,
-                            wayland_client::backend::WaylandError::Io(io_err)
-                                if io_err.kind() == std::io::ErrorKind::WouldBlock
-                        );
-                        if !would_block {
-                            self.wl.borrow_mut().exited = true;
-                            tracing::debug!("wayland 读取失败（视为合成器断连）: {err}");
-                            return;
+                    match guard.read() {
+                        Ok(read) => read_something = read > 0,
+                        Err(err) => {
+                            let would_block = matches!(
+                                &err,
+                                wayland_client::backend::WaylandError::Io(io_err)
+                                    if io_err.kind() == std::io::ErrorKind::WouldBlock
+                            );
+                            if !would_block {
+                                self.wl.borrow_mut().exited = true;
+                                tracing::debug!("wayland 读取失败（视为合成器断连）: {err}");
+                                return;
+                            }
                         }
                     }
                 }
@@ -370,6 +457,13 @@ impl WaylandBackend {
             } else {
                 // 罕见：另有读者持有 read 声明（本后端单线程，理论不可达）。
                 std::thread::sleep(Duration::from_millis(2));
+            }
+            if read_something {
+                // 新事件已进队列：回到循环顶部 dispatch 它们。
+                continue;
+            }
+            if remaining.is_zero() {
+                return;
             }
         }
     }
@@ -418,13 +512,14 @@ impl WaylandBackend {
 
     /// 给所有无 surface 或被 Closed 标记重建的活输出建 layer surface（初始 + 热插 + Closed 共用）。
     fn ensure_layer_surfaces(&self) {
-        let (compositor, shell, viewporter, fractional_manager) = {
+        let (compositor, shell, viewporter, fractional_manager, timeline_manager) = {
             let wl = self.wl.borrow();
             (
                 wl.compositor.clone(),
                 wl.shell.clone(),
                 wl.viewporter.clone(),
                 wl.fractional_manager.clone(),
+                wl.timeline_manager.clone(),
             )
         };
         let (Some(compositor), Some(shell)) = (compositor, shell) else {
@@ -467,6 +562,23 @@ impl WaylandBackend {
                 entry.fractional = fractional_manager.as_ref().map(|fs| {
                     fs.get_fractional_scale(&surface, &self.qh, FractionalUdata(*global))
                 });
+                // 帧时间线（Denial）：输出时间线收授予、surface 时间线钉目标。
+                // 必须在 surface 有 buffer 之前就建好并 arm，否则切换后的第一帧
+                // 拿不到机会。
+                if let Some(manager) = timeline_manager.as_ref()
+                    && frame_timeline_mode() != TimelineMode::Off
+                {
+                    let output_timeline =
+                        manager.get_timeline(&output, &self.qh, TimelineUdata(*global));
+                    let surface_timeline =
+                        manager.get_surface_timeline(&surface, &self.qh, TimelineUdata(*global));
+                    output_timeline.set_active(1);
+                    entry.timeline = Some(crate::timeline::OutputTimeline::new(
+                        output_timeline,
+                        surface_timeline,
+                        frame_timeline_mode() == TimelineMode::Target,
+                    ));
+                }
                 // **必须**：layer surface 的首次 commit 不能带 buffer —— 这是
                 // 触发合成器发 configure 的唯一信号。
                 surface.commit();
@@ -517,6 +629,188 @@ impl WaylandBackend {
         Ok(())
     }
 
+    /// 呈现背压准入：决定本次提交是直接提交、短暂等待，还是跳过。
+    ///
+    /// 默认策略下**上一帧未呈现时也不阻塞**生产者：直接 commit，让合成器把两次
+    /// 更新合并进同一个 vblank（mpv/gstreamer 的 `wl` 输出即此策略）。只有两帧
+    /// 都在飞（[`MAX_FRAMES_IN_FLIGHT`]）才等一个回调，最多
+    /// [`pressure::full_queue_wait`]（`max(2 × 刷新周期, 16ms)`：165Hz 时 16ms、
+    /// 60Hz 时约 33ms），一有回调腾位就立刻提交；等不到才返回
+    /// [`DisplayError::Throttled`] 让调用方跳过本帧。旧实现是每次 present 都可能
+    /// 空等 100ms（`FRAME_WAIT`）。
+    ///
+    /// 表面被遮挡时合成器可能约 1 次/秒才回调（Smithay 的 `HIDDEN_FRAME_INTERVAL`）：
+    /// 最老的未呈现帧一旦超过上限就直接跳过，不再逐帧空等——生产者活性不绑在
+    /// 回调上。
+    ///
+    /// 静态图路径语义不变：没有在飞帧时这里只是读一次计数就放行，**不引入任何
+    /// 周期性提交**（`needs_repaint`/commit 时机仍由上层驱动）。
+    fn admit_frame(&self, global: u32) -> Result<(), DisplayError> {
+        let policy = self.backpressure.get();
+        // 准入前先读一轮事件。**这一步不能省**：合成器在首帧之后会补发
+        // configure，不 ack 它就不会渲染这张 layer surface，也就不会回
+        // `wl_surface.frame` 回调；旧实现靠每次 present 的 `wait_for(100ms)`
+        // 顺手读事件，新路径在稳态（在飞 < 2）根本不等待，所以必须显式读。
+        self.pump_until(Instant::now());
+        let (_, _, refresh) = self.pressure_snapshot(global);
+        // 自愈：超过 3 个刷新周期还没呈现的提交，回调大概率永远不会来了（表面被
+        // 遮挡时 Smithay 约 1 次/秒，协议也允许完全不发）。摘掉它们再准入，
+        // 否则在飞计数会永久卡在 MAX，所有 present 都变 Throttled 把生产者锁死。
+        let dropped = self.drop_lost_frames(global, pressure::lost_after(refresh));
+        let (before, oldest_age, _) = self.pressure_snapshot(global);
+        // 等待上限按策略区分：严格模式保持旧语义（100ms 超时放行，供回归对照）；
+        // 默认模式按刷新周期算——两个 vblank 都没回调就说明这一拍真没出帧。
+        let wait_cap = match policy {
+            PresentBackpressure::Strict => FRAME_WAIT,
+            PresentBackpressure::Coalesce | PresentBackpressure::CoalesceSkip => self
+                .full_wait_override
+                .get()
+                .unwrap_or_else(|| pressure::full_queue_wait(refresh)),
+        };
+        // 回调已经迟到（遮挡/隐藏时约 1 次/秒）：直接跳过本帧，否则每帧都要先
+        // 在 `wait_for` 里睡满一个上限，把生产者（和同一线程的其它工作）拖住。
+        let stalled = oldest_age.is_some_and(|age| age >= wait_cap);
+        let decision = pressure::decide(policy, before, stalled);
+        let slot_freed = (decision == Decision::WaitForSlot).then(|| {
+            self.wait_for(Instant::now() + wait_cap, |wl| {
+                wl.outputs
+                    .get(&global)
+                    .map_or(0, OutputEntry::frames_in_flight)
+                    < MAX_FRAMES_IN_FLIGHT
+            })
+        });
+
+        // 计数在等待**之后**一次写回：等待路径要借用 `self.wl` 驱动事件泵，
+        // 不能抱着 `&mut PresentPressure` 穿过 `wait_for`。
+        let mut counts = {
+            let wl = self.wl.borrow();
+            wl.outputs
+                .get(&global)
+                .map_or(PresentPressure::default(), |e| e.pressure)
+        };
+        let admission = pressure::settle(&mut counts, decision, slot_freed);
+        if let Some(entry) = self.wl.borrow_mut().outputs.get_mut(&global) {
+            entry.pressure = counts;
+        }
+
+        self.present_count
+            .set(self.present_count.get().saturating_add(1));
+        let heartbeat = self.present_count.get() % PRESSURE_LOG_EVERY == 0;
+        // 稳态（无在飞帧、直接提交）不产生日志；合并提交/等待/跳过才值得记一笔，
+        // 并按 `PRESSURE_LOG_INTERVAL` 限流，另有固定节奏的心跳给出累计计数。
+        let noteworthy = dropped > 0
+            || !matches!(decision, Decision::Commit { coalesced: false })
+            || admission != Admission::Commit;
+        if noteworthy || heartbeat {
+            self.log_pressure(global, heartbeat);
+        }
+
+        match admission {
+            Admission::Commit | Admission::CommitAfterWait => Ok(()),
+            Admission::Throttle => Err(DisplayError::Throttled {
+                reason: format!("已提交的帧在 {wait_cap:?} 内都未呈现（合成器未归还 frame 回调）"),
+            }),
+        }
+    }
+
+    /// 读一份背压快照：`(在飞帧数, 最老在飞帧年龄, 刷新周期)`。
+    fn pressure_snapshot(&self, global: u32) -> (usize, Option<Duration>, Option<Duration>) {
+        let now = Instant::now();
+        let wl = self.wl.borrow();
+        let entry = wl.outputs.get(&global);
+        (
+            entry.map_or(0, OutputEntry::frames_in_flight),
+            entry.and_then(|e| e.oldest_frame_age(now)),
+            entry
+                .and_then(|e| e.current_mode)
+                .and_then(|mode| refresh_period(mode.refresh_millihz)),
+        )
+    }
+
+    /// 自愈：摘掉超过 `lost_after` 仍未呈现的帧回调，返回丢弃个数。
+    ///
+    /// 丢弃本身不改变"合成器还持有这些 buffer"的事实（池槽仍要等 `release`），
+    /// 但它让在飞计数重新可推进——生产者不会因为一条永远不来的回调被锁死。
+    fn drop_lost_frames(&self, global: u32, lost_after: Duration) -> usize {
+        let now = Instant::now();
+        let dropped = {
+            let mut wl = self.wl.borrow_mut();
+            let Some(entry) = wl.outputs.get_mut(&global) else {
+                return 0;
+            };
+            let dropped = entry.drop_lost_frame_callbacks(now, lost_after);
+            if dropped > 0 {
+                entry.pressure.frame_wait_timeouts = entry
+                    .pressure
+                    .frame_wait_timeouts
+                    .saturating_add(dropped as u64);
+            }
+            dropped
+        };
+        if dropped > 0 {
+            tracing::debug!(
+                global,
+                dropped,
+                lost_after_ms = lost_after.as_secs_f64() * 1000.0,
+                "呈现背压自愈：丢弃已丢失的 frame 回调（合成器未在阈值内归还）"
+            );
+        }
+        dropped
+    }
+
+    /// 打一行呈现背压日志（前缀固定为 `呈现背压`，供真机验收从 journal 抓取）。
+    ///
+    /// `force = false` 时按 [`PRESSURE_LOG_INTERVAL`] 限流；心跳（`force = true`）
+    /// 保证即使一直稳态也能看到累计计数随时间推进。
+    fn log_pressure(&self, global: u32, force: bool) {
+        let now = Instant::now();
+        if !force
+            && self
+                .pressure_log_at
+                .get()
+                .is_some_and(|last| now.saturating_duration_since(last) < PRESSURE_LOG_INTERVAL)
+        {
+            return;
+        }
+        self.pressure_log_at.set(Some(now));
+        let wl = self.wl.borrow();
+        let Some(entry) = wl.outputs.get(&global) else {
+            return;
+        };
+        tracing::info!(
+            output = %entry.key(),
+            policy = ?self.backpressure.get(),
+            in_flight = entry.frames_in_flight(),
+            frame_waits = entry.pressure.frame_waits,
+            commits_coalesced = entry.pressure.commits_coalesced,
+            frame_wait_timeouts = entry.pressure.frame_wait_timeouts,
+            "呈现背压"
+        );
+        let (commit_gap_p50, commit_gap_p95) = entry.commit_gap_percentiles();
+        tracing::info!(
+            output = %entry.key(),
+            commit_gap_p50_us = commit_gap_p50,
+            commit_gap_p95_us = commit_gap_p95,
+            commits = entry.sequence,
+            "提交节拍"
+        );
+        if let Some(timeline) = entry.timeline.as_ref() {
+            let s = timeline.summary();
+            tracing::info!(
+                output = %entry.key(),
+                grants = s.grants,
+                epochs = s.epochs,
+                commits = s.commits,
+                targeted = s.targeted,
+                skipped = s.skipped,
+                lead_us = s.lead_us,
+                target_interval_p50_us = s.target_interval_p50_us,
+                target_interval_p95_us = s.target_interval_p95_us,
+                "帧时间线"
+            );
+        }
+    }
+
     // -----------------------------------------------------------------------
     // present 主路径
     // -----------------------------------------------------------------------
@@ -544,14 +838,9 @@ impl WaylandBackend {
             )
         };
 
-        // 单帧 in-flight 背压：若合成器未返回上一帧的 frame 回调（表面被遮挡/锁屏），
-        // 直接返回 Throttled 跳过本次提交，避免无限制造并泄漏 wl_callback。
-        let pending = |wl: &WlState| wl.outputs.get(&global).is_some_and(|e| e.frame_pending);
-        if !self.wait_for(Instant::now() + FRAME_WAIT, |wl| !pending(wl)) {
-            return Err(DisplayError::Throttled {
-                reason: "合成器未返回 frame 回调（表面被遮挡或限流）".into(),
-            });
-        }
+        // 呈现背压：最多两帧在飞。上一帧未呈现时直接提交（交给合成器合并，不再
+        // 空等回调把生产者压到合成器的出帧节拍）；只有两帧都在飞才短暂等待或跳过。
+        self.admit_frame(global)?;
 
         // 等待 layer surface 完成首次 configure。
         let cfg_ready = |wl: &WlState| wl.outputs.get(&global).is_some_and(|e| e.cfg.is_some());
@@ -766,10 +1055,36 @@ impl WaylandBackend {
             }
             entry.frame_gen = entry.frame_gen.wrapping_add(1);
             let frame_gen = entry.frame_gen;
-            entry.frame_callback =
-                Some((frame_gen, surface.frame(&qh, FrameUdata(global, frame_gen))));
+            // 回调必须在 commit **之前** arm（wayland.xml：frame 请求随下一次
+            // commit 生效），且 arm 与 commit 之间不能有可失败操作，否则这个
+            // 回调永不触发、在飞计数会永久卡住。
+            // 呈现反馈必须在 commit 前请求（与 frame 回调同一窗口）；
+            // 反馈对象存在 entry 里直到 presented/discarded 到达。
+            if self.present_trace
+                && let Some(presentation) = self.presentation.as_ref().filter(|p| p.is_alive())
+            {
+                let feedback =
+                    presentation.feedback(&surface, &qh, crate::state::FeedbackUdata(global));
+                entry.present.pending.push_back(feedback);
+                if entry.present.pending.len() > 8 {
+                    entry.present.pending.pop_front();
+                }
+            }
+            let callback = surface.frame(&qh, FrameUdata(global, frame_gen));
+            let committed_at = std::time::Instant::now();
+            entry
+                .frame_callbacks
+                .push_back((frame_gen, committed_at, callback));
+            // 定向提交：把这帧钉到最近一个"还来得及在 latch 前送达"的呈现机会。
+            // 没有机会时保持普通提交（协议保证不会丢帧），行为与以前一致。
+            if let Some(timeline) = entry.timeline.as_mut() {
+                timeline.target_commit();
+            }
             surface.commit();
-            entry.frame_pending = true;
+            if let Some(timeline) = entry.timeline.as_mut() {
+                timeline.on_commit();
+            }
+            entry.note_commit(committed_at);
             entry.needs_repaint = false;
             entry.sequence = entry.sequence.wrapping_add(1);
             entry.sequence
@@ -857,13 +1172,8 @@ impl WaylandBackend {
             }
         }
 
-        // 单帧 in-flight 背压（与 CPU 路径同语义：遮挡/节流时不盲目提交、不泄漏 wl_callback）。
-        let pending = |wl: &WlState| wl.outputs.get(&global).is_some_and(|e| e.frame_pending);
-        if !self.wait_for(Instant::now() + FRAME_WAIT, |wl| !pending(wl)) {
-            return Err(DisplayError::Throttled {
-                reason: "合成器未返回 frame 回调（表面被遮挡或限流）".into(),
-            });
-        }
+        // 呈现背压（与 CPU 路径同语义：最多两帧在飞，在飞时直接提交给合成器合并）。
+        self.admit_frame(global)?;
 
         // 等待 layer surface 完成首次 configure（热插拔刚建立的输出需要等一轮事件）。
         let cfg_ready = |wl: &WlState| wl.outputs.get(&global).is_some_and(|e| e.cfg.is_some());
@@ -1040,8 +1350,8 @@ impl WaylandBackend {
 
             if !imported {
                 self.wl.borrow_mut().dmabuf_keepalives.remove(&serial);
-                return Err(DisplayError::DmaBufRejected {
-                    reason: "DMA-BUF 导入超时（250ms 内没有 created/failed 事件）".into(),
+                return Err(DisplayError::DmaBufImportTimedOut {
+                    reason: "250ms 内没有 created/failed 事件".into(),
                 });
             }
             let mut wl = self.wl.borrow_mut();
@@ -1125,12 +1435,34 @@ impl WaylandBackend {
             }
             entry.frame_gen = entry.frame_gen.wrapping_add(1);
             let frame_gen = entry.frame_gen;
-            entry.frame_callback = Some((
-                frame_gen,
-                surface.frame(&qh_handle, FrameUdata(global, frame_gen)),
-            ));
+            // 同 CPU 路径：先 arm 回调再 commit，两者之间不放可失败操作。
+            if self.present_trace
+                && let Some(presentation) = self.presentation.as_ref().filter(|p| p.is_alive())
+            {
+                let feedback = presentation.feedback(
+                    &surface,
+                    &qh_handle,
+                    crate::state::FeedbackUdata(global),
+                );
+                entry.present.pending.push_back(feedback);
+                if entry.present.pending.len() > 8 {
+                    entry.present.pending.pop_front();
+                }
+            }
+            let callback = surface.frame(&qh_handle, FrameUdata(global, frame_gen));
+            let committed_at = std::time::Instant::now();
+            entry
+                .frame_callbacks
+                .push_back((frame_gen, committed_at, callback));
+            // 与 CPU 路径一致：提交前钉机会，提交后记账。
+            if let Some(timeline) = entry.timeline.as_mut() {
+                timeline.target_commit();
+            }
             surface.commit();
-            entry.frame_pending = true;
+            if let Some(timeline) = entry.timeline.as_mut() {
+                timeline.on_commit();
+            }
+            entry.note_commit(committed_at);
             entry.needs_repaint = false;
             entry.sequence = entry.sequence.wrapping_add(1);
             // DMA-BUF 稳态下合成器已不再持有此前的 CPU 共享内存缓冲时，释放空闲池以收回 memfd 内存。
@@ -1166,6 +1498,106 @@ impl WaylandBackend {
 // ---------------------------------------------------------------------------
 // DisplayBackend
 // ---------------------------------------------------------------------------
+
+/// 把一次输出的翻转样本折成诊断统计（排序取分位数；样本上限
+/// [`super::state::FLIP_TRACE_CAPACITY`]，每次只排序一小段，代价可忽略）。
+fn fold_cadence(entry: &OutputEntry) -> liuguang_display::FrameCadence {
+    fn quantile(sorted: &[f32], q: f32) -> f32 {
+        if sorted.is_empty() {
+            return 0.0;
+        }
+        let idx = ((sorted.len() as f32 - 1.0) * q).round() as usize;
+        sorted[idx.min(sorted.len() - 1)]
+    }
+    let mut gaps: Vec<f32> = entry.flip_gaps_ms.iter().copied().collect();
+    gaps.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let mut latency: Vec<f32> = entry.flip_latency_ms.iter().copied().collect();
+    latency.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    liuguang_display::FrameCadence {
+        samples: u32::try_from(gaps.len()).unwrap_or(u32::MAX),
+        median_ms: quantile(&gaps, 0.5),
+        p95_ms: quantile(&gaps, 0.95),
+        max_ms: gaps.last().copied().unwrap_or(0.0),
+        latency_p95_ms: quantile(&latency, 0.95),
+        latency_max_ms: latency.last().copied().unwrap_or(0.0),
+    }
+}
+
+/// 读 `LIUGUANG_WAYLAND_BACKPRESSURE`（`strict` / `coalesce` / `skip`）选择背压策略。
+///
+/// 诊断开关，不进用户配置：真机 A/B 时用 `systemctl --user set-environment` 或直接
+/// 在 service 里加一行 `Environment=`；非法值回退默认并告警（不阻断启动）。
+/// 帧时间线的三条路线：关闭 / 只观察（默认）/ 定向提交。
+///
+/// `LIUGUANG_FRAME_TIMELINE=off|observe|target` 覆盖。**默认只观察**：定向提交
+/// 会把"这一帧属于哪个呈现机会"绑到 `set_target`，一旦我们的截止时刻估计偏晚，
+/// 合成器只能记 miss，反而比不定向更抖；在拿到真实 Denial 数据之前，先让
+/// `帧时间线` 日志给出 grants/lead/target 间隔，再决定是否打开定向提交。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TimelineMode {
+    Off,
+    Observe,
+    Target,
+}
+
+fn frame_timeline_mode() -> TimelineMode {
+    match std::env::var("LIUGUANG_FRAME_TIMELINE")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "off" | "0" | "false" => TimelineMode::Off,
+        "target" | "on" | "true" | "1" => TimelineMode::Target,
+        _ => TimelineMode::Observe,
+    }
+}
+
+fn present_backpressure_from_env() -> PresentBackpressure {
+    let Ok(raw) = std::env::var("LIUGUANG_WAYLAND_BACKPRESSURE") else {
+        return PresentBackpressure::default();
+    };
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "strict" => PresentBackpressure::Strict,
+        "coalesce" => PresentBackpressure::Coalesce,
+        "skip" => PresentBackpressure::CoalesceSkip,
+        other => {
+            tracing::warn!(
+                value = other,
+                "未知的 LIUGUANG_WAYLAND_BACKPRESSURE（应为 strict|coalesce|skip），用默认 coalesce"
+            );
+            PresentBackpressure::default()
+        }
+    }
+}
+
+/// `wl_output` 报告的刷新率（毫赫兹）→ 一帧的时长；`0` 视为未知。
+///
+/// 用来把"队列满时等多久"绑到真实刷新周期上（`max(2 × 周期, 16ms)`），而不是
+/// 写死一个毫秒数——165Hz 与 60Hz 的"两个 vblank"差了 5 倍。
+fn refresh_period(refresh_millihz: u32) -> Option<Duration> {
+    (refresh_millihz > 0)
+        .then(|| Duration::from_nanos(1_000_000_000_000 / u64::from(refresh_millihz)))
+}
+
+/// 读 `LIUGUANG_WAYLAND_BACKPRESSURE_WAIT_MS` 覆盖队列满时的等待上限。
+///
+/// 真机 A/B 用（例如把上限调到 8ms 看是否更激进地丢帧）；缺省走按刷新周期算的
+/// 默认值，不进用户配置。非法/越界值（> 250ms）忽略并告警。
+fn full_wait_override_from_env() -> Option<Duration> {
+    let raw = std::env::var("LIUGUANG_WAYLAND_BACKPRESSURE_WAIT_MS").ok()?;
+    let Ok(ms) = raw.trim().parse::<u64>() else {
+        tracing::warn!(value = %raw, "无法解析 LIUGUANG_WAYLAND_BACKPRESSURE_WAIT_MS，忽略");
+        return None;
+    };
+    if ms == 0 || ms > 250 {
+        tracing::warn!(
+            value = ms,
+            "LIUGUANG_WAYLAND_BACKPRESSURE_WAIT_MS 应在 1..=250，忽略"
+        );
+        return None;
+    }
+    Some(Duration::from_millis(ms))
+}
 
 impl DisplayBackend for WaylandBackend {
     fn outputs(&self) -> Vec<OutputInfo> {
@@ -1417,6 +1849,36 @@ impl DisplayBackend for WaylandBackend {
 
     fn commit_stats(&self) -> Option<CommitStats> {
         None
+    }
+
+    fn frame_cadence(&self, output: &str) -> Option<liuguang_display::FrameCadence> {
+        let wl = self.wl.borrow();
+        let entry = wl
+            .outputs
+            .values()
+            .find(|entry| entry.key() == output && entry.flips > 0)?;
+        Some(fold_cadence(entry))
+    }
+
+    fn present_backpressure(&self) -> PresentBackpressure {
+        self.backpressure.get()
+    }
+
+    fn set_present_backpressure(&mut self, policy: PresentBackpressure) {
+        tracing::info!(
+            from = ?self.backpressure.get(),
+            to = ?policy,
+            "呈现背压策略切换"
+        );
+        self.backpressure.set(policy);
+    }
+
+    fn present_pressure(&self, output: &str) -> Option<PresentPressure> {
+        let wl = self.wl.borrow();
+        wl.outputs
+            .values()
+            .find(|entry| entry.key() == output)
+            .map(|entry| entry.pressure)
     }
 
     fn is_alive(&self) -> bool {

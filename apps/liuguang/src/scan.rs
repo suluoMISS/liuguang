@@ -321,15 +321,10 @@ mod tests {
     use super::*;
     use std::sync::mpsc::channel;
 
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "liuguang-scan-{tag}-{}-{:?}",
-            std::process::id(),
-            std::thread::current().id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    /// 独占的临时根目录；**用例结束自动删除**（否则每跑一次测试就在 `$TMPDIR`
+    /// 里留一份，累计后 /tmp 配额被吃满，连带别的进程一起失败）。
+    fn scratch(tag: &str) -> crate::testing::TempDir {
+        crate::testing::TempDir::new(&format!("liuguang-scan-{tag}"))
     }
 
     fn spec_for(root: &std::path::Path, sources: Vec<PathBuf>, recursive: bool) -> ScanSpec {
@@ -413,7 +408,11 @@ mod tests {
         let mut spec = ScanSpec::new(
             1,
             media,
-            vec![(root.to_string_lossy().into_owned(), root.clone(), true)],
+            vec![(
+                root.to_string_lossy().into_owned(),
+                root.path().to_path_buf(),
+                true,
+            )],
             vec!["png".to_string()],
             3,
             Arc::new(AtomicBool::new(false)),
@@ -438,7 +437,11 @@ mod tests {
         let spec = ScanSpec::new(
             2,
             media,
-            vec![(root.to_string_lossy().into_owned(), root.clone(), true)],
+            vec![(
+                root.to_string_lossy().into_owned(),
+                root.path().to_path_buf(),
+                true,
+            )],
             vec!["png".to_string()],
             100,
             Arc::clone(&cancel),
@@ -467,7 +470,7 @@ mod tests {
     fn progress_messages_carry_scan_id() {
         let root = scratch("progress");
         std::fs::write(root.join("a.png"), b"x").unwrap();
-        let mut spec = spec_for(&root, vec![root.clone()], true);
+        let mut spec = spec_for(&root, vec![root.path().to_path_buf()], true);
         spec.timeout = Duration::from_secs(10);
         // 让进度阈值立刻到期：把 INTERVAL 视为 0 无法直接改常量，
         // 因此这里只验证 Finished 带回同一个 scan_id（进度受节流，不强求出现）。
@@ -486,7 +489,7 @@ mod tests {
     fn spawn_delivers_finished_on_channel() {
         let root = scratch("spawn");
         std::fs::write(root.join("a.png"), b"x").unwrap();
-        let spec = spec_for(&root, vec![root.clone()], true);
+        let spec = spec_for(&root, vec![root.path().to_path_buf()], true);
         let (tx, rx) = channel();
         spawn(spec, tx).unwrap();
         let msg = rx

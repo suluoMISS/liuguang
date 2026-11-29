@@ -1268,6 +1268,8 @@ impl Default for AppState {
                 thumb_decoded: 1,
                 thumb_avg_ms: 42,
                 thumb_queue_depth: 0,
+                thumb_disk_bytes: 0,
+                transcode_disk_bytes: 0,
                 channels: Vec::new(),
                 cpu_percent: 0.0,
                 mem_bytes: 0,

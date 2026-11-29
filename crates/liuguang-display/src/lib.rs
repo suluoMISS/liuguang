@@ -105,6 +105,60 @@ pub struct CommitStats {
     pub failed: u64,
 }
 
+/// 显示翻转节拍（诊断用）：合成器返回 `wl_surface.frame` 回调的间隔统计。
+///
+/// 客户端能直接观测的"画面真的换了"的时刻只有 frame 回调，因此这份数据用于
+/// 回答一个具体问题：**提交节拍正常但画面仍在抖时，是合成器漏掉了 vblank，
+/// 还是内容本身在抖**。
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameCadence {
+    /// 参与统计的翻转次数。
+    pub samples: u32,
+    /// 翻转间隔中位数（毫秒）。
+    pub median_ms: f32,
+    /// 翻转间隔 p95（毫秒）。
+    pub p95_ms: f32,
+    /// 翻转间隔最大值（毫秒）。
+    pub max_ms: f32,
+    /// "提交 → 翻转回调"延迟的 p95（毫秒）。超过一个刷新周期即说明合成器
+    /// 没有在提交后的第一个 vblank 就翻转。
+    pub latency_p95_ms: f32,
+    /// "提交 → 翻转回调"延迟的最大值（毫秒）。
+    pub latency_max_ms: f32,
+}
+
+/// 呈现背压策略（`wl_surface.frame` 类后端：回调是唯一的"帧已呈现"信号）。
+///
+/// 背景：逐帧**严格**等上一帧的回调（单帧在飞）会让生产者被合成器的出帧节拍
+/// 牵着走——合成器某一拍没出帧，客户端就要多等一整个周期（实测切换期间翻转
+/// 间隔偶发 45–48ms）。而完全不等又会无限制造未呈现的帧。默认
+/// [`Self::Coalesce`] 取中间：允许最多两帧在飞，上一帧未呈现时**直接提交**
+/// 让合成器合并（mpv/gstreamer 的 `wl` 输出同策略），只有两帧都在飞才短暂等待。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum PresentBackpressure {
+    /// 严格单帧在飞：commit 前等待上一帧的回调（旧语义，回归对照用）。
+    Strict,
+    /// 最多两帧在飞；队列满时有界等待，超时则跳过本帧（默认）。
+    #[default]
+    Coalesce,
+    /// 最多两帧在飞；队列满时立即跳过本帧（不等待，纯丢帧）。
+    CoalesceSkip,
+}
+
+/// 呈现背压计数（每输出累计，诊断用）。
+///
+/// 三个计数回答同一个问题：**生产者到底有没有被合成器节流**。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PresentPressure {
+    /// 提交时上一帧仍未呈现（至少一帧在飞）的次数。旧实现会在这里阻塞。
+    pub frame_waits: u64,
+    /// 上一帧未呈现但**仍然直接提交**（交给合成器合并）的次数——
+    /// 即"生产者没有被节流"的直接证据。
+    pub commits_coalesced: u64,
+    /// 因已有两帧在飞、等待超时或策略不等待而最终**丢弃本帧**的次数。
+    pub frame_wait_timeouts: u64,
+}
+
 impl CommitStats {
     /// 是否发生过"该帧未提交"的情况。
     pub fn has_failed_frames(&self) -> bool {
@@ -215,6 +269,16 @@ pub enum DisplayError {
     #[error("DMA-BUF 被显示侧拒绝（{reason}）")]
     DmaBufRejected {
         /// 具体原因（含内核 errno 语义/注入标记）。
+        reason: String,
+    },
+    /// **DMA-BUF 导入超时**（合成器在等待窗口内没有回 `created`/`failed`）。
+    ///
+    /// 单独成变体是为了让调用方把它当**可重试的临时错误**：切换壁纸、改输出模式、
+    /// 合成器忙时，首次导入常常只是"慢一拍"，把超时当成"格式不被支持"会永久
+    /// 闩死零拷贝路径（真机表现：切换后一路 CPU 拷贝，视频持续发顿，重启才恢复）。
+    #[error("DMA-BUF 导入超时（合成器未在期限内回应）: {reason}")]
+    DmaBufImportTimedOut {
+        /// 具体原因（等待时长等）。
         reason: String,
     },
     /// **本进程当前不是 DRM master**（环境暂时不可用，不是帧/平面的问题）。
@@ -412,6 +476,27 @@ pub trait DisplayBackend {
     }
 
     fn commit_stats(&self) -> Option<CommitStats> {
+        None
+    }
+
+    /// 翻转节拍诊断（见 [`FrameCadence`]）；无法观测的后端返回 `None`。
+    fn frame_cadence(&self, _output: &str) -> Option<FrameCadence> {
+        None
+    }
+
+    /// 当前呈现背压策略（见 [`PresentBackpressure`]）。
+    ///
+    /// 默认 [`PresentBackpressure::Coalesce`]：只有真正需要"最多两帧在飞"语义的
+    /// 后端（`wl_surface.frame` 类）才覆写；其他后端保持默认即可。
+    fn present_backpressure(&self) -> PresentBackpressure {
+        PresentBackpressure::default()
+    }
+
+    /// 切换呈现背压策略（运行期 A/B 用；默认空实现 = 不支持切换）。
+    fn set_present_backpressure(&mut self, _policy: PresentBackpressure) {}
+
+    /// 该输出的呈现背压计数（见 [`PresentPressure`]）；不观测的后端返回 `None`。
+    fn present_pressure(&self, _output: &str) -> Option<PresentPressure> {
         None
     }
 

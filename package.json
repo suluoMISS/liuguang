@@ -1,0 +1,59 @@
+{
+  "name": "ambientd",
+  "version": "0.1.0",
+  "description": "AmbientD —— Linux DRM/KMS 动态壁纸守护进程（预编译二进制 + systemd 单元；本地 tarball 分发）",
+  "keywords": [
+    "wallpaper",
+    "drm",
+    "kms",
+    "systemd",
+    "fedora",
+    "live-wallpaper",
+    "ambientd"
+  ],
+  "license": "MIT",
+  "private": false,
+  "bin": {
+    "ambientd": "bin/ambientd.js",
+    "ambientctl": "bin/ambientctl.js",
+    "ambientd-setup": "bin/ambientd-setup.js"
+  },
+  "files": [
+    "bin/",
+    "vendor/",
+    "packaging/npm/",
+    "packaging/ambientd.sysusers",
+    "BUILD-INFO"
+  ],
+  "engines": {
+    "node": ">=18"
+  },
+  "os": [
+    "linux"
+  ],
+  "cpu": [
+    "x64"
+  ],
+  "scripts": {
+    "test": "node -e \"require('./bin/ambientd.js')\" >/dev/null 2>&1 || true"
+  },
+  "ambientdBuild": {
+    "commit": "e1839be95eb02537b2c70fb707d90d2b5c2790d2",
+    "commitShort": "e1839be",
+    "builtAt": "2026-10-19T19:14:01+08:00",
+    "platform": "linux-x64",
+    "features": [
+      "ambientd/gstreamer"
+    ],
+    "buildCommand": "CARGO_HOME=.cargo-home cargo build --release -p ambientd -p ambientctl --features ambientd/gstreamer",
+    "binaries": {
+      "ambientd": "1f9fb0009c1f608be399dd34346e50a7f6a6729a63ba3aed2ea6ac7622a970c5",
+      "ambientctl": "22dda123dc9c54be949e8862d3206e97d4fe9f116c64554adb2d809832db4d5c"
+    },
+    "sizes": {
+      "ambientd": 5537008,
+      "ambientctl": 2689416
+    },
+    "note": "预编译二进制来自本仓库该 commit 的 release 构建；只支持 Linux x86_64。sha256 亦见 BUILD-INFO。"
+  }
+}

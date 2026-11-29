@@ -1,0 +1,28 @@
+# Liuguang 配置模板（由 liuguang-setup 生成；按需修改）
+# 注意：`[library]` 必须显式配置，否则媒体库/幻灯片不会有任何内容（媒体库会显示 0 项）。
+
+[display]
+backend = "drm"
+device = "auto"
+mode = "preferred"
+vsync = false
+
+[media]
+allowed_roots = ["@MEDIA_DIR@"]
+
+[ipc]
+socket_path = "@SOCKET@"
+
+[runtime]
+state_file = "@STATE@"
+
+[slideshow]
+enabled = true
+directory = "@MEDIA_DIR@"
+interval_seconds = 600
+
+[library]
+root = "@MEDIA_DIR@"
+image_dirs = ["@MEDIA_DIR@"]
+video_dirs = []
+recursive = true

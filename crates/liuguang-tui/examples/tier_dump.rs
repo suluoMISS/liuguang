@@ -49,18 +49,18 @@ fn app() -> App<MockControl> {
     // 前三条用真实世界的长中文名（含《》全角标点）展示截断与详情换行
     let samples = [
         (
-            "/srv/wallpapers/videos/万千孤单焰火让这虚构灵魂鲜活_《光与影的对白》洛天依十三周年生日会.mp4",
-            "万千孤单焰火让这虚构灵魂鲜活_《光与影的对白》洛天依十三周年生日会.mp4",
+            "/srv/wallpapers/videos/示例长文件名_《以假乱真的故事》第一夜_4K60.mp4",
+            "示例长文件名_《以假乱真的故事》第一夜_4K60.mp4",
             "video",
         ),
         (
-            "/srv/wallpapers/images/世界很温柔—《龙族》上杉绘梨衣.png",
-            "世界很温柔—《龙族》上杉绘梨衣.png",
+            "/srv/wallpapers/images/插画示例_《虚构集》角色设定.png",
+            "插画示例_《虚构集》角色设定.png",
             "image",
         ),
         (
-            "/srv/wallpapers/videos/光与影的对白_洛天依_十三周年生日会_4K60_收藏版.mp4",
-            "光与影的对白_洛天依_十三周年生日会_4K60_收藏版.mp4",
+            "/srv/wallpapers/videos/示例视频_片名_4K120_收藏版.mp4",
+            "示例视频_片名_4K120_收藏版.mp4",
             "video",
         ),
     ];
