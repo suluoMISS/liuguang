@@ -114,6 +114,8 @@ const GAME_ENV_KEYS: &[&str] = &[
 const WINE_INFRA_EXES: &[&str] = &[
     "explorer.exe",
     "services.exe",
+    "csrss.exe",
+    "lsass.exe",
     "winedevice.exe",
     "plugplay.exe",
     "svchost.exe",
@@ -861,30 +863,45 @@ impl Controller {
         if cfg!(test) {
             return Action::Unchanged;
         }
+        self.poll_scan_state(now)
+    }
+
+    /// 采样/滞回状态机（`poll` 的单测入口）。
+    ///
+    /// **通道生命周期**：常驻扫描线程的 `scan_req`/`scan_rx` 只在线程真的断开时才
+    /// 丢弃。读走一条结果后如果顺手把 `scan_rx` 置空，接收端会被 drop，扫描线程
+    /// 下一次 `send` 就失败并退出；而 `ensure_scanner` 看到 `scan_req` 还在、不会
+    /// 重建，于是之后所有请求都石沉大海——第二个采样永远不来，滞回永远停在
+    /// streak=1，游戏检测表现为"完全失效"（2026-11-29 实测：真机游戏在跑但壁纸
+    /// 从不暂停）。
+    fn poll_scan_state(&mut self, now: Instant) -> Action {
         if self.detector.is_none() {
             return Action::Unchanged;
         }
-        // 上一轮的后台扫描回来了吗？回来就消费结果并更新滞回状态。
-        if let Some(rx) = &self.scan_rx {
-            match rx.try_recv() {
-                Ok(hits) => {
-                    self.scan_rx = None;
+        if self.scan_started.is_some() {
+            let received = self.scan_rx.as_ref().map(mpsc::Receiver::try_recv);
+            match received {
+                Some(Ok(hits)) => {
                     self.scan_started = None;
                     return self.apply_hits(hits);
                 }
-                Err(mpsc::TryRecvError::Empty) => {
-                    if self.scan_started.is_some_and(|started| {
+                Some(Err(mpsc::TryRecvError::Empty)) => {
+                    let timed_out = self.scan_started.is_some_and(|started| {
                         now.saturating_duration_since(started) > SCAN_TIMEOUT
-                    }) {
-                        self.scan_rx = None;
+                    });
+                    if timed_out {
+                        // 作废这一轮，但通道与线程保留：下一轮照常复用。
                         self.scan_started = None;
                     }
                     return Action::Unchanged;
                 }
-                Err(mpsc::TryRecvError::Disconnected) => {
+                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                    // 扫描线程已经退出：两端一起丢掉，下一轮重新拉起。
+                    self.scan_req = None;
                     self.scan_rx = None;
                     self.scan_started = None;
                 }
+                None => self.scan_started = None,
             }
         }
         if let Some(last) = self.last_scan {
@@ -1117,6 +1134,41 @@ mod tests {
         assert_eq!(c.apply_hits(Vec::new()), Action::Resume);
         assert!(!c.is_engaged());
         assert_eq!(c.apply_hits(Vec::new()), Action::Unchanged);
+    }
+
+    /// 回归：读走一条扫描结果后必须保留接收端，否则常驻扫描线程下一次 `send`
+    /// 就会失败退出，`ensure_scanner` 又不会重建——第二个采样永远不来，游戏
+    /// 检测永久停在"已命中 1 次"，壁纸从不暂停（真机 2026-11-29）。
+    #[test]
+    fn scanner_channel_survives_result_consumption_and_second_sample_pauses() {
+        let mut c = Controller::new(true, Vec::new(), Vec::new());
+        let (req_tx, req_rx) = mpsc::channel::<Detector>();
+        let (res_tx, res_rx) = mpsc::channel::<Vec<Hit>>();
+        c.scan_req = Some(req_tx);
+        c.scan_rx = Some(res_rx);
+
+        let t0 = Instant::now();
+        c.scan_started = Some(t0);
+        res_tx.send(vec![hit(7)]).expect("塞一条结果");
+
+        // 第一次命中只累计，不暂停；关键是接收端还在。
+        assert_eq!(
+            c.poll_scan_state(t0 + Duration::from_millis(5)),
+            Action::Unchanged
+        );
+        assert!(c.scan_rx.is_some(), "读走结果后接收端必须保留");
+        assert_eq!(c.hits().len(), 1);
+
+        // 2 秒后再采样：请求要真的发出去（扫描线程还活着），结果回来累计到 2 次。
+        let t1 = t0 + SAMPLE_INTERVAL + Duration::from_millis(10);
+        assert_eq!(c.poll_scan_state(t1), Action::Unchanged);
+        assert!(req_rx.try_recv().is_ok(), "第二轮扫描请求应已发出");
+        res_tx.send(vec![hit(7)]).expect("塞第二条结果");
+        assert_eq!(
+            c.poll_scan_state(t1 + Duration::from_millis(5)),
+            Action::Pause
+        );
+        assert!(c.is_engaged());
     }
 
     #[test]
@@ -1356,6 +1408,20 @@ mod tests {
             15,
             "xalia.exe",
             &["C:\\Program Files\\xalia\\xalia.exe"],
+            &["WINEPREFIX=/home/x/.wine"],
+        );
+        fake_proc(
+            &root,
+            17,
+            "csrss.exe",
+            &["C:\\windows\\system32\\csrss.exe"],
+            &["WINEPREFIX=/home/x/.wine"],
+        );
+        fake_proc(
+            &root,
+            18,
+            "lsass.exe",
+            &["C:\\windows\\system32\\lsass.exe"],
             &["WINEPREFIX=/home/x/.wine"],
         );
         fake_proc(
