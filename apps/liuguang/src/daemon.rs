@@ -1986,6 +1986,15 @@ impl Runtime {
             );
             return;
         }
+        // **恢复上次画面**时也不抢跑：`restore_persisted` 已经发起了显示，
+        // 视频管线要几百毫秒才换手，这期间通道的 `current` 还是 `None`；
+        // 此时 prime 会把"第一个媒体项"盖到用户上次的壁纸上（真机表现：
+        // 重启后先闪一下列表第一项，几秒后才切回上次那张）。
+        #[cfg(feature = "vaapi")]
+        if self.pending_video.is_some() || self.pending_warmup.is_some() {
+            tracing::debug!("上次的壁纸正在后台建管线：跳过启动首帧");
+            return;
+        }
         // **t46**：刚有客户端请求进来时也跳过——prime 是**同步**建管线（真机 0.6–1s），
         // 一旦在 tick 里跑起来，紧接着到达的 IPC 请求就得排队等它建完
         // （t46 复核实测：冷启动首次 set 回执 713–761ms 正是这段）。
@@ -8798,6 +8807,7 @@ impl Runtime {
             tracing::info!(path = %self.state_file.display(), "无持久化状态，等待指令");
             return;
         };
+        let mut restored_any = false;
         for ch in &state.channels {
             let params = SetWallpaperParams {
                 pin: None,
@@ -8856,10 +8866,21 @@ impl Runtime {
                 }
                 tracing::info!(output = %key, "恢复：保持单项播放（不跟随轮换）");
             }
-            if let Err(e) = self.show_entry(&key, &entry, false) {
-                tracing::warn!(output = %key, error = %e.message, "恢复失败，尝试 fallback 图片");
-                let _ = self.try_fallback(&key);
+            match self.show_entry(&key, &entry, false) {
+                Ok(()) => restored_any = true,
+                Err(e) => {
+                    tracing::warn!(output = %key, error = %e.message, "恢复失败，尝试 fallback 图片");
+                    if self.try_fallback(&key) {
+                        restored_any = true;
+                    }
+                }
             }
+        }
+        // 恢复成功就吃掉"启动首帧补偿"：它只服务于"确实没有上次画面"的冷启动。
+        // 否则异步建管线的窗口里 prime 会拿第一个媒体项把用户上次的壁纸盖掉。
+        if restored_any {
+            self.primed_first_frame = true;
+            tracing::debug!("已恢复上次显示状态：本次运行不再做启动首帧补偿");
         }
     }
 
@@ -11573,6 +11594,67 @@ mod tests {
         assert!(
             rt.channels.values().all(|c| c.current.is_some()),
             "通道建立后的第一个补偿 tick 内必须出首帧（旧实现：闩已烧 ⇒ 要等 3600s 的 interval）"
+        );
+    }
+
+    /// 重启恢复上次壁纸后，不得被"启动首帧"补偿换成播放列表第一项。
+    ///
+    /// 真机现场（2026-11-29 19:38）：`尝试恢复上次显示状态 media=柠檬_1.mp4`
+    /// 之后 3 秒出现 `启动首帧：立即显示第一个媒体项`，画面被换成列表第一张 PNG，
+    /// 直到视频管线换手才切回去 —— 用户看到的就是"重启后壁纸不一样"。
+    #[test]
+    fn restored_wallpaper_is_not_overwritten_by_first_frame_prime() {
+        let env = TestEnv::new("restore-vs-prime");
+        env.png("a.png", 16, 16, [255, 0, 0, 255]);
+        let b = env.png("b.png", 16, 16, [0, 255, 0, 255]);
+        let mut rt = env.runtime(&env.toml("", 3600));
+        ok_json(
+            &mut rt,
+            Method::SetWallpaper,
+            serde_json::json!({"path": b.display().to_string(), "output": "DP-1"}),
+        );
+        drop(rt); // 等价于 daemon 退出：state.json 已落盘
+
+        let mut restarted = restart(&env);
+        assert!(
+            restarted.primed_first_frame,
+            "已经恢复了上次画面，就不再需要启动首帧补偿"
+        );
+        age_startup(&mut restarted);
+        let t0 = Instant::now();
+        for step in 1..=3 {
+            restarted.tick(t0 + Duration::from_millis(500 * step));
+        }
+        let shown = restarted
+            .channels
+            .get("DP-1")
+            .and_then(|ch| ch.current.as_ref().map(|d| d.media.clone()))
+            .expect("恢复后通道应有画面");
+        assert_eq!(
+            shown.file_name().and_then(|n| n.to_str()),
+            Some("b.png"),
+            "上次选的 b.png 不得被启动首帧换成列表第一项 a.png"
+        );
+    }
+
+    /// 没有上次画面时，启动首帧补偿必须照常工作（不要被上面的修复一起关掉）。
+    #[test]
+    fn first_frame_prime_still_runs_without_persisted_state() {
+        let env = TestEnv::new("prime-no-state");
+        env.png("a.png", 16, 16, [255, 0, 0, 255]);
+        let mut rt = env.runtime(&env.toml("", 3600));
+        assert!(!rt.primed_first_frame, "没有上次画面：prime 仍应可用");
+        age_startup(&mut rt);
+        let t0 = Instant::now();
+        for step in 1..=2 {
+            rt.tick(t0 + Duration::from_millis(500 * step));
+            if rt.channels.values().all(|ch| ch.current.is_some()) {
+                break;
+            }
+        }
+        assert!(
+            rt.channels.values().all(|ch| ch.current.is_some()),
+            "无持久化状态时必须在 ≤2 tick 内点亮首帧"
         );
     }
 
