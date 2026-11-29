@@ -107,6 +107,8 @@ impl BackendArg {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 检查当前合成器是否支持桌面壁纸层所需的协议（wlr-layer-shell）
+    WaylandCaps,
     /// 解析并校验配置文件，输出诊断结果后退出
     CheckConfig {
         /// 要校验的配置文件（省略时使用 --config）
@@ -267,6 +269,24 @@ fn run(cli: Cli) -> Result<(), String> {
         "启动人格判定完成"
     );
     match cli.command {
+        Some(Command::WaylandCaps) => {
+            #[cfg(target_os = "linux")]
+            {
+                let caps = liuguang_wayland::caps::probe_compositor()?;
+                println!("{}", caps.summary_line());
+                if !caps.layer_shell {
+                    return Err(format!(
+                        "当前合成器没有 {}：桌面壁纸层需要 wlr-layer-shell（niri / sway / Hyprland / river / Wayfire 等）；GNOME 与 KDE 原生不支持，请改用 system 人格的无桌面模式",
+                        caps.missing().join(", ")
+                    ));
+                }
+                Ok(())
+            }
+            #[cfg(not(target_os = "linux"))]
+            {
+                Err("wayland-caps 仅支持 Linux".to_string())
+            }
+        }
         Some(Command::CheckConfig { path }) => {
             let path = path.unwrap_or(config_path);
             let config = Config::load(&path)

@@ -290,14 +290,22 @@ user_check() {
   say "== 体检：用户会话（桌面壁纸层）=="
   [ -n "${WAYLAND_DISPLAY:-}" ] && ok "WAYLAND_DISPLAY=$WAYLAND_DISPLAY" || { bad "WAYLAND_DISPLAY 为空：当前不在 Wayland 会话里"; fail=1; }
   [ -n "${XDG_RUNTIME_DIR:-}" ] && ok "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR" || { bad "XDG_RUNTIME_DIR 为空：不是标准登录会话"; fail=1; }
-  # 壁纸层依赖 wlr-layer-shell；GNOME/KDE 不实现，提前说清楚比事后当 bug 好。
-  case "${XDG_CURRENT_DESKTOP:-}" in
-    *GNOME*|*KDE*|*Plasma*)
-      bad "当前桌面 ${XDG_CURRENT_DESKTOP} 不支持 wlr-layer-shell（需要 niri / sway / Hyprland 等）"
-      fail=1
-      ;;
-    *) [ -n "${XDG_CURRENT_DESKTOP:-}" ] && ok "桌面：$XDG_CURRENT_DESKTOP" || note "XDG_CURRENT_DESKTOP 为空（合成器仍可能是 wlroots 系）" ;;
-  esac
+  # 壁纸层依赖 wlr-layer-shell：**以协议为准**，桌面名字只作提示。
+  # `XDG_CURRENT_DESKTOP` 可能过期、被子会话继承或被启动器硬编码（在 niri 里
+  # 拉起的终端也常带着 `KDE`），用它一票否决会误伤能用的合成器。
+  if caps_line="$(liuguang wayland-caps 2>/dev/null)"; then
+    case "$caps_line" in
+      layer_shell=yes*) ok "合成器支持 wlr-layer-shell（$caps_line）" ;;
+      *) bad "合成器不支持 wlr-layer-shell（$caps_line）：GNOME/KDE 请改用无桌面（system）模式" ; fail=1 ;;
+    esac
+  else
+    case "${XDG_CURRENT_DESKTOP:-}" in
+      *GNOME*|*KDE*|*Plasma*)
+        note "桌面是 ${XDG_CURRENT_DESKTOP}：GNOME/KDE 原生不支持 wlr-layer-shell（安装后请用 system 模式，或换 niri / sway / Hyprland / river）"
+        ;;
+      *) [ -n "${XDG_CURRENT_DESKTOP:-}" ] && ok "桌面：$XDG_CURRENT_DESKTOP（未能运行 wayland-caps 探测）" || note "XDG_CURRENT_DESKTOP 为空（合成器仍可能是 wlroots 系）" ;;
+    esac
+  fi
   if [ -f "$CONFIG_FILE" ]; then ok "配置已存在：$CONFIG_FILE（不会覆盖）"; else note "配置将生成：$CONFIG_FILE"; fi
   if [ -d "$CACHE_DIR" ]; then ok "缓存目录就绪：$CACHE_DIR"; else note "缓存目录将创建：$CACHE_DIR"; fi
   if systemctl --user is-enabled "$UNIT_NAME" >/dev/null 2>&1; then
@@ -371,11 +379,23 @@ install_user() {
   done
   if [ -z "${WAYLAND_DISPLAY:-}" ]; then bad "WAYLAND_DISPLAY 为空：当前不在 Wayland 会话里"; fail=1; else ok "WAYLAND_DISPLAY=$WAYLAND_DISPLAY"; fi
   if [ -z "${XDG_RUNTIME_DIR:-}" ]; then bad "XDG_RUNTIME_DIR 为空"; fail=1; else ok "XDG_RUNTIME_DIR=$XDG_RUNTIME_DIR"; fi
-  case "${XDG_CURRENT_DESKTOP:-}" in
-    *GNOME*|*KDE*|*Plasma*)
-      bad "${XDG_CURRENT_DESKTOP} 不支持 wlr-layer-shell：流光的壁纸层需要 niri / sway / Hyprland"
-      fail=1 ;;
-  esac
+  # 同样以协议为准：装完 liuguang 之后这个探测才是可信的。
+  if caps_line="$(liuguang wayland-caps 2>/dev/null)"; then
+    case "$caps_line" in
+      layer_shell=yes*) ok "合成器支持 wlr-layer-shell" ;;
+      *)
+        bad "合成器不支持 wlr-layer-shell（$caps_line）：壁纸层需要 niri / sway / Hyprland / river / Wayfire"
+        fail=1
+        ;;
+    esac
+  else
+    case "${XDG_CURRENT_DESKTOP:-}" in
+      *GNOME*|*KDE*|*Plasma*)
+        bad "${XDG_CURRENT_DESKTOP} 不支持 wlr-layer-shell：流光的壁纸层需要 niri / sway / Hyprland（GNOME/KDE 请用 system 模式）"
+        fail=1 ;;
+      *) note "无法运行 liuguang wayland-caps，按桌面名（${XDG_CURRENT_DESKTOP:-未知}）放行" ;;
+    esac
+  fi
   if systemctl is-enabled "$UNIT_NAME" >/dev/null 2>&1; then
     note "检测到系统单元 $UNIT_NAME 已启用，桌面会话中需先停用以免抢占 DRM master"
     if ask_confirm "是否请求管理员权限停用系统单元 $UNIT_NAME？"; then

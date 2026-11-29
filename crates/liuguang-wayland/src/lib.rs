@@ -16,6 +16,8 @@ mod backend;
 #[cfg(target_os = "linux")]
 mod blit;
 #[cfg(target_os = "linux")]
+pub mod caps;
+#[cfg(target_os = "linux")]
 mod pool;
 #[cfg(target_os = "linux")]
 mod pressure;

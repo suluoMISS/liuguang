@@ -29,6 +29,29 @@ flowchart TD
 
 ---
 
+### 合成器兼容性（桌面模式）
+
+壁纸层通过 `zwlr_layer_shell_v1`（Background 层）落在所有窗口下面，所以只要求
+合成器实现这个协议，与桌面名字无关。**以协议为准**：拿不准时直接问二进制：
+
+```bash
+liuguang wayland-caps
+# layer_shell=yes missing=- interfaces=48   ← 支持
+# layer_shell=no  missing=zwlr_layer_shell_v1 interfaces=31 ← 不支持
+```
+
+| 合成器 | 状态 | 说明 |
+|---|---|---|
+| niri / sway / Hyprland / river / Wayfire 等 wlroots 系 | ✅ 支持 | 本机长期验收；`wayland-caps` 应报 `layer_shell=yes` |
+| Denial（Smithay + Flutter） | ✅ 支持 | 开发机主力环境，另可吃到 `denial_frame_timeline_v1` 的呈现机会 |
+| GNOME（Mutter） | ❌ 不支持 | 不实现 layer-shell；请用 system 人格（无桌面 KMS 输出）或换合成器 |
+| KDE Plasma（KWin） | ❌ 不支持 | 同上 |
+| X11 会话 / Xfce / Cinnamon 等 | ❌ 不支持 | 桌面壁纸层只有 Wayland 实现 |
+
+> 安装脚本自 0.3.4 起不再按 `XDG_CURRENT_DESKTOP` 的名字一票否决（该变量可能
+> 过期、被启动器硬编码或被会话继承），而是先跑 `liuguang wayland-caps` 探测协议；
+> 只有拿不到二进制时才退回按名字提示。
+
 ## 2. 系统依赖
 
 - **基础运行时**：Wayland 客户端库、`libdrm`、GStreamer（`base` / `good` / `libav`）
