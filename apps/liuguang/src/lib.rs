@@ -27,7 +27,6 @@ mod loadshed;
 mod power_watch;
 mod probe;
 #[cfg(target_os = "linux")]
-mod refresh_match;
 mod scan;
 mod show;
 mod sysstat;

@@ -37,7 +37,7 @@
 | 维度 | 桌面模式（`user` · 日常推荐） | 无桌面模式（`system` · 展示屏 / Kiosk） |
 |---|---|---|
 | **典型场景** | 台式机 / 笔记本日常桌面壁纸 | 无桌面环境的广告屏、监控副屏、信息展板 |
-| **渲染方式** | Wayland `zwlr_layer_shell_v1` Background 层 | 直接接管内核 DRM/KMS 输出（不启动合成器） |
+| **渲染方式** | Wayland `zwlr_layer_shell_v1` Bottom 层（压过桌面壳壁纸） | 直接接管内核 DRM/KMS 输出（不启动合成器） |
 | **systemd 单元** | `systemctl --user enable --now liuguang` | `sudo systemctl enable --now liuguang` |
 | **配置文件** | `~/.config/liuguang/config.toml` | `/etc/liuguang/config.toml` |
 | **控制 socket** | `$XDG_RUNTIME_DIR/liuguang/control.sock` | `/run/liuguang/control.sock` |

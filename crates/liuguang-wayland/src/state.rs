@@ -335,8 +335,6 @@ pub(crate) struct OutputEntry {
     pub flips: u64,
     /// 合成器呈现反馈（`wp_presentation`；`LIUGUANG_PRESENT_TRACE=1` 才有数据）。
     pub present: PresentTrace,
-    /// Denial 帧时间线会话（协议在位才建；`None` = 合成器不支持）。
-    pub timeline: Option<crate::timeline::OutputTimeline>,
     /// 相邻两次提交的间隔（µs，最近 240 个）：客户端自身的节拍是否均匀。
     /// 合成器按到达时刻呈现（VRR）时，这里的抖动会原样被用户看到。
     pub commit_gaps_us: VecDeque<u32>,
@@ -379,7 +377,6 @@ impl OutputEntry {
             flip_latency_ms: VecDeque::new(),
             flips: 0,
             present: PresentTrace::default(),
-            timeline: None,
             commit_gaps_us: VecDeque::new(),
             dead: false,
         }
@@ -744,8 +741,6 @@ pub(crate) struct WlState {
     pub dmabuf_pending_formats: Vec<DmabufFormat>,
     /// v4 在一个反馈事务内收到的 `main_device` 对应 render 节点。
     pub dmabuf_pending_main_device: Option<PathBuf>,
-    /// `denial_frame_timeline_v1` 管理器（可选全局；Denial 才有）。
-    pub timeline_manager: Option<crate::timeline::DenialFrameTimelineManagerV1>,
     /// 最近一次已生效的 `main_device` 渲染节点。
     pub dmabuf_main_device: Option<PathBuf>,
     /// 是否已完成至少一轮 v4 feedback `done`。

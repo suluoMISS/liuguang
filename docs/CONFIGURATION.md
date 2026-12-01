@@ -33,7 +33,6 @@ liuguang check-config ~/.config/liuguang/config.toml
 | `hardware_decode` | `"auto"` | `auto` / `required` / `disabled` |
 | `preferred_decoder` | `"vaapi"` | 解码器策略标识 |
 | `video_fps_limit` | `0` | 视频提交帧率上限。`0` = 跟随源帧率、只受输出刷新率收窄（30/60/120 fps 素材都按自身帧率播放）；`1..=240` = 固定上限，会主动跳帧（仅在明确省电时使用）。CPU 降载档位在此基准上再减半 |
-| `match_content_refresh` | `false` | 按内容帧率切换输出刷新率（仅合成器提供控制协议时生效，当前为 Denial）：30/60 fps 切到 60 Hz 以获得完全均匀的节奏；代价是切换瞬间屏幕会短暂黑屏，故默认关闭 |
 | `software_decode_fallback` | `true` | 硬件无法解码时是否允许退回软解（超规格素材建议配合 `transcode`） |
 | `video_vaapi` | `"auto"` | `auto` / `off` / `/dev/dri/renderDNN`；`auto` 优先挑选与显示同卡的渲染节点 |
 | `video_dmabuf_rgb` | `"auto"` | `auto` / `always` / `never`；合成器仅采样亮度平面时自动开启 GPU NV12→RGB 转换 |

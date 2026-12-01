@@ -43,7 +43,7 @@ flowchart TB
 
 流光在“获取媒体 → 帧调度 → 暂停仲裁”阶段完全统一，只在最末端的显示提交（`DisplayBackend`）按运行形态分叉：
 
-- **桌面模式（`Wayland` 后端）**：连接合成器并使用 `zwlr_layer_shell_v1` 将画面挂入 `Background` 层，输入区域置空不挡鼠标事件，支持 `wp_fractional_scale_v1` 与 `wp_viewport`，由合成器掌管屏幕模式与 DRM master；
+- **桌面模式（`Wayland` 后端）**：连接合成器并使用 `zwlr_layer_shell_v1` 将画面挂入 `Bottom` 层（在桌面壳的 Background 壁纸之上、普通窗口之下），输入区域置空不挡鼠标事件，支持 `wp_fractional_scale_v1` 与 `wp_viewport`，由合成器掌管屏幕模式与 DRM master；
 - **无桌面模式（`DRM/KMS` 后端）**：直接打开 `/dev/dri/card*` 进行原子页翻转提交，带 `DRM_IOCTL_SET_MASTER` 显式接管与竞争自愈逻辑。
 
 ---

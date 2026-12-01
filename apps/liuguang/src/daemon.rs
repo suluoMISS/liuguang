@@ -3670,8 +3670,6 @@ impl Runtime {
         // 暂停是用户意图：`set`/`next` 不得静默解除它（旧的 `ch.paused = false`）。
         self.restore_paused_state();
         self.save_state();
-        // 静态画面不需要内容节拍：把输出刷新率恢复成最高档。
-        self.restore_output_refresh(key);
         Ok(())
     }
 
@@ -4119,7 +4117,6 @@ impl Runtime {
             "视频通道已建立（decoder 为实际生效元素）"
         );
         self.save_state();
-        self.match_output_refresh(key, source_fps);
         Ok(())
     }
 
@@ -5297,65 +5294,6 @@ impl Runtime {
     /// [`liuguang_media::gstreamer::GstProducer`] 的 `Drop` 会把管线切到 `NULL`
     /// 并断开 qtdemux 的 pad 回调，这里保证"切回静态图/切换视频"时**立刻**
     /// 触发该收尾，而不是等某个不确定的引用释放时机。
-    /// 按内容帧率匹配输出刷新率。
-    ///
-    /// 合成器每个 vblank 都合成一次时，30 fps 的内容在 165 Hz 面板上只能交替
-    /// 保持 5 / 6 个刷新周期——这正是"动态壁纸一顿一顿"的物理原因；把输出切到
-    /// 60 Hz 后每帧恰好 2 个刷新周期。只在合成器提供控制协议（当前是 Denial）
-    /// 时生效，其它合成器上是空操作。
-    #[cfg(target_os = "linux")]
-    fn match_output_refresh(&self, key: &str, source_fps: Option<f64>) {
-        if !self.config.display.match_content_refresh {
-            return;
-        }
-        let Some(fps) = source_fps.filter(|fps| fps.is_finite() && *fps > 0.0) else {
-            return;
-        };
-        let output = key.to_owned();
-        let spawn = std::thread::Builder::new()
-            .name("liuguang-refresh".to_owned())
-            .spawn(
-                move || match crate::refresh_match::match_content_fps(&output, fps) {
-                    Ok(Some(refresh_millihz)) => tracing::info!(
-                        output = %output,
-                        content_fps = fps,
-                        refresh_hz = f64::from(refresh_millihz) / 1000.0,
-                        "输出刷新率已按内容帧率匹配（每帧整数个刷新周期）"
-                    ),
-                    Ok(None) => {}
-                    Err(error) => tracing::debug!(output = %output, %error, "输出刷新率匹配不可用"),
-                },
-            );
-        if let Err(error) = spawn {
-            tracing::debug!(%error, "无法启动输出刷新率匹配线程");
-        }
-    }
-
-    /// 把输出刷新率恢复到该输出支持的最高档（静态画面 / 停止视频时）。
-    #[cfg(target_os = "linux")]
-    fn restore_output_refresh(&self, key: &str) {
-        if !self.config.display.match_content_refresh {
-            return;
-        }
-        let Ok((modes, current)) = crate::refresh_match::query_modes(key) else {
-            return;
-        };
-        let Some(best) = modes.iter().map(|mode| mode.refresh_millihz).max() else {
-            return;
-        };
-        if current.map(|mode| mode.refresh_millihz) == Some(best) {
-            return;
-        }
-        match crate::refresh_match::apply_refresh(key, best) {
-            Ok(()) => tracing::info!(
-                output = %key,
-                refresh_hz = f64::from(best) / 1000.0,
-                "静态画面：输出刷新率已恢复最高档"
-            ),
-            Err(error) => tracing::debug!(output = %key, %error, "恢复输出刷新率失败"),
-        }
-    }
-
     fn stop_video(&mut self, key: &str) -> bool {
         let had = self
             .channels
@@ -10019,7 +9957,7 @@ fn should_log_video_progress(presented: u64, dropped_late: u64, prev_dropped_lat
 
 /// 到期后仍被取到的帧数（累计）：超过 6ms 记一笔，超过 25ms 另打一条 WARN。
 ///
-/// 它回答的是"提交晚"到底怪谁：合成器延迟看 `显示翻转节拍`/`帧时间线`，
+/// 它回答的是"提交晚"到底怪谁：合成器延迟看 `显示翻转节拍`，
 /// 而我们自己唤醒迟到只看这个计数。
 static LATE_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -10263,7 +10201,9 @@ pub fn run(opts: DaemonOptions) -> Result<(), String> {
 fn open_wayland_backend() -> Option<Box<dyn DisplayBackend>> {
     match liuguang_wayland::WaylandBackend::connect() {
         Ok(b) => {
-            tracing::info!("Wayland 壁纸层就绪（wlr-layer-shell Background）");
+            tracing::info!(
+                "Wayland 壁纸层就绪（wlr-layer-shell Bottom 层：在桌面壳壁纸之上、普通窗口之下）"
+            );
             Some(Box::new(b))
         }
         Err(e) => {

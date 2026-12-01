@@ -3,7 +3,8 @@
 //! 架构（见 docs/ARCHITECTURE.md §Wayland）：
 //!
 //! - `wl_shm` CPU 帧三槽池（每输出一个，[`super::pool`]）；
-//! - `zwlr_layer_shell_v1` Background 层、anchor 四边、exclusive_zone=-1；
+//! - `zwlr_layer_shell_v1` **Bottom 层**（在桌面壳的 Background 壁纸之上、普通窗口之下）、
+//!   anchor 四边、exclusive_zone=-1；
 //! - **呈现背压：最多两帧在飞**（[`super::pressure`]）：上一帧未呈现时直接
 //!   commit 交给合成器合并（mpv/gstreamer 的 wl 输出同策略），只有两帧都在飞
 //!   才短暂等待（32ms），超时跳过本帧（`Throttled`）；静态图仍是一次性提交，
@@ -48,7 +49,6 @@ use super::state::{
     DmabufParamsUdata, FractionalUdata, FrameUdata, LayerUdata, OutputEntry, OutputUdata,
     SurfaceUdata, WlRef, WlState,
 };
-use super::timeline::TimelineUdata;
 use super::{blit, sys};
 use blit::{DstRect, SrcRect};
 
@@ -256,21 +256,6 @@ impl WaylandBackend {
             }
             Err(e) => {
                 tracing::debug!("合成器无 zwlr_foreign_toplevel_management（无法检测全屏）: {e}");
-                None
-            }
-        };
-
-        // 帧时间线（可选，仅 Denial）：私有协议，用未来真实的呈现机会做定向提交。
-        // 没有该全局（wlroots/GNOME）⇒ 静默降级为普通提交，行为与以前一致。
-        wl.timeline_manager = match globals
-            .bind::<crate::timeline::DenialFrameTimelineManagerV1, WlState, _>(&qh, 1..=1, ())
-        {
-            Ok(manager) => {
-                tracing::info!("合成器支持 denial_frame_timeline_v1（按呈现机会定向提交）");
-                Some(manager)
-            }
-            Err(e) => {
-                tracing::debug!("合成器无 denial_frame_timeline_v1（不做定向提交）: {e}");
                 None
             }
         };
@@ -512,14 +497,13 @@ impl WaylandBackend {
 
     /// 给所有无 surface 或被 Closed 标记重建的活输出建 layer surface（初始 + 热插 + Closed 共用）。
     fn ensure_layer_surfaces(&self) {
-        let (compositor, shell, viewporter, fractional_manager, timeline_manager) = {
+        let (compositor, shell, viewporter, fractional_manager) = {
             let wl = self.wl.borrow();
             (
                 wl.compositor.clone(),
                 wl.shell.clone(),
                 wl.viewporter.clone(),
                 wl.fractional_manager.clone(),
-                wl.timeline_manager.clone(),
             )
         };
         let (Some(compositor), Some(shell)) = (compositor, shell) else {
@@ -542,10 +526,14 @@ impl WaylandBackend {
                 surface.set_input_region(Some(&empty_region));
                 empty_region.destroy();
                 let output = entry.output.clone();
+                // 用 Bottom 而不是 Background：DMS（Quickshell）等桌面壳会把
+                // 自己的壁纸/模糊层放在 Background，且同层内"后创建者在上"——
+                // 它一重启就把我们的画面盖住。Bottom 在 Background 之上、
+                // 普通窗口之下，既保证壁纸可见，又不会挡住任何应用窗口。
                 let layer = shell.get_layer_surface(
                     &surface,
                     Some(&output),
-                    Layer::Background,
+                    Layer::Bottom,
                     "liuguang".into(),
                     &self.qh,
                     LayerUdata(*global),
@@ -562,23 +550,6 @@ impl WaylandBackend {
                 entry.fractional = fractional_manager.as_ref().map(|fs| {
                     fs.get_fractional_scale(&surface, &self.qh, FractionalUdata(*global))
                 });
-                // 帧时间线（Denial）：输出时间线收授予、surface 时间线钉目标。
-                // 必须在 surface 有 buffer 之前就建好并 arm，否则切换后的第一帧
-                // 拿不到机会。
-                if let Some(manager) = timeline_manager.as_ref()
-                    && frame_timeline_mode() != TimelineMode::Off
-                {
-                    let output_timeline =
-                        manager.get_timeline(&output, &self.qh, TimelineUdata(*global));
-                    let surface_timeline =
-                        manager.get_surface_timeline(&surface, &self.qh, TimelineUdata(*global));
-                    output_timeline.set_active(1);
-                    entry.timeline = Some(crate::timeline::OutputTimeline::new(
-                        output_timeline,
-                        surface_timeline,
-                        frame_timeline_mode() == TimelineMode::Target,
-                    ));
-                }
                 // **必须**：layer surface 的首次 commit 不能带 buffer —— 这是
                 // 触发合成器发 configure 的唯一信号。
                 surface.commit();
@@ -794,21 +765,6 @@ impl WaylandBackend {
             commits = entry.sequence,
             "提交节拍"
         );
-        if let Some(timeline) = entry.timeline.as_ref() {
-            let s = timeline.summary();
-            tracing::info!(
-                output = %entry.key(),
-                grants = s.grants,
-                epochs = s.epochs,
-                commits = s.commits,
-                targeted = s.targeted,
-                skipped = s.skipped,
-                lead_us = s.lead_us,
-                target_interval_p50_us = s.target_interval_p50_us,
-                target_interval_p95_us = s.target_interval_p95_us,
-                "帧时间线"
-            );
-        }
     }
 
     // -----------------------------------------------------------------------
@@ -1075,15 +1031,7 @@ impl WaylandBackend {
             entry
                 .frame_callbacks
                 .push_back((frame_gen, committed_at, callback));
-            // 定向提交：把这帧钉到最近一个"还来得及在 latch 前送达"的呈现机会。
-            // 没有机会时保持普通提交（协议保证不会丢帧），行为与以前一致。
-            if let Some(timeline) = entry.timeline.as_mut() {
-                timeline.target_commit();
-            }
             surface.commit();
-            if let Some(timeline) = entry.timeline.as_mut() {
-                timeline.on_commit();
-            }
             entry.note_commit(committed_at);
             entry.needs_repaint = false;
             entry.sequence = entry.sequence.wrapping_add(1);
@@ -1454,14 +1402,7 @@ impl WaylandBackend {
             entry
                 .frame_callbacks
                 .push_back((frame_gen, committed_at, callback));
-            // 与 CPU 路径一致：提交前钉机会，提交后记账。
-            if let Some(timeline) = entry.timeline.as_mut() {
-                timeline.target_commit();
-            }
             surface.commit();
-            if let Some(timeline) = entry.timeline.as_mut() {
-                timeline.on_commit();
-            }
             entry.note_commit(committed_at);
             entry.needs_repaint = false;
             entry.sequence = entry.sequence.wrapping_add(1);
@@ -1527,31 +1468,6 @@ fn fold_cadence(entry: &OutputEntry) -> liuguang_display::FrameCadence {
 ///
 /// 诊断开关，不进用户配置：真机 A/B 时用 `systemctl --user set-environment` 或直接
 /// 在 service 里加一行 `Environment=`；非法值回退默认并告警（不阻断启动）。
-/// 帧时间线的三条路线：关闭 / 只观察（默认）/ 定向提交。
-///
-/// `LIUGUANG_FRAME_TIMELINE=off|observe|target` 覆盖。**默认只观察**：定向提交
-/// 会把"这一帧属于哪个呈现机会"绑到 `set_target`，一旦我们的截止时刻估计偏晚，
-/// 合成器只能记 miss，反而比不定向更抖；在拿到真实 Denial 数据之前，先让
-/// `帧时间线` 日志给出 grants/lead/target 间隔，再决定是否打开定向提交。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum TimelineMode {
-    Off,
-    Observe,
-    Target,
-}
-
-fn frame_timeline_mode() -> TimelineMode {
-    match std::env::var("LIUGUANG_FRAME_TIMELINE")
-        .unwrap_or_default()
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "off" | "0" | "false" => TimelineMode::Off,
-        "target" | "on" | "true" | "1" => TimelineMode::Target,
-        _ => TimelineMode::Observe,
-    }
-}
-
 fn present_backpressure_from_env() -> PresentBackpressure {
     let Ok(raw) = std::env::var("LIUGUANG_WAYLAND_BACKPRESSURE") else {
         return PresentBackpressure::default();

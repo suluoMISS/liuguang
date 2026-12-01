@@ -949,11 +949,9 @@ dependencies = [
  "liuguang-core",
  "liuguang-display",
  "tracing",
- "wayland-backend",
  "wayland-client",
  "wayland-protocols",
  "wayland-protocols-wlr",
- "wayland-scanner",
 ]
 
 [[package]]

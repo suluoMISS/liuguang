@@ -1663,8 +1663,13 @@ impl DrmKmsBackend {
         use std::os::fd::AsFd;
         let mut imported: Vec<(usize, drm::buffer::Handle)> = Vec::new();
         let mut handles: [Option<drm::buffer::Handle>; 4] = [None; 4];
-        for plane in 0..planes.min(4) as usize {
-            let object = usize::from(frame.object_index[plane]);
+        for (plane, object_index) in frame
+            .object_index
+            .iter()
+            .take(planes.min(4) as usize)
+            .enumerate()
+        {
+            let object = usize::from(*object_index);
             let handle = match imported.iter().find(|(o, _)| *o == object) {
                 Some((_, handle)) => *handle,
                 None => {

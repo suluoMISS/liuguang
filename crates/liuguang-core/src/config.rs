@@ -172,23 +172,6 @@ pub struct DisplayConfig {
     pub device: String,
     /// 模式选择字符串，见 [`ModeSelection`]。
     pub mode: String,
-    /// 按内容帧率匹配输出刷新率。
-    ///
-    /// 默认开启，但**只在合成器提供控制协议时生效**（当前是 Denial 的
-    /// `outputs.get` / `outputs.apply`），其它合成器上是空操作：
-    ///
-    /// - 30/60 fps 的内容会被切到 60 Hz（每帧恰好 2 个 / 1 个刷新周期，画面完全均匀）；
-    /// - 只有整数倍无法满足时（例如 120 fps 在 60/165 Hz 两档面板上）才退回
-    ///   "最接近整数倍"的一档；
-    /// - 切换只在换壁纸时发生一次，静态壁纸恢复该输出的最高刷新率。
-    ///
-    /// 这是 165 Hz 面板上"动态壁纸看起来一顿一顿"的直接解法：合成器每个 vblank
-    /// 都合成一次时，30 fps 在 165 Hz 上只能交替保持 5 / 6 个刷新周期。
-    ///
-    /// **默认关闭**：切换输出模式会让屏幕黑一下（Denial 实测 0.4–1.8 秒），还会
-    /// 打断正在进行的 DMA-BUF 导入；在乎"切壁纸要立刻看到画面"的用户不应默认
-    /// 打开。打开后建议配合"静态恢复最高档"一起使用。
-    pub match_content_refresh: bool,
     /// 是否等待垂直同步再提交。
     ///
     /// **实现状态（2026-10-28 更正）**：
@@ -199,6 +182,12 @@ pub struct DisplayConfig {
     ///   缓冲所有权管理，当前不提供；此时 [`PENDING_IMPLEMENTATION_OPTIONS`] 会
     ///   如实报出 `display.vsync`，不会假装已经关掉垂直同步。
     pub vsync: bool,
+    /// **已废弃**：Denial 专用"按内容帧率切输出刷新率"已随转译一起移除。
+    ///
+    /// 保留这个字段只为让旧配置（含 `display.match_content_refresh`）继续能解析；
+    /// 读到的值会被忽略，写回配置时也不再输出（`skip_serializing`）。
+    #[serde(default, rename = "match_content_refresh", skip_serializing)]
+    pub deprecated_match_content_refresh: bool,
 }
 
 impl Default for DisplayConfig {
@@ -207,8 +196,8 @@ impl Default for DisplayConfig {
             backend: DisplayBackendKind::Auto,
             device: "auto".to_string(),
             mode: "preferred".to_string(),
-            match_content_refresh: false,
             vsync: true,
+            deprecated_match_content_refresh: false,
         }
     }
 }
@@ -1947,6 +1936,20 @@ vsync = false
         assert_eq!(PlaybackMode::SingleLoop.as_str(), "single_loop");
         assert_eq!(PlaybackMode::Sequential.as_str(), "sequential");
         assert_eq!(PlaybackMode::Random { no_repeat: true }.as_str(), "random");
+    }
+
+    /// 旧配置里可能还留着 `display.match_content_refresh`（0.3.4 早期构建
+    /// 发布过这个键）。字段被移除后仍必须能解析，且写回时不再出现。
+    #[test]
+    fn legacy_match_content_refresh_is_accepted_and_dropped_on_save() {
+        let body = "[display]\nmatch_content_refresh = true\n";
+        let cfg: super::Config = toml::from_str(body).expect("旧配置应可解析");
+        assert!(cfg.display.deprecated_match_content_refresh);
+        let text = cfg.to_toml_string().expect("序列化");
+        assert!(
+            !text.contains("match_content_refresh"),
+            "写回配置不应再输出已废弃的键: {text}"
+        );
     }
 
     /// T68：`PlaylistConfig::playback_mode()` 必须用**它自己的**三个字段，

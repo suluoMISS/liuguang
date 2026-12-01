@@ -1,6 +1,7 @@
 //! `liuguang-wayland` — Wayland（wlroots 系合成器）显示后端。
 //!
-//! 通过 `zwlr_layer_shell_v1` 的 Background 层把 CPU 帧推上合成器：
+//! 通过 `zwlr_layer_shell_v1` 的 Bottom 层把 CPU 帧推上合成器（压在桌面壳的 Background
+//! 壁纸之上，DMS 之类重启壁纸也不会盖住我们）：
 //!
 //! - 每输出一个 `wl_shm` 三槽池，呈现背压最多两帧在飞
 //!   （`wl_surface.frame` 回调计数，见 `pressure.rs`；在飞时直接提交给合成器合并）；
@@ -25,8 +26,6 @@ mod pressure;
 mod state;
 #[cfg(target_os = "linux")]
 mod sys;
-#[cfg(target_os = "linux")]
-pub mod timeline;
 
 #[cfg(target_os = "linux")]
 pub use backend::WaylandBackend;

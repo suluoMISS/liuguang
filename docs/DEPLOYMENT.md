@@ -11,7 +11,7 @@
 ```mermaid
 flowchart TD
     Start{"这台机器运行 Wayland 桌面吗？<br/>（niri / sway / Hyprland 等 wlroots 系）"}
-    Start -->|"是，日常桌面壁纸"| Desktop["选择【桌面模式 / user 人格】<br/>1. 启用用户单元: systemctl --user enable --now liuguang<br/>2. 配置: ~/.config/liuguang/config.toml<br/>3. 运行方式: zwlr_layer_shell_v1 背景层"]
+    Start -->|"是，日常桌面壁纸"| Desktop["选择【桌面模式 / user 人格】<br/>1. 启用用户单元: systemctl --user enable --now liuguang<br/>2. 配置: ~/.config/liuguang/config.toml<br/>3. 运行方式: zwlr_layer_shell_v1 Bottom 层（在桌面壳壁纸之上）"]
     Start -->|"否，无桌面广告屏 / Kiosk / 副屏"| Headless["选择【无桌面模式 / system 人格】<br/>1. 启用系统单元: sudo systemctl enable --now liuguang<br/>2. 配置: /etc/liuguang/config.toml<br/>3. 运行方式: 直接接管 DRM/KMS 输出"]
 ```
 
@@ -31,7 +31,8 @@ flowchart TD
 
 ### 合成器兼容性（桌面模式）
 
-壁纸层通过 `zwlr_layer_shell_v1`（Background 层）落在所有窗口下面，所以只要求
+壁纸层通过 `zwlr_layer_shell_v1`（Bottom 层）落在普通窗口下面、桌面壳自己的
+Background 壁纸上面（DMS 重启壁纸也不会盖住流光），所以只要求
 合成器实现这个协议，与桌面名字无关。**以协议为准**：拿不准时直接问二进制：
 
 ```bash
@@ -43,7 +44,7 @@ liuguang wayland-caps
 | 合成器 | 状态 | 说明 |
 |---|---|---|
 | niri / sway / Hyprland / river / Wayfire 等 wlroots 系 | ✅ 支持 | 本机长期验收；`wayland-caps` 应报 `layer_shell=yes` |
-| Denial（Smithay + Flutter） | ✅ 支持 | 开发机主力环境，另可吃到 `denial_frame_timeline_v1` 的呈现机会 |
+| Denial（Smithay + Flutter） | ✅ 支持 | 开发机主力环境 |
 | GNOME（Mutter） | ❌ 不支持 | 不实现 layer-shell；请用 system 人格（无桌面 KMS 输出）或换合成器 |
 | KDE Plasma（KWin） | ❌ 不支持 | 同上 |
 | X11 会话 / Xfce / Cinnamon 等 | ❌ 不支持 | 桌面壁纸层只有 Wayland 实现 |
