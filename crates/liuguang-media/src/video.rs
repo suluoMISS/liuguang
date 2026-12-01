@@ -149,6 +149,11 @@ pub trait FrameProducer: Send {
     fn handles_render_transform(&self) -> bool {
         false
     }
+    /// 抓取最近一次已渲染帧的完整分辨率 CPU 副本（`Xrgb8888` 或 `Rgba8888`），
+    /// 供暂停卸载视频管线时无缝替换为静态画面、彻底释放 DMA-BUF/显存且不降画质。
+    fn snapshot_last_frame(&mut self) -> Option<CpuFrame> {
+        None
+    }
 }
 
 /// 视频播放选项。
@@ -811,6 +816,10 @@ pub trait VideoSource: MediaSource {
     fn handles_render_transform(&self) -> bool {
         false
     }
+    /// 抓取最近一次已渲染帧的完整分辨率 CPU 副本（用于桌面可见暂停卸载时无损保底画面）。
+    fn snapshot_last_frame(&mut self) -> Option<CpuFrame> {
+        None
+    }
 }
 
 impl<P: FrameProducer> VideoSource for VideoPlayer<P> {
@@ -842,6 +851,10 @@ impl<P: FrameProducer> VideoSource for VideoPlayer<P> {
 
     fn handles_render_transform(&self) -> bool {
         self.producer.handles_render_transform()
+    }
+
+    fn snapshot_last_frame(&mut self) -> Option<CpuFrame> {
+        self.producer.snapshot_last_frame()
     }
 }
 

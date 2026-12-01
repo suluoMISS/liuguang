@@ -1853,6 +1853,18 @@ impl DisplayBackend for WaylandBackend {
         if !should_pump || self.ensure_alive().is_err() {
             return;
         }
+        let has_replaced_dmabuf = |wl: &WlState| {
+            wl.dmabuf_buffer_output.values().any(|g| {
+                wl.outputs
+                    .get(g)
+                    .is_some_and(|e| e.active_buffer != ActiveSurfaceBuffer::DmaBuf)
+            })
+        };
+        if has_replaced_dmabuf(&self.wl.borrow()) {
+            let _ = self.wait_for(Instant::now() + Duration::from_millis(150), |wl| {
+                !has_replaced_dmabuf(wl)
+            });
+        }
         let mut wl = self.wl.borrow_mut();
         for entry in wl.outputs.values_mut() {
             if entry.pool.as_ref().is_some_and(|p| {

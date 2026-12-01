@@ -1326,44 +1326,6 @@ fn read_cached_png(path: &Path, limit: usize) -> Option<(Vec<u8>, u32, u32)> {
     Some((bytes, w, h))
 }
 
-/// 轻量只读查询：从缩略图磁盘缓存读取视频封面帧（不启动 GStreamer 或外部解码器）。
-///
-/// 用于桌面可见暂停卸载视频管线时，用磁盘中已缓存的小尺寸封面 PNG 替换掉
-/// 占着几百 MiB 显存的 DMA-BUF 表面，既彻底释显存又不让桌面黑屏。
-pub(crate) fn load_cached_cover_frame(path: &Path) -> Option<liuguang_core::types::CpuFrame> {
-    const CANDIDATE_DIMS: [(u32, u32); 8] = [
-        (378, 236),
-        (567, 354),
-        (756, 473),
-        (768, 480),
-        (400, 250),
-        (480, 300),
-        (320, 200),
-        (640, 400),
-    ];
-    let dir = cache_dir();
-    for &(max_w, max_h) in &CANDIDATE_DIMS {
-        let req = Request {
-            path: path.to_path_buf(),
-            at_ms: 0,
-            max_w,
-            max_h,
-        };
-        let key = req.key()?;
-        let cached_path = dir.join(format!("{key}.png"));
-        let Ok(meta) = std::fs::symlink_metadata(&cached_path) else {
-            continue;
-        };
-        if !meta.file_type().is_file() || meta.len() > MAX_THUMB_PNG_BYTES as u64 {
-            continue;
-        }
-        if let Ok(frame) = liuguang_media::png_load::load_png(&cached_path) {
-            return Some(frame);
-        }
-    }
-    None
-}
-
 /// 缩略图磁盘缓存预算（默认 256 MiB）。
 ///
 /// 缩略图单张 ≤ 700 KiB，256 MiB 大约 370 张；再大的浏览历史按 mtime

@@ -3071,7 +3071,8 @@ impl Runtime {
         let screen_paused = self.screen_paused.contains(key);
         let unload_delay =
             pause_unload_delay_for(gpu_paused, game_paused, fullscreen_paused, screen_paused);
-        let mut unloaded_media: Option<PathBuf> = None;
+        let mut unloaded = false;
+        let mut pause_snapshot: Option<CpuFrame> = None;
         let (video_frame, video_next, video_error) = {
             let ch = self.channels.get_mut(key)?;
             if ch.paused {
@@ -3094,12 +3095,15 @@ impl Runtime {
                 let media = unloadable_media.filter(|_| ch.video.is_some())?;
                 let elapsed = now.saturating_duration_since(started);
                 if elapsed >= unload_delay {
+                    if !(gpu_paused || fullscreen_paused || screen_paused) {
+                        pause_snapshot = ch.video.as_mut().and_then(|v| v.snapshot_last_frame());
+                    }
                     let retired = ch.video.take().map(|mut video| {
                         let _ = video.pause();
                         video
                     });
-                    ch.paused_video_media = Some(media.clone());
-                    unloaded_media = Some(media);
+                    ch.paused_video_media = Some(media);
+                    unloaded = true;
                     if let Some(video) = retired {
                         let no_other_video = !self
                             .channels
@@ -3123,17 +3127,14 @@ impl Runtime {
                 (tick.frame, tick.next_wake, tick.error)
             }
         };
-        if let Some(media) = unloaded_media {
+        if unloaded {
             let output_id = OutputId::new(key);
             if gpu_paused || fullscreen_paused || screen_paused {
                 let _ = self.backend.release_dmabuf_surface(&output_id);
-            } else {
-                let replaced = self.present_cached_cover_on_pause(key, &media);
-                if replaced {
-                    self.backend.reclaim_idle_buffers();
-                } else if game_paused {
-                    let _ = self.backend.release_dmabuf_surface(&output_id);
-                }
+            } else if let Some(snapshot) = pause_snapshot
+                && self.present_pause_snapshot(key, snapshot)
+            {
+                self.backend.reclaim_idle_buffers();
             }
             #[cfg(feature = "vaapi")]
             if !self.channels.values().any(|ch| ch.video.is_some()) {
@@ -3417,15 +3418,9 @@ impl Runtime {
     /// 提交帧到指定通道输出（帧已适配到模式尺寸，整帧整屏）。
     /// 提交静态帧：`Throttled`（合成器还没回收上一帧）时做一次有界重试。
     ///
-    /// 静态路径没有视频那样的"下一帧"可以自然重试：一次 Throttle 就会让整次
-    /// 切换以错误收场（用户看到"切换失败"）。后端在压力大时会先有界等待
-    /// 32ms，这里再给一次机会，覆盖绝大多数合成器抖动。
-    /// 尝试使用磁盘缩略图缓存中已有的静态封面替换当前输出表面（用于桌面可见暂停卸载后
-    /// 立即松开合成器持有的 DMA-BUF 帧而不黑屏）。返回是否成功替换。
-    fn present_cached_cover_on_pause(&mut self, key: &str, media: &Path) -> bool {
-        let Some(cover) = crate::thumb::load_cached_cover_frame(media) else {
-            return false;
-        };
+    /// 桌面可见暂停卸载时提交完整分辨率的最后一帧 CPU 快照，替换掉 DMA-BUF 表面以便彻底释放显存，
+    /// 同时保持与视频最后一帧完全一致的画质与构图，不放大缩略图也不让桌面黑屏。
+    fn present_pause_snapshot(&mut self, key: &str, frame: CpuFrame) -> bool {
         let output = OutputId::new(key);
         let Ok(selection) = ModeSelection::parse(&self.config.display.mode) else {
             return false;
@@ -3436,37 +3431,24 @@ impl Runtime {
         if self.backend.set_mode(output, mode).is_err() {
             return false;
         }
-        let fit_params = self.default_fit_params(key);
-        let rotation = self
-            .config
-            .outputs
-            .get(key)
-            .map(|o| o.rotation)
-            .unwrap_or(Rotation::Deg0);
-        let brightness = self
-            .config
-            .outputs
-            .get(key)
-            .map(|o| o.brightness)
-            .unwrap_or(1.0);
-        let Ok(rotated) = liuguang_core::transform::rotate_frame(&cover, rotation) else {
-            return false;
-        };
-        let Ok(brightened) = liuguang_core::transform::scale_brightness(&rotated, brightness)
-        else {
-            return false;
-        };
-        let Ok(scanout) = render_fit(
-            &brightened,
-            (mode.width, mode.height),
-            &fit_params,
-            [0, 0, 0],
-        ) else {
-            return false;
-        };
-        self.present_static_frame(key, scanout).is_ok()
+        let (w, h) = (frame.width, frame.height);
+        let src = (0, 0, u64::from(w) << 16, u64::from(h) << 16);
+        let dst = (0, 0, u64::from(mode.width), u64::from(mode.height));
+        let retry = frame.clone();
+        match self.present_frame_fitted(key, DisplayFrame::Cpu(frame), src, dst) {
+            Ok(()) => true,
+            Err(error) if error.detail_code.as_deref() == Some(THROTTLED_CODE) => {
+                std::thread::sleep(Duration::from_millis(40));
+                self.present_frame_fitted(key, DisplayFrame::Cpu(retry), src, dst)
+                    .is_ok()
+            }
+            Err(_) => false,
+        }
     }
 
+    /// 静态路径没有视频那样的"下一帧"可以自然重试：一次 Throttle 就会让整次
+    /// 切换以错误收场（用户看到"切换失败"）。后端在压力大时会先有界等待
+    /// 32ms，这里再给一次机会，覆盖绝大多数合成器抖动。
     fn present_static_frame(&mut self, key: &str, frame: CpuFrame) -> Result<(), ErrorBody> {
         let retry = frame.clone();
         match self.present_frame(key, frame) {
@@ -11924,6 +11906,8 @@ mod tests {
         wait_after_resume: u32,
         /// 剩余等待次数（`resume()` 时装载，poll 到 0 后才开始出帧）。
         resume_wait: u32,
+        /// 可选的完整分辨率暂停快照（测试桌面可见暂停替换路径）。
+        snapshot: Option<CpuFrame>,
     }
 
     impl liuguang_media::MediaSource for StubVideo {
@@ -11998,6 +11982,10 @@ mod tests {
         fn next_deadline(&self) -> Option<Instant> {
             None
         }
+
+        fn snapshot_last_frame(&mut self) -> Option<CpuFrame> {
+            self.snapshot.take()
+        }
     }
 
     /// 在通道上挂一个 stub 视频源（等价于 show_video 挂上真实播放器）。
@@ -12014,6 +12002,7 @@ mod tests {
             advance,
             wait_after_resume,
             resume_wait: 0,
+            snapshot: None,
         }));
         ch.reset_stall_watchdog(now);
     }
@@ -18332,13 +18321,126 @@ mod tests {
         );
     }
 
+    struct PauseSpyBackend {
+        inner: liuguang_display::mock::MockDisplayBackend,
+        presented: std::sync::Arc<std::sync::Mutex<Vec<(OutputId, u32, u32)>>>,
+        released: std::sync::Arc<std::sync::Mutex<Vec<OutputId>>>,
+    }
+
+    impl PauseSpyBackend {
+        #[allow(clippy::type_complexity)]
+        fn new(
+            outputs: &[&str],
+        ) -> (
+            Self,
+            std::sync::Arc<std::sync::Mutex<Vec<(OutputId, u32, u32)>>>,
+            std::sync::Arc<std::sync::Mutex<Vec<OutputId>>>,
+        ) {
+            let presented = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            let released = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    inner: liuguang_display::mock::MockDisplayBackend::with_outputs(outputs),
+                    presented: std::sync::Arc::clone(&presented),
+                    released: std::sync::Arc::clone(&released),
+                },
+                presented,
+                released,
+            )
+        }
+    }
+
+    impl liuguang_display::DisplayBackend for PauseSpyBackend {
+        fn outputs(&self) -> Vec<liuguang_core::types::OutputInfo> {
+            self.inner.outputs()
+        }
+
+        fn default_output(
+            &self,
+            wanted: Option<&str>,
+        ) -> Result<OutputId, liuguang_display::DisplayError> {
+            self.inner.default_output(wanted)
+        }
+
+        fn resolve_mode(
+            &self,
+            output: &OutputId,
+            selection: &ModeSelection,
+        ) -> Result<liuguang_core::types::DisplayMode, liuguang_display::DisplayError> {
+            self.inner.resolve_mode(output, selection)
+        }
+
+        fn connector_connected(&self, name: &str) -> Result<bool, liuguang_display::DisplayError> {
+            self.inner.connector_connected(name)
+        }
+
+        fn present(
+            &mut self,
+            output: OutputId,
+            frame: DisplayFrame,
+        ) -> Result<liuguang_core::types::PresentToken, liuguang_display::DisplayError> {
+            if let DisplayFrame::Cpu(ref cpu) = frame {
+                self.presented
+                    .lock()
+                    .unwrap()
+                    .push((output.clone(), cpu.width, cpu.height));
+            }
+            self.inner.present(output, frame)
+        }
+
+        fn present_fitted(
+            &mut self,
+            output: OutputId,
+            frame: DisplayFrame,
+            src: (u64, u64, u64, u64),
+            dst: (i64, i64, u64, u64),
+        ) -> Result<liuguang_core::types::PresentToken, liuguang_display::DisplayError> {
+            if let DisplayFrame::Cpu(ref cpu) = frame {
+                self.presented
+                    .lock()
+                    .unwrap()
+                    .push((output.clone(), cpu.width, cpu.height));
+            }
+            self.inner.present_fitted(output, frame, src, dst)
+        }
+
+        fn set_mode(
+            &mut self,
+            output: OutputId,
+            mode: liuguang_core::types::DisplayMode,
+        ) -> Result<(), liuguang_display::DisplayError> {
+            self.inner.set_mode(output, mode)
+        }
+
+        fn suspend(&mut self) -> Result<(), liuguang_display::DisplayError> {
+            self.inner.suspend()
+        }
+
+        fn resume(&mut self) -> Result<(), liuguang_display::DisplayError> {
+            self.inner.resume()
+        }
+
+        fn commit_stats(&self) -> Option<liuguang_display::CommitStats> {
+            self.inner.commit_stats()
+        }
+
+        fn release_dmabuf_surface(&mut self, output: &OutputId) -> bool {
+            let ok = self.inner.release_dmabuf_surface(output);
+            if ok {
+                self.released.lock().unwrap().push(output.clone());
+            }
+            ok
+        }
+    }
+
     #[test]
     fn gpu_memory_pause_unloads_immediately_and_requests_dmabuf_release() {
         let env = TestEnv::new("gpu-pause-unload");
         let a = env.png("a.png", 16, 16, [10, 20, 30, 255]);
         let mp4 = env.media_dir().join("clip.mp4");
         std::fs::write(&mp4, b"stub-mp4").unwrap();
-        let mut rt = env.runtime(&env.toml("", 3600));
+        let (backend, _presented, released) = PauseSpyBackend::new(&["DP-1"]);
+        let mut rt = env.runtime_with_backend(&env.toml("", 3600), Box::new(backend));
         ok_json(
             &mut rt,
             Method::SetWallpaper,
@@ -18359,5 +18461,61 @@ mod tests {
         assert_eq!(wake, None, "显存压力暂停应在首个 tick 立即卸载");
         assert!(rt.channels["DP-1"].video.is_none());
         assert_eq!(rt.channels["DP-1"].paused_video_media.as_ref(), Some(&mp4));
+        assert!(released.lock().unwrap().contains(&OutputId::new("DP-1")));
+    }
+
+    #[test]
+    fn desktop_pause_presents_full_res_snapshot_instead_of_releasing_blank() {
+        let env = TestEnv::new("desktop-pause-snapshot");
+        let a = env.png("a.png", 16, 16, [10, 20, 30, 255]);
+        let mp4 = env.media_dir().join("clip.mp4");
+        std::fs::write(&mp4, b"stub-mp4").unwrap();
+        let (backend, presented, released) = PauseSpyBackend::new(&["DP-1"]);
+        let mut rt = env.runtime_with_backend(&env.toml("", 3600), Box::new(backend));
+        ok_json(
+            &mut rt,
+            Method::SetWallpaper,
+            serde_json::json!({ "path": a.display().to_string(), "output": "DP-1" }),
+        );
+        let full_res = CpuFrame {
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            format: liuguang_core::types::PixelFormat::Xrgb8888,
+            data: std::sync::Arc::from(vec![77u8; 1920 * 1080 * 4].into_boxed_slice()),
+        };
+        let now = Instant::now();
+        let ch = rt.channels.get_mut("DP-1").unwrap();
+        ch.video = Some(Box::new(StubVideo {
+            presented: 1,
+            advance: true,
+            wait_after_resume: 0,
+            resume_wait: 0,
+            snapshot: Some(full_res),
+        }));
+        ch.reset_stall_watchdog(now);
+        ch.current.as_mut().unwrap().media = mp4.clone();
+
+        let presented_before = presented.lock().unwrap().len();
+        let _ = rt.pause_channels_for_reason(PauseReason::GameRunning);
+        let _ = rt.step_channel("DP-1", now);
+        let wake = rt.step_channel("DP-1", now + Duration::from_secs(6));
+        assert_eq!(wake, None, "游戏暂停超过 5s 后应卸载视频管线");
+        assert!(rt.channels["DP-1"].video.is_none());
+        assert_eq!(rt.channels["DP-1"].paused_video_media.as_ref(), Some(&mp4));
+        let recorded = presented.lock().unwrap();
+        assert_eq!(
+            recorded.len(),
+            presented_before + 1,
+            "桌面可见暂停应提交完整分辨率最后一帧快照，而非拉伸低清缩略图"
+        );
+        assert_eq!(
+            recorded.last().unwrap(),
+            &(OutputId::new("DP-1"), 1920, 1080)
+        );
+        assert!(
+            released.lock().unwrap().is_empty(),
+            "桌面可见暂停已提交静态快照替代，不应把桌面退回空白"
+        );
     }
 }

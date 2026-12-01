@@ -30,7 +30,9 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use liuguang_core::transform::RenderTransform;
-use liuguang_core::types::{DisplayFrame, FrameKeepalive, MediaInfo, MediaKind};
+use liuguang_core::types::{
+    CpuFrame, DisplayFrame, FrameKeepalive, MediaInfo, MediaKind, PixelFormat,
+};
 use liuguang_media::video::{DecoderKind, DmabufState, FrameProducer, VideoPoll};
 
 use crate::{DecodedSurface, RgbConverter, StreamInfo, VaapiDecoder, VaapiError, export};
@@ -475,6 +477,11 @@ trait PrefetchSource: Send {
 
     /// 消费生产者从另一线程塞进来的配置变更（目前只有输出尺寸）。
     fn sync_config(&mut self) {}
+
+    /// 抓取最近一次渲染结果的 RGBA 像素（仅在暂停卸载前按需调用一次）。
+    fn readback(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        None
+    }
 }
 
 /// 预读线程手里的真机管线：[`SyncPipeline`] + 跨线程的配置/统计入口。
@@ -593,6 +600,10 @@ impl PrefetchSource for VaapiPipeline {
             }
         }
     }
+
+    fn readback(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+        self.pipeline.readback().ok()
+    }
 }
 
 /// 预读线程发给生产者的消息（FIFO，顺序即交付顺序）。
@@ -608,6 +619,8 @@ enum PrefetchEvent {
     Failed(String),
 }
 
+type SnapshotReply = SyncSender<Option<(u32, u32, Vec<u8>)>>;
+
 /// 生产者与预读线程之间的控制块（原子量 + 唤醒）。
 struct PrefetchControl {
     paused: AtomicBool,
@@ -622,6 +635,8 @@ struct PrefetchControl {
     render_transform: Arc<Mutex<Option<RenderTransform>>>,
     /// 逐帧回读（诊断探针）。同上，与线程共享。
     capture: Arc<AtomicBool>,
+    /// 暂停卸载前的单次全分辨率回读请求。
+    snapshot_req: Mutex<Option<SnapshotReply>>,
     /// 线程句柄，用来唤醒 `park_timeout` 里的线程。
     thread: Mutex<Option<std::thread::Thread>>,
 }
@@ -635,7 +650,31 @@ impl PrefetchControl {
             output_size: Arc::new(AtomicU64::new(0)),
             render_transform: Arc::new(Mutex::new(None)),
             capture: Arc::new(AtomicBool::new(false)),
+            snapshot_req: Mutex::new(None),
             thread: Mutex::new(None),
+        }
+    }
+
+    fn take_snapshot_req(&self) -> Option<SnapshotReply> {
+        self.snapshot_req.lock().ok()?.take()
+    }
+
+    fn request_snapshot(&self, timeout: Duration) -> Option<(u32, u32, Vec<u8>)> {
+        let (tx, rx) = sync_channel(1);
+        if let Ok(mut slot) = self.snapshot_req.lock() {
+            *slot = Some(tx);
+        } else {
+            return None;
+        }
+        self.unpark();
+        match rx.recv_timeout(timeout) {
+            Ok(frame) => frame,
+            Err(_) => {
+                if let Ok(mut slot) = self.snapshot_req.lock() {
+                    *slot = None;
+                }
+                None
+            }
         }
     }
 
@@ -698,8 +737,9 @@ impl PrefetchControl {
     }
 
     /// 暂停/停止期间低速等待；返回 `false` 表示线程应当退出。
-    fn wait_until_runnable(&self) -> bool {
+    fn wait_until_runnable(&self, source: &mut dyn PrefetchSource) -> bool {
         loop {
+            service_snapshot(source, self);
             if self.is_stopped() {
                 return false;
             }
@@ -916,15 +956,26 @@ impl Prefetch {
     }
 }
 
+fn service_snapshot(source: &mut dyn PrefetchSource, ctl: &PrefetchControl) {
+    if let Some(reply) = ctl.take_snapshot_req() {
+        let _ = reply.send(source.readback());
+    }
+}
+
 /// 把事件交给消费者；通道满/暂停时低速等待。返回 `false` 表示线程应当退出。
 ///
 /// `try_send` + 1ms 轮询（而不是阻塞 `send`）：阻塞的 `send` 在暂停或上层丢弃
 /// 播放器时无法及时停手，而 `sync_channel` 的容量本身已经是背压。
-fn send_event(tx: &SyncSender<PrefetchEvent>, ctl: &PrefetchControl, event: PrefetchEvent) -> bool {
+fn send_event(
+    source: &mut dyn PrefetchSource,
+    tx: &SyncSender<PrefetchEvent>,
+    ctl: &PrefetchControl,
+    event: PrefetchEvent,
+) -> bool {
     let mut event = event;
     let is_frame = matches!(event, PrefetchEvent::Frame { .. });
     loop {
-        if !ctl.wait_until_runnable() {
+        if !ctl.wait_until_runnable(source) {
             return false;
         }
         if is_frame {
@@ -960,12 +1011,13 @@ fn run_prefetch_worker(
     let mut loops: u64 = 0;
     let mut empty_segments: u32 = 0;
     loop {
-        if !ctl.wait_until_runnable() {
+        if !ctl.wait_until_runnable(source) {
             return;
         }
         while ctl.is_full(depth) {
+            service_snapshot(source, &ctl);
             std::thread::park_timeout(IDLE_POLL);
-            if !ctl.wait_until_runnable() {
+            if !ctl.wait_until_runnable(source) {
                 return;
             }
         }
@@ -978,6 +1030,7 @@ fn run_prefetch_worker(
             }) => {
                 empty_segments = 0;
                 if !send_event(
+                    source,
                     &tx,
                     &ctl,
                     PrefetchEvent::Frame {
@@ -999,6 +1052,7 @@ fn run_prefetch_worker(
                 empty_segments = empty_segments.saturating_add(1);
                 if empty_segments >= 2 {
                     let _ = send_event(
+                        source,
                         &tx,
                         &ctl,
                         PrefetchEvent::Failed(
@@ -1011,16 +1065,16 @@ fn run_prefetch_worker(
                 tracing::debug!(loops, "解码预读线程到达流末尾：自行 seek 回起点继续");
                 // 先把边界事件交给消费者（FIFO 保证它在旧帧之后），再 seek：
                 // 上层据此走既有的 `restart_loop`（时间轴惰性重锚）。
-                if !send_event(&tx, &ctl, PrefetchEvent::LoopBoundary) {
+                if !send_event(source, &tx, &ctl, PrefetchEvent::LoopBoundary) {
                     return;
                 }
                 if let Err(reason) = source.seek_start() {
-                    let _ = send_event(&tx, &ctl, PrefetchEvent::Failed(reason));
+                    let _ = send_event(source, &tx, &ctl, PrefetchEvent::Failed(reason));
                     return;
                 }
             }
             Err(reason) => {
-                let _ = send_event(&tx, &ctl, PrefetchEvent::Failed(reason));
+                let _ = send_event(source, &tx, &ctl, PrefetchEvent::Failed(reason));
                 return;
             }
         }
@@ -1405,6 +1459,41 @@ impl FrameProducer for VaapiProducer {
     fn handles_render_transform(&self) -> bool {
         self.rgb
     }
+
+    fn snapshot_last_frame(&mut self) -> Option<CpuFrame> {
+        let (width, height, rgba) = match self.pipeline.as_mut() {
+            Some(Pipeline::Local(pipeline)) => pipeline.readback().ok()?,
+            Some(Pipeline::Prefetch(prefetch)) => {
+                prefetch.ctl.request_snapshot(Duration::from_millis(500))?
+            }
+            None => return None,
+        };
+        rgba_to_xrgb_frame(width, height, rgba)
+    }
+}
+
+/// 将 `glReadPixels(GL_RGBA)` 的自上而下像素就地转换成 `wl_shm` 直通所需的 `Xrgb8888`（`[B, G, R, 0]`）。
+fn rgba_to_xrgb_frame(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<CpuFrame> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let stride = width.checked_mul(4)?;
+    let expected = (stride as usize).checked_mul(height as usize)?;
+    if rgba.len() < expected {
+        return None;
+    }
+    rgba.truncate(expected);
+    for px in rgba.chunks_exact_mut(4) {
+        px.swap(0, 2);
+        px[3] = 0;
+    }
+    Some(CpuFrame {
+        width,
+        height,
+        stride,
+        format: PixelFormat::Xrgb8888,
+        data: Arc::from(rgba.into_boxed_slice()),
+    })
 }
 
 impl std::fmt::Debug for VaapiProducer {
@@ -1717,5 +1806,61 @@ mod tests {
         )
         .expect_err("不存在的文件必须报错");
         assert!(matches!(error, VaapiError::Ffmpeg(_)), "实际: {error}");
+    }
+
+    #[test]
+    fn rgba_to_xrgb_frame_swaps_rb_and_clears_alpha() {
+        let frame = rgba_to_xrgb_frame(2, 1, vec![10, 20, 30, 255, 40, 50, 60, 128])
+            .expect("有效 RGBA 缓冲应成功转换为 Xrgb8888");
+        assert_eq!(frame.width, 2);
+        assert_eq!(frame.height, 1);
+        assert_eq!(frame.stride, 8);
+        assert_eq!(frame.format, PixelFormat::Xrgb8888);
+        assert_eq!(&*frame.data, &[30, 20, 10, 0, 60, 50, 40, 0]);
+        assert!(rgba_to_xrgb_frame(0, 1, vec![1, 2, 3, 4]).is_none());
+        assert!(rgba_to_xrgb_frame(2, 2, vec![1; 12]).is_none());
+    }
+
+    struct SnapshotSource {
+        produced: Arc<AtomicUsize>,
+    }
+
+    impl PrefetchSource for SnapshotSource {
+        fn step(&mut self) -> Result<PrefetchStep, String> {
+            self.produced.fetch_add(1, Ordering::SeqCst);
+            Ok(PrefetchStep::Throttled)
+        }
+
+        fn seek_start(&mut self) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn readback(&mut self) -> Option<(u32, u32, Vec<u8>)> {
+            Some((2, 1, vec![11, 22, 33, 255, 44, 55, 66, 255]))
+        }
+    }
+
+    #[test]
+    fn paused_prefetch_worker_services_snapshot_without_resuming_decode() {
+        let produced = Arc::new(AtomicUsize::new(0));
+        let (prefetch, handoff) = Prefetch::spawn(1, None, false).expect("预读线程应能启动");
+        prefetch.ctl.pause();
+        handoff
+            .send(Box::new(SnapshotSource {
+                produced: Arc::clone(&produced),
+            }))
+            .expect("管线移交应成功");
+
+        let (w, h, rgba) = prefetch
+            .ctl
+            .request_snapshot(Duration::from_secs(1))
+            .expect("暂停中的预读线程应响应单次快照请求");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![11, 22, 33, 255, 44, 55, 66, 255]);
+        assert_eq!(
+            produced.load(Ordering::SeqCst),
+            0,
+            "响应快照期间不应唤醒解码 step()"
+        );
     }
 }
