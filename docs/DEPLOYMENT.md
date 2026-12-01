@@ -10,7 +10,7 @@
 
 ```mermaid
 flowchart TD
-    Start{"这台机器运行 Wayland 桌面吗？<br/>（niri / sway / Hyprland 等 wlroots 系）"}
+    Start{"这台机器运行 Wayland 桌面吗？<br/>（niri / sway / Hyprland / KDE Plasma 等支持 wlr-layer-shell 的合成器）"}
     Start -->|"是，日常桌面壁纸"| Desktop["选择【桌面模式 / user 人格】<br/>1. 启用用户单元: systemctl --user enable --now liuguang<br/>2. 配置: ~/.config/liuguang/config.toml<br/>3. 运行方式: zwlr_layer_shell_v1 Bottom 层（在桌面壳壁纸之上）"]
     Start -->|"否，无桌面广告屏 / Kiosk / 副屏"| Headless["选择【无桌面模式 / system 人格】<br/>1. 启用系统单元: sudo systemctl enable --now liuguang<br/>2. 配置: /etc/liuguang/config.toml<br/>3. 运行方式: 直接接管 DRM/KMS 输出"]
 ```
@@ -18,7 +18,7 @@ flowchart TD
 | 对比项 | 桌面模式（`--persona user`） | 无桌面模式（`--persona system`） |
 |---|---|---|
 | **展示方式** | 通过 Wayland `wlr-layer-shell` 将壁纸置于所有窗口最底层 | 不依赖桌面/合成器，直接操作 `/dev/dri/card*` 进行 KMS 原子提交 |
-| **支持环境** | niri、sway、Hyprland 等支持 `wlr-layer-shell` 的合成器（GNOME/KDE 原生不支持） | 任何具备 DRM/KMS 显卡节点的 Linux 系统 |
+| **支持环境** | niri、sway、Hyprland、KDE Plasma（KWin）等支持 `wlr-layer-shell` 的合成器（GNOME 原生不支持） | 任何具备 DRM/KMS 显卡节点的 Linux 系统 |
 | **服务单元** | `packaging/liuguang-user.service`（`systemctl --user`） | `packaging/liuguang.service`（系统服务，开机默认 `disable`） |
 | **运行身份** | 当前登录用户自己 | 系统用户 `liuguang`（主组 `liuguang-ctl`，补充组 `video render`） |
 | **配置文件** | `$XDG_CONFIG_HOME/liuguang/config.toml` | `/etc/liuguang/config.toml` |
@@ -46,10 +46,10 @@ liuguang wayland-caps
 | niri / sway / Hyprland / river / Wayfire 等 wlroots 系 | ✅ 支持 | 本机长期验收；`wayland-caps` 应报 `layer_shell=yes` |
 | Denial（Smithay + Flutter） | ✅ 支持 | 开发机主力环境 |
 | GNOME（Mutter） | ❌ 不支持 | 不实现 layer-shell；请用 system 人格（无桌面 KMS 输出）或换合成器 |
-| KDE Plasma（KWin） | ❌ 不支持 | 同上 |
+| KDE Plasma（KWin） | ✅ 支持 | KWin 6（Plasma 6）实现了 `zwlr_layer_shell_v1`，`wayland-caps` 报 `layer_shell=yes`；已在 Plasma 6 Wayland 会话实测 |
 | X11 会话 / Xfce / Cinnamon 等 | ❌ 不支持 | 桌面壁纸层只有 Wayland 实现 |
 
-> 安装脚本自 0.3.4 起不再按 `XDG_CURRENT_DESKTOP` 的名字一票否决（该变量可能
+> 安装脚本自 0.3.5 起不再按 `XDG_CURRENT_DESKTOP` 的名字一票否决（该变量可能
 > 过期、被启动器硬编码或被会话继承），而是先跑 `liuguang wayland-caps` 探测协议；
 > 只有拿不到二进制时才退回按名字提示。
 

@@ -75,14 +75,22 @@ pub const STATE_VERSION: u32 = 3;
 /// 恢复播放时自动按原路径重建。
 const PAUSE_UNLOAD_DELAY: Duration = Duration::from_secs(20);
 
-/// 闲置多久之后允许回收 VA-API 设备缓存（须 ≥ [`PAUSE_UNLOAD_DELAY`]，否则刚卸载
-/// 管线就回收，恢复播放时会让用户等一次设备初始化）。
+/// 闲置多久之后允许回收 VA-API 设备缓存。
+///
+/// 设备缓存（VADisplay + 驱动上下文）在静态壁纸期间会一直占着约 180 MiB 显存和
+/// 200 MB 匿名内存，所以这里只留 15 秒的宽限：够覆盖"视频→静态→视频"这种短暂
+/// 往返，又不至于让静态壁纸长时间背着整套解码设备。恢复播放走的是后台建管线
+/// （warm-up 等首帧才换手），重新 `vaInitialize` 的 200–400 ms 由后台线程吸收，
+/// 不会变成用户可见的停顿。
 #[cfg(feature = "vaapi")]
-const VA_DEVICE_RELEASE_IDLE: Duration = Duration::from_secs(45);
+const VA_DEVICE_RELEASE_IDLE: Duration = Duration::from_secs(15);
 
 /// 两次设备回收之间的最小间隔（避免每 tick 抢缓存锁）。
+///
+/// 2 秒只是"别每个 tick 都去抢锁"的下限；真正的回收门槛是
+/// [`VA_DEVICE_RELEASE_IDLE`]。缩短间隔可以让"切到静态壁纸后"尽早命中。
 #[cfg(feature = "vaapi")]
-const VA_DEVICE_RELEASE_INTERVAL: Duration = Duration::from_secs(30);
+const VA_DEVICE_RELEASE_INTERVAL: Duration = Duration::from_secs(2);
 
 /// 运行状态持久化（§12-M2/M6）。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -5330,7 +5338,7 @@ impl Runtime {
         // 这里**不再** `forget_all_devices()`：切壁纸就是"拆旧+开新"，立刻把共享
         // VA-API 设备丢掉等于每次切换都重新 `vaInitialize` + 建 hw device（真机
         // 250–400ms），正好抵消设备缓存与探测缓存的意义。闲置回收交给
-        // `release_idle_va_devices`（45s 无视频才释放）；退出/长间隔挂起/暂停卸载
+        // `release_idle_va_devices`（15s 无视频才释放）；退出/长间隔挂起/暂停卸载
         // 这三条真正的生命周期终点仍会显式 forget。
         if had {
             crate::thumb::trim_heap();
@@ -11539,7 +11547,7 @@ mod tests {
 
     /// 重启恢复上次壁纸后，不得被"启动首帧"补偿换成播放列表第一项。
     ///
-    /// 真机现场（2026-11-29 19:38）：`尝试恢复上次显示状态 media=柠檬_1.mp4`
+    /// 真机现场（2026-11-29 19:38）：`尝试恢复上次显示状态 media=<某个视频>.mp4`
     /// 之后 3 秒出现 `启动首帧：立即显示第一个媒体项`，画面被换成列表第一张 PNG，
     /// 直到视频管线换手才切回去 —— 用户看到的就是"重启后壁纸不一样"。
     #[test]

@@ -275,7 +275,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 println!("{}", caps.summary_line());
                 if !caps.layer_shell {
                     return Err(format!(
-                        "当前合成器没有 {}：桌面壁纸层需要 wlr-layer-shell（niri / sway / Hyprland / river / Wayfire 等）；GNOME 与 KDE 原生不支持，请改用 system 人格的无桌面模式",
+                        "当前合成器没有 {}：桌面壁纸层需要 wlr-layer-shell（niri / sway / Hyprland / river / Wayfire / KDE Plasma（KWin）等）；GNOME 原生不支持，请改用 system 人格的无桌面模式",
                         caps.missing().join(", ")
                     ));
                 }

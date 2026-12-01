@@ -6,7 +6,7 @@
 #   若日后需要调试符号，删掉这行并加 BuildRequires: rust-debugger-common。
 
 Name:           liuguang
-Version:        0.3.4
+Version:        0.3.5
 Release:        1%{?dist}
 Summary:        Dynamic wallpaper engine: Wayland layer (desktop) and DRM/KMS (headless)
 
@@ -162,6 +162,12 @@ install -d %{buildroot}/srv/wallpapers/videos
 %{_bindir}/liuguangctl
 
 %changelog
+* Tue Dec 01 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.3.5-1
+- wayland: put the wallpaper layer on Bottom so desktop-shell wallpaper layers (DMS/Quickshell) cannot cover it after a restart
+- daemon: never let the first-frame prime overwrite the wallpaper restored at startup; game detection keeps its resident scan channel and ignores csrss/lsass
+- cli/install: add `liuguang wayland-caps` protocol probe and prefer it over guessing the desktop name; document KDE Plasma (KWin) support
+- vaapi: release idle device caches after 15 s instead of 45 s
+- wayland: drop the Denial-specific frame-timeline/refresh-match translation layer
 * Sat Nov 28 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.3.4-1
 - thumbnail/cache: decode PNG covers with the built-in streaming scaler (no GStreamer needed); bound thumbnail (256 MiB / 30 d) and transcode (2 GiB / 30 d) disk caches, prune in background and expose bytes via get_metrics
 - daemon: bound pending wallpaper/playback/runtime-source queues and return BUSY when full; explicit Runtime::shutdown() release order; drop idle thumbnail worker wakeups; split pure helpers into daemon/util

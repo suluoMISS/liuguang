@@ -1,6 +1,6 @@
 # 验收与基准指标
 
-本文记录流光（Liuguang）v0.3.4 的核心验收口径、实测表现与本地复现方式。
+本文记录流光（Liuguang）v0.3.5 的核心验收口径、实测表现与本地复现方式。
 
 ## 1. 验收判据
 
@@ -50,6 +50,6 @@ systemd-analyze --user verify packaging/liuguang-user.service
 
 ## 4. 已知支持边界
 
-- **合成器支持范围**：桌面模式依赖 `zwlr_layer_shell_v1`（niri / sway / Hyprland 等），原生 GNOME（Mutter）与 KDE Plasma 不支持该协议；无桌面设备请使用 `--mode system`（DRM/KMS）。
+- **合成器支持范围**：桌面模式依赖 `zwlr_layer_shell_v1`（niri / sway / Hyprland / KDE Plasma（KWin）等），原生 GNOME（Mutter）不支持该协议；无桌面设备请使用 `--mode system`（DRM/KMS）。
 - **显卡硬件**：端到端高帧率与零拷贝路径已重点在 NVIDIA + Intel 环境下验证；AMD 显存压力读取已通过 sysfs 接入。
 - **RPM 构建**：`packaging/liuguang.spec` 随版本同步维护，请在具备 `rpmbuild` 的 Fedora/RHEL 环境构建实测。

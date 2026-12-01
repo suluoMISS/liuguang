@@ -296,12 +296,12 @@ user_check() {
   if caps_line="$(liuguang wayland-caps 2>/dev/null)"; then
     case "$caps_line" in
       layer_shell=yes*) ok "合成器支持 wlr-layer-shell（$caps_line）" ;;
-      *) bad "合成器不支持 wlr-layer-shell（$caps_line）：GNOME/KDE 请改用无桌面（system）模式" ; fail=1 ;;
+      *) bad "合成器不支持 wlr-layer-shell（$caps_line）：GNOME 请改用无桌面（system）模式" ; fail=1 ;;
     esac
   else
     case "${XDG_CURRENT_DESKTOP:-}" in
-      *GNOME*|*KDE*|*Plasma*)
-        note "桌面是 ${XDG_CURRENT_DESKTOP}：GNOME/KDE 原生不支持 wlr-layer-shell（安装后请用 system 模式，或换 niri / sway / Hyprland / river）"
+      *GNOME*)
+        note "桌面是 ${XDG_CURRENT_DESKTOP}：GNOME（Mutter）原生不支持 wlr-layer-shell（安装后请用 system 模式，或换 niri / sway / Hyprland / river / KDE Plasma）"
         ;;
       *) [ -n "${XDG_CURRENT_DESKTOP:-}" ] && ok "桌面：$XDG_CURRENT_DESKTOP（未能运行 wayland-caps 探测）" || note "XDG_CURRENT_DESKTOP 为空（合成器仍可能是 wlroots 系）" ;;
     esac
@@ -390,8 +390,8 @@ install_user() {
     esac
   else
     case "${XDG_CURRENT_DESKTOP:-}" in
-      *GNOME*|*KDE*|*Plasma*)
-        bad "${XDG_CURRENT_DESKTOP} 不支持 wlr-layer-shell：流光的壁纸层需要 niri / sway / Hyprland（GNOME/KDE 请用 system 模式）"
+      *GNOME*)
+        bad "${XDG_CURRENT_DESKTOP} 不支持 wlr-layer-shell：流光的壁纸层需要 niri / sway / Hyprland / KDE Plasma（KWin）（GNOME 请用 system 模式）"
         fail=1 ;;
       *) note "无法运行 liuguang wayland-caps，按桌面名（${XDG_CURRENT_DESKTOP:-未知}）放行" ;;
     esac
