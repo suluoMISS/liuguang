@@ -556,6 +556,12 @@ pub trait DisplayBackend {
 
     /// 尝试回收已释放且不再展示的共享内存后备页（默认无操作）。
     fn reclaim_idle_buffers(&mut self) {}
+
+    /// 释放指定输出表面当前钉住的 DMA-BUF 缓冲（例如视频暂停卸载后切轻量占位帧），
+    /// 返回是否实际触发了释放提交。默认无操作返回 `false`。
+    fn release_dmabuf_surface(&mut self, _output: &OutputId) -> bool {
+        false
+    }
 }
 
 #[cfg(test)]

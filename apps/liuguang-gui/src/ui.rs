@@ -901,43 +901,22 @@ pub fn fit_index(fit: &str) -> u32 {
         .map_or(0, |index| index as u32)
 }
 
-/// 生成一张指定尺寸的深色不透明纹理。
+/// 生成一张 1×1 深色不透明占位纹理（全局共享单实例）。
 ///
-/// 用途：`gtk::Picture` 的自然尺寸来自 paintable，没有纹理时自然尺寸是 0，
-/// `FlowBox` 会先按"没有封面"的宽度排出一套列数，封面到达后重排（打开时
-/// 3 列、几秒后变 2 列那种跳变）。先贴一张同尺寸占位纹理把自然尺寸钉住，
-/// 真封面只是替换 paintable、尺寸不变，布局就不会再动。
-pub fn blank_texture(width: i32, height: i32) -> gdk::Texture {
-    use std::cell::RefCell;
-    use std::collections::HashMap;
+/// 各 `gtk::Picture` 或其底层容器已经设置了明确的 `size_request` 与 `ContentFit::Cover`，
+/// 无需按槽位像素尺寸分别分配完整的 RGBA 缓冲区，可避免占位缓存额外占用几十 MiB 内存。
+pub fn blank_texture(_width: i32, _height: i32) -> gdk::Texture {
+    use std::cell::OnceCell;
 
     thread_local! {
-        static CACHE: RefCell<HashMap<(i32, i32), gdk::Texture>> = RefCell::new(HashMap::new());
+        static SHARED: OnceCell<gdk::Texture> = const { OnceCell::new() };
     }
-    let key = (width.max(1), height.max(1));
-    CACHE.with(|cache| {
-        if let Some(existing) = cache.borrow().get(&key) {
-            return existing.clone();
-        }
-        let (w, h) = (key.0 as usize, key.1 as usize);
-        let stride = w * 4;
-        let mut data = vec![0u8; stride * h];
-        for px in data.chunks_exact_mut(4) {
-            px[0] = 0x12;
-            px[1] = 0x14;
-            px[2] = 0x18;
-            px[3] = 0xff;
-        }
-        let bytes = glib::Bytes::from_owned(data);
-        let tex: gdk::Texture =
-            gdk::MemoryTexture::new(key.0, key.1, gdk::MemoryFormat::R8g8b8a8, &bytes, stride)
-                .upcast();
-        let mut map = cache.borrow_mut();
-        if map.len() >= 64 {
-            map.clear();
-        }
-        map.insert(key, tex.clone());
-        tex
+    SHARED.with(|cell| {
+        cell.get_or_init(|| {
+            let bytes = glib::Bytes::from_static(&[0x12, 0x14, 0x18, 0xff]);
+            gdk::MemoryTexture::new(1, 1, gdk::MemoryFormat::R8g8b8a8, &bytes, 4).upcast()
+        })
+        .clone()
     })
 }
 
@@ -1019,5 +998,16 @@ mod tests {
         let lum = 0.2126 * f64::from(br) + 0.7152 * f64::from(bg) + 0.0722 * f64::from(bb);
         assert!(lum <= 126.0, "强调按钮底色过亮，白字可读性不足: lum={lum}");
         assert!(lr >= 185 && lg >= 220 && lb == 255);
+    }
+
+    #[test]
+    fn blank_texture_reuses_single_1x1_texture() {
+        if gtk::init().is_err() {
+            return;
+        }
+        let a = blank_texture(300, 168);
+        let b = blank_texture(768, 480);
+        assert_eq!((a.width(), a.height()), (1, 1));
+        assert_eq!(a, b);
     }
 }

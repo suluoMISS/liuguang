@@ -217,6 +217,18 @@ fn devices() -> &'static Mutex<HashMap<PathBuf, SharedDevice>> {
     DEVICES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn device_init_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 查询当前进程缓存中是否已保有该节点的共享 VA-API 设备。
+pub(crate) fn has_shared_device(render_node: &Path) -> bool {
+    devices()
+        .lock()
+        .is_ok_and(|cache| cache.contains_key(render_node))
+}
+
 /// 取一份该渲染节点的设备引用；调用方拥有它，`Drop` 时用 `av_buffer_unref` 释放自己那份。
 ///
 /// 错误语义与直接调用 `av_hwdevice_ctx_create` 完全一致（同样的 `VaapiError::Ffmpeg`
@@ -233,6 +245,23 @@ fn shared_device(render_node: &Path) -> Result<*mut ffi::AvBufferRef, VaapiError
         }
         drop(cache);
         mark_device_used();
+        crate::record_probe_ok(render_node);
+        return Ok(reference);
+    }
+
+    // 串行化首次创建并在锁内二次检查缓存，避免并发路径同时触发两次 av_hwdevice_ctx_create。
+    let _init_guard = device_init_lock().lock();
+    if let Ok(cache) = devices().lock()
+        && let Some(entry) = cache.get(&key)
+    {
+        // SAFETY: entry.reference 非空且缓存持有它。
+        let reference = unsafe { ffi::av_buffer_ref(entry.reference) };
+        if reference.is_null() {
+            return Err(VaapiError::Ffmpeg("av_buffer_ref 失败".into()));
+        }
+        drop(cache);
+        mark_device_used();
+        crate::record_probe_ok(render_node);
         return Ok(reference);
     }
 
@@ -269,6 +298,9 @@ fn shared_device(render_node: &Path) -> Result<*mut ffi::AvBufferRef, VaapiError
         if reference.is_null() {
             return Err(VaapiError::Ffmpeg("av_buffer_ref 失败".into()));
         }
+        drop(cache);
+        mark_device_used();
+        crate::record_probe_ok(render_node);
         return Ok(reference);
     }
     // 缓存持有创建出来的那一份；调用方另拿一份自己的引用。
@@ -281,6 +313,7 @@ fn shared_device(render_node: &Path) -> Result<*mut ffi::AvBufferRef, VaapiError
     cache.insert(key, SharedDevice { reference: created });
     drop(cache);
     mark_device_used();
+    crate::record_probe_ok(render_node);
     Ok(reference)
 }
 

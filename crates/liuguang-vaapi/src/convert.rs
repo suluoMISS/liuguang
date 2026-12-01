@@ -915,13 +915,8 @@ impl Renderer {
         {
             return Ok(());
         }
-        let attributes = [
-            egl::WIDTH,
-            self.width as egl::Int,
-            egl::HEIGHT,
-            self.height as egl::Int,
-            egl::NONE,
-        ];
+        // 渲染始终进 FBO，pbuffer 只作 context current 占位，1×1 即可避免额外分配整屏 VRAM。
+        let attributes = [egl::WIDTH, 1, egl::HEIGHT, 1, egl::NONE];
         let surface =
             match self
                 .instance
@@ -1766,14 +1761,13 @@ impl ImageKey {
 
 /// 输入平面 EGLImage 的 LRU 缓存（按 BO 复用，省掉每帧的 `eglCreateImageKHR`）。
 ///
-/// 上界 10 条：解码表面池在 5 个输出槽位在途时最多同时出现几块 BO，10 足以覆盖
-/// 工作集；收紧上限可减少驱动层长期持有的 EGLImage 引用。
+/// 上界 6 条：收紧上限可减少驱动层长期持有的 EGLImage 引用（仅保留热工作集）。
 struct ImageCache {
     entries: std::collections::VecDeque<(ImageKey, Rc<EglImage>)>,
 }
 
 impl ImageCache {
-    const CAPACITY: usize = 10;
+    const CAPACITY: usize = 6;
 
     fn new() -> Self {
         Self {
@@ -1839,6 +1833,8 @@ pub struct RgbConverter {
     /// 崩溃就是这条路径；t43 修）。
     images: ImageCache,
     slots: Vec<Slot>,
+    /// 允许按需扩容到的最大输出槽位数（默认 5，可由 `LIUGUANG_RGB_SLOTS` 覆盖）。
+    max_slots: usize,
     next_slot: usize,
     renderer: Renderer,
     uv_dialect: UvDialect,
@@ -1879,17 +1875,19 @@ pub struct RgbConverter {
 }
 
 impl RgbConverter {
-    /// 输出槽位数。
+    /// 输出槽位数上限（默认 5）。
     ///
-    /// **必须大于 4**：真机实测合成器（denial）会同时攥住最多 4 个缓冲（当前显示 +
-    /// 排队 + 一拍 + 一帧在途），槽位不多于它的持有深度时会出现"缓冲池深度死锁"
-    /// ——所有槽位都在合成器手里，我们不再 commit，合成器也就不再 release，
-    /// 双方互等，10s 后上层看门狗把壁纸降级成静态图（3 槽实测必死）。
+    /// **必须允许大于 4**：真机实测某些合成器（denial）会同时攥住最多 4 个缓冲
+    /// （当前显示 + 排队 + 一拍 + 一帧在途），槽位不多于它的持有深度时会出现缓冲池
+    /// 死锁；但在 niri / Hyprland / sway 等主流合成器上 3 槽即够周转。
     ///
-    /// 取 **5**：比"最多持有 4"多留一个周转位（实测 `keepalive_len` 峰值 4），
-    /// 同时比 6 省一个输出 BO —— 2560×1600 的 XRGB8888 每个 16.4 MB，
-    /// 少一个就是少 16 MB 常驻。可用 `LIUGUANG_RGB_SLOTS`（4..=8）覆盖。
+    /// 因此初始只分配 [`Self::INITIAL_SLOTS`]（3）个输出 BO，仅在全部已分配槽位
+    /// 均忙时按需惰性补到 `max_slots`（省去约 33–66 MiB 常驻 VRAM）。
+    /// 可用 `LIUGUANG_RGB_SLOTS`（4..=8）覆盖上限。
     pub const SLOTS: usize = 5;
+
+    /// 初始预分配槽位数：稳态在主流合成器上 3 槽即不阻塞，需要时再懒扩容。
+    const INITIAL_SLOTS: usize = 3;
 
     /// 实际槽位数：默认 [`Self::SLOTS`]，可用 `LIUGUANG_RGB_SLOTS` 覆盖。
     fn slot_count() -> usize {
@@ -1974,9 +1972,19 @@ impl RgbConverter {
             preferred_modifiers = preferred_modifiers.len(),
             "gbm 设备已建立"
         );
+        let max_slots = Self::slot_count();
+        let initial_slots = Self::INITIAL_SLOTS.min(max_slots);
         let renderer = Renderer::new(node, gbm_device_ptr(device.as_ref()), out_w, out_h)?;
         renderer.acquire()?;
-        let built = Self::build_slots(&renderer, &device, node, out_w, out_h, preferred_modifiers);
+        let built = Self::build_slots(
+            &renderer,
+            &device,
+            node,
+            out_w,
+            out_h,
+            preferred_modifiers,
+            initial_slots,
+        );
         renderer.release();
         let slots = built?;
         if let Some(first) = slots.first() {
@@ -1985,6 +1993,7 @@ impl RgbConverter {
                 source = %format!("{width}x{height}"),
                 output = %format!("{out_w}x{out_h}"),
                 slots = slots.len(),
+                max_slots,
                 stride = first.stride,
                 modifier = format!("0x{:016X}", first.modifier),
                 "RGB 转换输出缓冲已建立（NV12 → XRGB8888）"
@@ -1992,6 +2001,7 @@ impl RgbConverter {
         }
         Ok(Self {
             slots,
+            max_slots,
             next_slot: 0,
             renderer,
             uv_dialect,
@@ -2072,6 +2082,74 @@ impl RgbConverter {
         }
     }
 
+    fn build_one_slot(
+        renderer: &Renderer,
+        device: &Arc<gbm::Device<File>>,
+        node: &Path,
+        width: u32,
+        height: u32,
+        preferred_modifiers: &[u64],
+        index: usize,
+    ) -> Result<Slot, VaapiError> {
+        let buffer = allocate_output(device.as_ref(), node, width, height, preferred_modifiers)?;
+        if buffer.plane_count() > 1 {
+            return Err(init_error(node, "gbm 输出缓冲仍为多平面格式，无法安全导出"));
+        }
+        let fd = buffer
+            .fd()
+            .map_err(|error| init_error(node, format!("取输出 BO 的 fd 失败: {error}")))?;
+        let stride = buffer.stride();
+        let offset = buffer.offset(0);
+        let modifier = u64::from(buffer.modifier());
+        let label = "输出";
+        let plane = PlaneDesc {
+            label,
+            width,
+            height,
+            fourcc: export::DRM_FORMAT_XRGB8888,
+            fd: fd.as_raw_fd(),
+            offset,
+            pitch: stride,
+            modifier: (modifier != DRM_FORMAT_MOD_INVALID).then_some(modifier),
+        };
+        // LINEAR(0) 在个别驱动上需要不带 modifier 属性的隐式导入兜底；其它明确 modifier 原样传。
+        let image = match renderer.create_image_once(&plane) {
+            Ok(image) => image,
+            Err(first_err) if modifier == 0 => {
+                let implicit = PlaneDesc {
+                    modifier: None,
+                    ..plane
+                };
+                match renderer.create_image_once(&implicit) {
+                    Ok(image) => image,
+                    Err(_) => return Err(first_err),
+                }
+            }
+            Err(error) => return Err(error),
+        };
+        let (texture, framebuffer) = match renderer.attach_output(&image, label) {
+            Ok(target) => target,
+            Err(error) => {
+                tracing::debug!(slot = index, %error, "输出槽位建立失败");
+                return Err(error);
+            }
+        };
+        Ok(Slot {
+            _image: image,
+            texture,
+            framebuffer,
+            fd: Arc::new(fd),
+            buffer: Arc::new(SlotBuffer {
+                _bo: buffer,
+                _device: Arc::clone(device),
+            }),
+            stride,
+            offset,
+            modifier,
+            inflight: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
     fn build_slots(
         renderer: &Renderer,
         device: &Arc<gbm::Device<File>>,
@@ -2079,86 +2157,25 @@ impl RgbConverter {
         width: u32,
         height: u32,
         preferred_modifiers: &[u64],
+        count: usize,
     ) -> Result<Vec<Slot>, VaapiError> {
-        let count = Self::slot_count();
         let mut slots = Vec::with_capacity(count);
         for index in 0..count {
-            let buffer =
-                match allocate_output(device.as_ref(), node, width, height, preferred_modifiers) {
-                    Ok(buffer) => buffer,
-                    Err(error) => {
-                        Self::destroy_slots(renderer, &slots);
-                        return Err(error);
-                    }
-                };
-            if buffer.plane_count() > 1 {
-                Self::destroy_slots(renderer, &slots);
-                return Err(init_error(node, "gbm 输出缓冲仍为多平面格式，无法安全导出"));
-            }
-            let fd = match buffer.fd() {
-                Ok(fd) => fd,
-                Err(error) => {
-                    Self::destroy_slots(renderer, &slots);
-                    return Err(init_error(node, format!("取输出 BO 的 fd 失败: {error}")));
-                }
-            };
-            let stride = buffer.stride();
-            let offset = buffer.offset(0);
-            let modifier = u64::from(buffer.modifier());
-            let label = "输出";
-            let plane = PlaneDesc {
-                label,
+            match Self::build_one_slot(
+                renderer,
+                device,
+                node,
                 width,
                 height,
-                fourcc: export::DRM_FORMAT_XRGB8888,
-                fd: fd.as_raw_fd(),
-                offset,
-                pitch: stride,
-                modifier: (modifier != DRM_FORMAT_MOD_INVALID).then_some(modifier),
-            };
-            // LINEAR(0) 在个别驱动上需要不带 modifier 属性的隐式导入兜底；其它明确 modifier 原样传。
-            let image = match renderer.create_image_once(&plane) {
-                Ok(image) => image,
-                Err(first_err) if modifier == 0 => {
-                    let implicit = PlaneDesc {
-                        modifier: None,
-                        ..plane
-                    };
-                    match renderer.create_image_once(&implicit) {
-                        Ok(image) => image,
-                        Err(_) => {
-                            Self::destroy_slots(renderer, &slots);
-                            return Err(first_err);
-                        }
-                    }
-                }
+                preferred_modifiers,
+                index,
+            ) {
+                Ok(slot) => slots.push(slot),
                 Err(error) => {
                     Self::destroy_slots(renderer, &slots);
                     return Err(error);
                 }
-            };
-            let (texture, framebuffer) = match renderer.attach_output(&image, label) {
-                Ok(target) => target,
-                Err(error) => {
-                    tracing::debug!(slot = index, %error, "输出槽位建立失败");
-                    Self::destroy_slots(renderer, &slots);
-                    return Err(error);
-                }
-            };
-            slots.push(Slot {
-                _image: image,
-                texture,
-                framebuffer,
-                fd: Arc::new(fd),
-                buffer: Arc::new(SlotBuffer {
-                    _bo: buffer,
-                    _device: Arc::clone(device),
-                }),
-                stride,
-                offset,
-                modifier,
-                inflight: Arc::new(AtomicUsize::new(0)),
-            });
+            }
         }
         Ok(slots)
     }
@@ -2220,6 +2237,7 @@ impl RgbConverter {
     fn rebuild_output(&mut self, width: u32, height: u32) -> Result<(), VaapiError> {
         self.renderer.set_target_size(width, height);
         self.renderer.acquire()?;
+        let initial_slots = Self::INITIAL_SLOTS.min(self.max_slots);
         let built = Self::build_slots(
             &self.renderer,
             &self._device,
@@ -2227,6 +2245,7 @@ impl RgbConverter {
             width,
             height,
             &self.preferred_modifiers,
+            initial_slots,
         );
         self.renderer.release();
         let slots = built?;
@@ -2243,6 +2262,10 @@ impl RgbConverter {
         self.output_width = width;
         self.output_height = height;
         Ok(())
+    }
+
+    fn should_grow_slot(allocated: usize, max_slots: usize) -> bool {
+        allocated < max_slots
     }
 
     /// 一帧 NV12 → 一帧 XRGB8888。
@@ -2269,11 +2292,30 @@ impl RgbConverter {
         let free = (0..slots)
             .map(|offset| (self.next_slot + offset) % slots)
             .find(|index| !self.slots[*index].is_busy());
-        let Some(slot_index) = free else {
-            self.stats.record_busy();
-            return Err(VaapiError::Busy);
+        let slot_index = match free {
+            Some(index) => index,
+            None if Self::should_grow_slot(self.slots.len(), self.max_slots) => {
+                match self.grow_slot() {
+                    Ok(index) => index,
+                    Err(error) => {
+                        tracing::debug!(
+                            %error,
+                            allocated = self.slots.len(),
+                            max_slots = self.max_slots,
+                            "按需扩容 RGB 输出槽位失败，本次先退避"
+                        );
+                        self.stats.record_busy();
+                        return Err(VaapiError::Busy);
+                    }
+                }
+            }
+            None => {
+                self.stats.record_busy();
+                return Err(VaapiError::Busy);
+            }
         };
-        self.next_slot = (slot_index + 1) % slots;
+        let slot_count = self.slots.len();
+        self.next_slot = (slot_index + 1) % slot_count;
         if let Err(err) = self.renderer.acquire() {
             self.images.clear();
             return Err(err);
@@ -2484,9 +2526,39 @@ impl RgbConverter {
         Arc::clone(&self.inflight_total)
     }
 
-    /// 输出槽位总数。
+    /// 当前已分配的输出槽位数（按需从 [`Self::INITIAL_SLOTS`] 增长至 [`Self::max_slots`]）。
     pub fn slots(&self) -> usize {
         self.slots.len()
+    }
+
+    /// 输出槽位按需扩容上限。
+    pub fn max_slots(&self) -> usize {
+        self.max_slots
+    }
+
+    fn grow_slot(&mut self) -> Result<usize, VaapiError> {
+        self.renderer.acquire()?;
+        let built = Self::build_one_slot(
+            &self.renderer,
+            &self._device,
+            &self.node,
+            self.output_width,
+            self.output_height,
+            &self.preferred_modifiers,
+            self.slots.len(),
+        );
+        self.renderer.release();
+        let slot = built?;
+        let index = self.slots.len();
+        self.slots.push(slot);
+        tracing::debug!(
+            allocated = self.slots.len(),
+            max_slots = self.max_slots,
+            width = self.output_width,
+            height = self.output_height,
+            "RGB 转换输出槽位已按需扩容"
+        );
+        Ok(index)
     }
 
     /// 输出帧的 gbm modifier（用于日志；槽位一致时取第一个）。
@@ -2962,5 +3034,16 @@ mod tests {
             Ok(_) => panic!("pitch 为 0 不该被接受"),
             Err(other) => panic!("意外错误: {other}"),
         }
+    }
+
+    #[test]
+    fn lazy_slot_growth_starts_at_three_and_caps_at_max() {
+        assert_eq!(RgbConverter::INITIAL_SLOTS, 3);
+        assert_eq!(RgbConverter::SLOTS, 5);
+        assert_eq!(ImageCache::CAPACITY, 6);
+        assert!(RgbConverter::should_grow_slot(3, 5));
+        assert!(RgbConverter::should_grow_slot(4, 5));
+        assert!(!RgbConverter::should_grow_slot(5, 5));
+        assert!(!RgbConverter::should_grow_slot(6, 5));
     }
 }

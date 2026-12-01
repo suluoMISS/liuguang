@@ -267,10 +267,97 @@ impl Drop for Pool {
     }
 }
 
+/// 占位黑帧（1×1 像素）字节长度：XRGB8888 每像素 4 字节。
+pub(crate) const PLACEHOLDER_BYTES: usize = 4;
+
+/// 1×1 单槽 `wl_shm` 占位缓冲：仅用于在视频暂停卸载后替换掉表面上持有的 DMA-BUF `wl_buffer`。
+///
+/// 只占 4 字节匿名内存（1 个 memfd + 1 个 `wl_buffer`），避免为此额外建立三槽全屏池。
+pub(crate) struct PlaceholderBuffer {
+    _file: OwnedFd,
+    ptr: *mut u8,
+    len: usize,
+    pool: wl_shm_pool::WlShmPool,
+    buffer: wl_buffer::WlBuffer,
+}
+
+impl std::fmt::Debug for PlaceholderBuffer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PlaceholderBuffer")
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl PlaceholderBuffer {
+    /// 创建 1×1 不透明黑色（`Xrgb8888` `[0, 0, 0, 0xff]`）占位缓冲。
+    pub(crate) fn new(
+        shm: &wl_shm::WlShm,
+        qh: &QueueHandle<WlState>,
+        global: u32,
+    ) -> Result<Self, String> {
+        let len = PLACEHOLDER_BYTES;
+        let file = sys::memfd_owned(b"liuguang-placeholder\0")
+            .map_err(|e| format!("占位 memfd_create 失败: {e}"))?;
+        sys::ftruncate(file.as_raw_fd(), len).map_err(|e| format!("占位 ftruncate 失败: {e}"))?;
+        let ptr = sys::mmap_shared_rw(file.as_raw_fd(), len)
+            .map_err(|e| format!("占位 mmap 失败: {e}"))?;
+        // SAFETY: `[ptr, ptr+4)` 刚刚映射成功，独占 4 字节且无其他引用。
+        unsafe {
+            let dst = sys::slice_mut(ptr, len);
+            dst.copy_from_slice(&[0, 0, 0, 0xff]);
+        }
+        let pool = shm.create_pool(file.as_fd(), len as i32, qh, ());
+        let buffer = pool.create_buffer(
+            0,
+            1,
+            1,
+            4,
+            wl_shm::Format::Xrgb8888,
+            qh,
+            BufferUdata {
+                global,
+                pool_id: 0,
+                slot: 0,
+                frame_pool: false,
+            },
+        );
+        Ok(Self {
+            _file: file,
+            ptr,
+            len,
+            pool,
+            buffer,
+        })
+    }
+
+    pub(crate) fn buffer(&self) -> &wl_buffer::WlBuffer {
+        &self.buffer
+    }
+}
+
+impl Drop for PlaceholderBuffer {
+    fn drop(&mut self) {
+        if self.buffer.is_alive() {
+            self.buffer.destroy();
+        }
+        if self.pool.is_alive() {
+            self.pool.destroy();
+        }
+        // SAFETY: ptr/len 来自 sys::mmap_shared_rw，本 Drop 是唯一 munmap 点。
+        unsafe { sys::munmap(self.ptr, self.len) };
+    }
+}
+
 #[cfg(test)]
 mod reclaim_tests {
-    use super::{RECLAIM_QUIET, reclaim_is_due};
+    use super::{PLACEHOLDER_BYTES, RECLAIM_QUIET, reclaim_is_due};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn placeholder_buffer_size_is_single_xrgb_pixel() {
+        assert_eq!(PLACEHOLDER_BYTES, 4);
+    }
 
     #[test]
     fn idle_pool_is_reclaimed_after_the_quiet_period() {

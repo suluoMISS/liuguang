@@ -47,6 +47,8 @@ pub struct MockDisplayBackend {
     /// `RefCell` 观测事件快照），而测试需要**在 Runtime 持有后端之后**再翻转
     /// 这个状态——句柄克隆出去就行了。
     fullscreen: std::sync::Arc<std::sync::Mutex<Option<FullscreenToplevel>>>,
+    /// 记录通过 [`DisplayBackend::release_dmabuf_surface`] 请求释放 DMA-BUF 的输出列表。
+    released_dmabuf_outputs: Vec<OutputId>,
 }
 
 /// 模拟槽位工厂的底层缓冲（只需 pitch）。
@@ -109,6 +111,7 @@ impl MockDisplayBackend {
             pools: Vec::new(),
             commits_ok: 0,
             fullscreen: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            released_dmabuf_outputs: Vec::new(),
         }
     }
 
@@ -139,6 +142,11 @@ impl MockDisplayBackend {
     /// 记录到的提交。
     pub fn presented(&self) -> &[PresentedFrame] {
         &self.presented_log
+    }
+
+    /// 已记录的 DMA-BUF 表面释放请求输出名列表。
+    pub fn released_dmabuf_outputs(&self) -> &[OutputId] {
+        &self.released_dmabuf_outputs
     }
 
     /// 扫描缓冲池化统计（离线复现"不每帧分配/映射"的核心证据）。
@@ -401,6 +409,15 @@ impl DisplayBackend for MockDisplayBackend {
             commit_ok: self.commits_ok,
             ..CommitStats::default()
         })
+    }
+
+    fn release_dmabuf_surface(&mut self, output: &OutputId) -> bool {
+        if self.outputs.iter().any(|o| o.id == *output) {
+            self.released_dmabuf_outputs.push(output.clone());
+            true
+        } else {
+            false
+        }
     }
 }
 

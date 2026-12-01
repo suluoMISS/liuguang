@@ -42,13 +42,12 @@ use crate::{DecodedSurface, RgbConverter, StreamInfo, VaapiDecoder, VaapiError, 
 /// 2 帧待提交；上限设 3 时解到第 3 帧就再也不放行，而合成器要等新帧才释放旧的 ⇒
 /// 双方互等，10s 后被"停摆"看门狗判死、壁纸退回静态。
 ///
-/// 6 = 合成器 2 + 队列 2 + 1 帧余量（再多只是白占内存：4K NV12 每帧约 24MB）。
-const MAX_INFLIGHT: usize = 6;
+/// 5 = 合成器 ≤2 + 玩家队列 ≤2 + 预读 1（足够避免背压互锁，同时把 4K 表面占用压到底线）。
+const MAX_INFLIGHT: usize = 5;
 
 /// 预读深度默认值（有界通道容量 = 预读帧数）。
-// 深度 2：预读只保留"正在解码的一帧 + 已转好待取的一帧"，足以覆盖单帧解码
-// 抖动（4K60 实测仍稳定 60fps），同时比 3 少常驻一个输出缓冲（2560×1600 ≈ 16.4 MB）。
-const DEFAULT_PREFETCH: usize = 2;
+// 深度 1：配合玩家侧有界队列，足以吸收单帧解码抖动，省掉额外常驻 4K 表面与输出 BO。
+const DEFAULT_PREFETCH: usize = 1;
 
 /// 当前存活的预读线程数（诊断：单输出应当恒为 1）。
 ///
@@ -225,9 +224,9 @@ impl SyncPipeline {
         let exported_so_far = self.exported.load(Ordering::Relaxed);
         if let Some(converter) = &self.converter {
             let inflight = converter.inflight();
-            let slots = converter.slots();
+            let slots = converter.max_slots();
             if inflight >= slots {
-                // RGB 背压：输出槽位还被合成器占着，转换无处落笔。
+                // RGB 背压：输出槽位（含可按需扩容上限）还被合成器占着，转换无处落笔。
                 tracing::trace!(
                     inflight,
                     slots,
@@ -613,6 +612,8 @@ enum PrefetchEvent {
 struct PrefetchControl {
     paused: AtomicBool,
     stop: AtomicBool,
+    /// 当前留在预读通道内的帧数（避免通道满后还提前多解 1 帧滞留在发送端局部变量里）。
+    queued: AtomicUsize,
     /// 待应用的输出尺寸（0 = 无；高 32 位宽、低 32 位高）。
     ///
     /// `Arc`：预读线程手里的 [`VaapiPipeline`] 也要看这个值，两边共享。
@@ -630,11 +631,29 @@ impl PrefetchControl {
         Self {
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
+            queued: AtomicUsize::new(0),
             output_size: Arc::new(AtomicU64::new(0)),
             render_transform: Arc::new(Mutex::new(None)),
             capture: Arc::new(AtomicBool::new(false)),
             thread: Mutex::new(None),
         }
+    }
+
+    fn note_queued(&self) {
+        self.queued.fetch_add(1, Ordering::AcqRel);
+    }
+
+    fn cancel_queued(&self) {
+        self.queued.fetch_sub(1, Ordering::AcqRel);
+    }
+
+    fn note_dequeued(&self) {
+        self.queued.fetch_sub(1, Ordering::AcqRel);
+        self.unpark();
+    }
+
+    fn is_full(&self, depth: usize) -> bool {
+        self.queued.load(Ordering::Acquire) >= depth
     }
 
     fn attach(&self, thread: std::thread::Thread) {
@@ -766,7 +785,7 @@ impl Prefetch {
                 let Ok(mut source) = handoff_rx.recv() else {
                     return;
                 };
-                run_prefetch_worker(source.as_mut(), tx, worker_ctl);
+                run_prefetch_worker(source.as_mut(), tx, worker_ctl, depth);
                 // 管线交还给 `Prefetch::drop`：解码器/EGL 上下文的析构留在主线程做
                 // （见 `Prefetch::returned` 的注释）。线程已经退出循环，此后不再碰它。
                 let _ = return_tx.send(source);
@@ -804,6 +823,7 @@ impl Prefetch {
                 frame,
                 capture,
             }) => {
+                self.ctl.note_dequeued();
                 self.delivered = self.delivered.saturating_add(1);
                 self.last_pts = Some(pts);
                 self.last_capture = capture;
@@ -902,18 +922,30 @@ impl Prefetch {
 /// 播放器时无法及时停手，而 `sync_channel` 的容量本身已经是背压。
 fn send_event(tx: &SyncSender<PrefetchEvent>, ctl: &PrefetchControl, event: PrefetchEvent) -> bool {
     let mut event = event;
+    let is_frame = matches!(event, PrefetchEvent::Frame { .. });
     loop {
         if !ctl.wait_until_runnable() {
             return false;
         }
+        if is_frame {
+            ctl.note_queued();
+        }
         match tx.try_send(event) {
             Ok(()) => return true,
             Err(TrySendError::Full(returned)) => {
+                if is_frame {
+                    ctl.cancel_queued();
+                }
                 event = returned;
                 // 队列满：等消费者取走一帧（这就是背压）。
                 std::thread::park_timeout(IDLE_POLL);
             }
-            Err(TrySendError::Disconnected(_)) => return false,
+            Err(TrySendError::Disconnected(_)) => {
+                if is_frame {
+                    ctl.cancel_queued();
+                }
+                return false;
+            }
         }
     }
 }
@@ -923,12 +955,19 @@ fn run_prefetch_worker(
     source: &mut dyn PrefetchSource,
     tx: SyncSender<PrefetchEvent>,
     ctl: Arc<PrefetchControl>,
+    depth: usize,
 ) {
     let mut loops: u64 = 0;
     let mut empty_segments: u32 = 0;
     loop {
         if !ctl.wait_until_runnable() {
             return;
+        }
+        while ctl.is_full(depth) {
+            std::thread::park_timeout(IDLE_POLL);
+            if !ctl.wait_until_runnable() {
+                return;
+            }
         }
         source.sync_config();
         match source.step() {
@@ -1537,19 +1576,19 @@ mod tests {
     #[allow(clippy::assertions_on_constants)]
     fn prefetch_depth_bounds_are_sane() {
         assert!(DEFAULT_PREFETCH >= MIN_PREFETCH && DEFAULT_PREFETCH <= MAX_PREFETCH);
-        // 2 = 「正在解码的一帧 + 已转好待取的一帧」，省一个输出缓冲仍能维持 60fps。
-        assert_eq!(DEFAULT_PREFETCH, 2);
+        // 默认深度 1：通道满即停止解码，省掉额外常驻 4K 表面。
+        assert_eq!(DEFAULT_PREFETCH, 1);
     }
 
-    /// 预读队列满时，线程必须停在 `try_send` 上（= 背压），不能再解码。
+    /// 预读队列满时，线程在调用 `step` 前就会被背压拦住，不得额外多解一帧。
     #[test]
     fn prefetch_queue_full_applies_backpressure() {
         let depth = 2;
-        let (prefetch, produced, _seeks) = spawn_scripted(1_000, depth);
-        // 队列容量 depth ⇒ 线程最多推进到 "depth 帧在通道里 + 1 帧卡在发送上"。
+        let (mut prefetch, produced, _seeks) = spawn_scripted(1_000, depth);
+        // 队列容量 depth ⇒ 线程最多推进到恰好 depth 帧进入通道，不再提前多解。
         assert!(
             wait_until(
-                || produced.load(Ordering::SeqCst) > depth,
+                || produced.load(Ordering::SeqCst) == depth,
                 Duration::from_secs(2)
             ),
             "预读线程没把队列灌满（produced={}）",
@@ -1558,17 +1597,20 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(
             produced.load(Ordering::SeqCst),
-            depth + 1,
-            "队列满时线程不得继续解码（背压失效）"
+            depth,
+            "队列满时线程不得提前多解码一帧（背压失效）"
         );
-        // 取走一帧 ⇒ 线程只补一帧，然后再次卡住。
-        prefetch
-            .rx
-            .recv_timeout(Duration::from_secs(1))
-            .expect("队列里应有帧");
+        // 通过 Prefetch::poll 取走一帧 ⇒ 线程只补一帧，然后再次停住。
         assert!(
             wait_until(
-                || produced.load(Ordering::SeqCst) == depth + 2,
+                || matches!(prefetch.poll(), Ok(VideoPoll::Frame { .. })),
+                Duration::from_secs(1)
+            ),
+            "队列里应有帧"
+        );
+        assert!(
+            wait_until(
+                || produced.load(Ordering::SeqCst) == depth + 1,
                 Duration::from_secs(2)
             ),
             "取走一帧后线程应补一帧（produced={}）",
@@ -1577,7 +1619,7 @@ mod tests {
         std::thread::sleep(Duration::from_millis(30));
         assert_eq!(
             produced.load(Ordering::SeqCst),
-            depth + 2,
+            depth + 1,
             "补完一帧后应再次卡在背压上"
         );
     }
@@ -1585,18 +1627,18 @@ mod tests {
     /// 暂停期间线程一帧都不许解；恢复后立刻继续。
     #[test]
     fn prefetch_does_not_advance_while_paused() {
-        let (prefetch, produced, _seeks) = spawn_scripted(1_000, 2);
+        let (mut prefetch, produced, _seeks) = spawn_scripted(1_000, 2);
         assert!(wait_until(
-            || produced.load(Ordering::SeqCst) >= 3,
+            || produced.load(Ordering::SeqCst) >= 2,
             Duration::from_secs(2)
         ));
         prefetch.ctl.pause();
         // 吃掉通道里已有的帧：通道腾出空位，若线程没停手就一定会继续产帧。
-        while prefetch.rx.try_recv().is_ok() {}
+        while matches!(prefetch.poll(), Ok(VideoPoll::Frame { .. })) {}
         // 给"暂停瞬间正在 step 的那一帧"一点时间落定（它不会被送出通道）。
         std::thread::sleep(Duration::from_millis(20));
         let frozen = produced.load(Ordering::SeqCst);
-        while prefetch.rx.try_recv().is_ok() {}
+        while matches!(prefetch.poll(), Ok(VideoPoll::Frame { .. })) {}
         std::thread::sleep(Duration::from_millis(50));
         assert_eq!(
             produced.load(Ordering::SeqCst),

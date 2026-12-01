@@ -37,7 +37,7 @@ use wayland_protocols_wlr::foreign_toplevel::v1::client::{
 };
 use wayland_protocols_wlr::layer_shell::v1::client::{zwlr_layer_shell_v1, zwlr_layer_surface_v1};
 
-use super::pool::Pool;
+use super::pool::{PlaceholderBuffer, Pool};
 
 /// 翻转节拍诊断保留的样本数（约等于 60 Hz 下 4 秒）。
 ///
@@ -267,6 +267,27 @@ impl PresentTrace {
     }
 }
 
+/// 输出 surface 最近一次 commit 所挂缓冲的来源。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ActiveSurfaceBuffer {
+    #[default]
+    None,
+    MainPool,
+    FramePool,
+    DmaBuf,
+    Placeholder,
+}
+
+/// 空闲期间可否释放对应 `wl_shm` 缓冲池（未处于活跃显示且全部槽位都已被合成器归还）。
+pub(crate) fn should_drop_idle_pool(
+    active: ActiveSurfaceBuffer,
+    target: ActiveSurfaceBuffer,
+    free_slots: usize,
+    total_slots: usize,
+) -> bool {
+    active != target && free_slots >= total_slots
+}
+
 /// 一个 wl_output 的全部运行时状态。
 #[derive(Debug)]
 pub(crate) struct OutputEntry {
@@ -304,6 +325,10 @@ pub(crate) struct OutputEntry {
     /// `wp_viewport.set_source/set_destination` 让合成器做缩放。
     /// 与 `pool` 分开是因为两者尺寸语义不同（前者=帧，后者=逻辑屏幕×缩放）。
     pub frame_pool: Option<Pool>,
+    /// 暂停卸载 DMA-BUF 时按需构建的 1×1 单槽占位 `wl_shm` 缓冲。
+    pub placeholder: Option<PlaceholderBuffer>,
+    /// 最近一次 commit 挂载到 surface 上的缓冲来源。
+    pub active_buffer: ActiveSurfaceBuffer,
     /// 已提交但尚未呈现的 `wl_surface.frame` 回调（按 commit 顺序）。
     ///
     /// 每个已提交的 frame 请求**恰好**收到一次 done，且通知按 commit 顺序投递
@@ -365,6 +390,8 @@ impl OutputEntry {
             pending_configure: None,
             pool: None,
             frame_pool: None,
+            placeholder: None,
+            active_buffer: ActiveSurfaceBuffer::None,
             frame_callbacks: VecDeque::new(),
             frame_gen: 0,
             pressure: PresentPressure::default(),
@@ -571,6 +598,8 @@ pub(crate) fn destroy_output_surface_resources(entry: &mut OutputEntry) {
     }
     entry.pool = None;
     entry.frame_pool = None;
+    entry.placeholder = None;
+    entry.active_buffer = ActiveSurfaceBuffer::None;
     entry.cfg = None;
     entry.pending_configure = None;
 }
@@ -1687,6 +1716,28 @@ mod tests {
         assert_eq!(surface_buffer_scale(true, 2), 1);
         assert_eq!(surface_buffer_scale(false, 2), 2);
         assert_eq!(surface_buffer_scale(false, 0), 1);
+    }
+
+    #[test]
+    fn idle_pool_drop_checks_active_owner_and_free_slots() {
+        assert!(should_drop_idle_pool(
+            ActiveSurfaceBuffer::FramePool,
+            ActiveSurfaceBuffer::MainPool,
+            3,
+            3
+        ));
+        assert!(!should_drop_idle_pool(
+            ActiveSurfaceBuffer::MainPool,
+            ActiveSurfaceBuffer::MainPool,
+            3,
+            3
+        ));
+        assert!(!should_drop_idle_pool(
+            ActiveSurfaceBuffer::DmaBuf,
+            ActiveSurfaceBuffer::FramePool,
+            2,
+            3
+        ));
     }
 }
 

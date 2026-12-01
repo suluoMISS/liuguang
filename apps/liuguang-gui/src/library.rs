@@ -9,6 +9,7 @@
 //! 离开立刻取消未完成的请求并回到封面帧。反复悬停同一张卡不会重复请求
 //! 已经缓存的帧。
 
+use gtk::gdk;
 use gtk::glib;
 
 use std::cell::{Cell, RefCell};
@@ -588,6 +589,46 @@ pub fn refresh_visible(app: &Rc<App>, view: &Rc<LibraryView>) {
     candidates.sort_by(|a, b| a.1.total_cmp(&b.1));
 
     let wanted: HashSet<String> = candidates.iter().map(|(id, _)| id.clone()).collect();
+    {
+        let textures = app.textures.borrow();
+        let cards = app.cards.borrow();
+        let blank = ui::blank_texture(1, 1);
+        let blank_paintable = blank.upcast_ref::<gdk::Paintable>();
+        for (id, list) in cards.iter() {
+            let cached = textures.get(&(id.clone(), 0u64));
+            let in_window = wanted.contains(id);
+            for card in list {
+                if card.hover.is_active() {
+                    continue;
+                }
+                if in_window {
+                    if let Some(tex) = cached {
+                        let already = card
+                            .picture
+                            .paintable()
+                            .is_some_and(|p| &p == tex.upcast_ref::<gdk::Paintable>());
+                        if !already {
+                            card.picture.set_paintable(Some(tex));
+                        }
+                        if let Some(skeleton) = &card.skeleton {
+                            skeleton.set_visible(false);
+                        }
+                    }
+                } else if cached.is_none() {
+                    let already_blank = card
+                        .picture
+                        .paintable()
+                        .is_some_and(|p| &p == blank_paintable);
+                    if !already_blank {
+                        card.picture.set_paintable(Some(&blank));
+                        if let Some(skeleton) = &card.skeleton {
+                            skeleton.set_visible(true);
+                        }
+                    }
+                }
+            }
+        }
+    }
     *view.wanted.borrow_mut() = wanted;
 
     // 单次只补 12 张：首屏在全量解码下会把 daemon 打满，滚动时再按需补。

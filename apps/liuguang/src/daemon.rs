@@ -75,6 +75,44 @@ pub const STATE_VERSION: u32 = 3;
 /// 恢复播放时自动按原路径重建。
 const PAUSE_UNLOAD_DELAY: Duration = Duration::from_secs(20);
 
+/// 分级计算“暂停多久后卸载视频管线（释放 VRAM/RAM）”：
+/// - 显存压力告警（>85%）：立即卸载（0s）；
+/// - 游戏运行 / 全屏 / 熄屏：5s（兼顾短切出，随后清空显存）；
+/// - 用户手动暂停 / 电池省电：保持 20s 宽限。
+fn pause_unload_delay_for(
+    gpu_paused: bool,
+    game_paused: bool,
+    fullscreen_paused: bool,
+    screen_paused: bool,
+) -> Duration {
+    if gpu_paused {
+        Duration::ZERO
+    } else if game_paused || fullscreen_paused || screen_paused {
+        Duration::from_secs(5)
+    } else {
+        PAUSE_UNLOAD_DELAY
+    }
+}
+
+/// 启动初期单线程阶段为 NVIDIA VA-API 驱动设置更紧凑的 detached backing-image 缓存上限，
+/// 避免默认把 128–384 MiB 显存留作离线副本（用户显式设置过的环境变量保持原样）。
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
+#[allow(unsafe_code)]
+fn configure_nvidia_vaapi_memory_limits() {
+    for (key, value) in [
+        ("NVD_MAX_DETACHED_BACKING_IMAGES", "2"),
+        ("NVD_MAX_DETACHED_BACKING_IMAGE_BYTES", "33554432"),
+    ] {
+        if std::env::var_os(key).is_none() {
+            // SAFETY: 调用点位于 `daemon::run` 最早期、任何子线程启动之前。
+            unsafe { std::env::set_var(key, value) };
+        }
+    }
+}
+
+#[cfg(not(all(feature = "vaapi", target_os = "linux")))]
+fn configure_nvidia_vaapi_memory_limits() {}
+
 /// 闲置多久之后允许回收 VA-API 设备缓存。
 ///
 /// 设备缓存（VADisplay + 驱动上下文）在静态壁纸期间会一直占着约 180 MiB 显存和
@@ -940,7 +978,10 @@ fn friendly_decode_error(path: &Path, message: &str) -> String {
 /// 之后再销毁 display"，两者由 `Prefetch::drop` 内部的顺序保证；异步建管线之后
 /// 播放器本来就在别的线程创建、在主线程销毁，这里再换一个专用线程同样成立。
 enum RetireCommand {
-    Video(Box<dyn liuguang_media::video::VideoSource + Send>),
+    Video {
+        video: Box<dyn liuguang_media::video::VideoSource + Send>,
+        forget_vaapi: bool,
+    },
     Flush(std::sync::mpsc::Sender<()>),
 }
 
@@ -956,11 +997,20 @@ fn retire_sender() -> &'static std::sync::mpsc::Sender<RetireCommand> {
             .spawn(move || {
                 while let Ok(command) = rx.recv() {
                     match command {
-                        RetireCommand::Video(video) => {
+                        RetireCommand::Video {
+                            video,
+                            forget_vaapi,
+                        } => {
                             let started = Instant::now();
                             drop(video);
+                            if forget_vaapi {
+                                #[cfg(feature = "vaapi")]
+                                liuguang_vaapi::forget_all_devices();
+                            }
+                            crate::thumb::trim_heap();
                             tracing::debug!(
                                 elapsed_ms = started.elapsed().as_secs_f64() * 1000.0,
+                                forget_vaapi,
                                 "旧视频管线已在后台拆除"
                             );
                         }
@@ -979,10 +1029,23 @@ fn retire_sender() -> &'static std::sync::mpsc::Sender<RetireCommand> {
 }
 
 /// 把旧播放器交给后台线程析构。调用前应已 `pause()`，避免 join 等一整帧解码。
-fn retire_video(video: Box<dyn liuguang_media::video::VideoSource + Send>) {
-    if retire_sender().send(RetireCommand::Video(video)).is_err() {
+fn retire_video_with(
+    video: Box<dyn liuguang_media::video::VideoSource + Send>,
+    forget_vaapi: bool,
+) {
+    if retire_sender()
+        .send(RetireCommand::Video {
+            video,
+            forget_vaapi,
+        })
+        .is_err()
+    {
         tracing::debug!("视频退役通道已关闭，当前线程同步拆除");
     }
+}
+
+fn retire_video(video: Box<dyn liuguang_media::video::VideoSource + Send>) {
+    retire_video_with(video, false);
 }
 
 /// 退出前等后台把仍在析构的播放器拆完（最多等 `timeout`）。
@@ -1187,11 +1250,52 @@ impl Runtime {
         }
     }
 
-    /// 启动期在后台预热 VA-API：能力探测（`vaInitialize`）与共享设备上下文
-    /// （`av_hwdevice_ctx_create`）各要 190–400ms，付在启动时，第一次切视频
-    /// 壁纸就不用现等。
+    /// 是否存在实际需要硬解视频的上下文（正在播/恢复视频，或播放列表含视频文件）。
+    #[cfg(feature = "vaapi")]
+    fn has_any_video_candidate(&self) -> bool {
+        self.channels.values().any(|ch| {
+            ch.video.is_some()
+                || ch.paused_video_media.is_some()
+                || ch
+                    .current
+                    .as_ref()
+                    .is_some_and(|c| media_kind_for_path(&c.media) == MediaKind::Video)
+                || ch
+                    .playlist
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.kind == MediaKind::Video)
+        })
+    }
+
+    /// 启动期按需在后台预热 VA-API：仅当配置允许且当前或列表中确实有视频时才触发，
+    /// 避免静态壁纸会话无故加载 CUDA/EGL/libLLVM；若启动恢复已经在建管线也跳过防竞态。
     #[cfg(feature = "vaapi")]
     fn warm_vaapi_device(&self) {
+        if self.config.media.hardware_decode == liuguang_core::config::HardwareDecode::Disabled {
+            return;
+        }
+        let vaapi_setting = std::env::var("LIUGUANG_VIDEO_VAAPI")
+            .ok()
+            .filter(|v| !v.trim().is_empty())
+            .unwrap_or_else(|| self.config.media.video_vaapi.clone());
+        if matches!(
+            vaapi_setting.trim().to_ascii_lowercase().as_str(),
+            "off" | "0" | "false" | "no" | "none"
+        ) || !self.backend.supports_dmabuf_scanout()
+        {
+            return;
+        }
+        if self.pending_video.is_some()
+            || self.pending_warmup.is_some()
+            || self.channels.values().any(|ch| ch.video.is_some())
+        {
+            return;
+        }
+        if !self.has_any_video_candidate() {
+            tracing::debug!("当前无视频通道或视频列表，跳过启动期 VA-API 预热");
+            return;
+        }
         let node = self
             .backend
             .preferred_render_node()
@@ -2961,7 +3065,13 @@ impl Runtime {
         }
 
         // 视频帧推进：期限由媒体层给出（`poll_video`），必须原样向上传播。
-        let mut unloaded_on_pause = false;
+        let gpu_paused = self.gpu_paused.contains(key);
+        let game_paused = self.game_paused.contains(key);
+        let fullscreen_paused = self.fullscreen_paused.contains(key);
+        let screen_paused = self.screen_paused.contains(key);
+        let unload_delay =
+            pause_unload_delay_for(gpu_paused, game_paused, fullscreen_paused, screen_paused);
+        let mut unloaded_media: Option<PathBuf> = None;
         let (video_frame, video_next, video_error) = {
             let ch = self.channels.get_mut(key)?;
             if ch.paused {
@@ -2983,21 +3093,29 @@ impl Runtime {
                 });
                 let media = unloadable_media.filter(|_| ch.video.is_some())?;
                 let elapsed = now.saturating_duration_since(started);
-                if elapsed >= PAUSE_UNLOAD_DELAY {
-                    if let Some(mut video) = ch.video.take() {
+                if elapsed >= unload_delay {
+                    let retired = ch.video.take().map(|mut video| {
                         let _ = video.pause();
-                        retire_video(video);
+                        video
+                    });
+                    ch.paused_video_media = Some(media.clone());
+                    unloaded_media = Some(media);
+                    if let Some(video) = retired {
+                        let no_other_video = !self
+                            .channels
+                            .iter()
+                            .any(|(k, c)| k != key && c.video.is_some());
+                        retire_video_with(video, no_other_video);
                     }
-                    ch.paused_video_media = Some(media);
                     tracing::info!(
                         output = %key,
                         paused_secs = elapsed.as_secs(),
-                        "视频暂停超过阈值，已卸载解码与渲染管线以释放显存/内存（恢复播放时自动重建）"
+                        delay_secs = unload_delay.as_secs(),
+                        "视频暂停达到分级阈值，已卸载解码与渲染管线以释放显存/内存（恢复播放时自动重建）"
                     );
-                    unloaded_on_pause = true;
                     (None, None, None)
                 } else {
-                    return Some(started + PAUSE_UNLOAD_DELAY);
+                    return Some(started + unload_delay);
                 }
             } else {
                 let video = ch.video.as_mut()?;
@@ -3005,7 +3123,18 @@ impl Runtime {
                 (tick.frame, tick.next_wake, tick.error)
             }
         };
-        if unloaded_on_pause {
+        if let Some(media) = unloaded_media {
+            let output_id = OutputId::new(key);
+            if gpu_paused || fullscreen_paused || screen_paused {
+                let _ = self.backend.release_dmabuf_surface(&output_id);
+            } else {
+                let replaced = self.present_cached_cover_on_pause(key, &media);
+                if replaced {
+                    self.backend.reclaim_idle_buffers();
+                } else if game_paused {
+                    let _ = self.backend.release_dmabuf_surface(&output_id);
+                }
+            }
             #[cfg(feature = "vaapi")]
             if !self.channels.values().any(|ch| ch.video.is_some()) {
                 liuguang_vaapi::forget_all_devices();
@@ -3291,6 +3420,53 @@ impl Runtime {
     /// 静态路径没有视频那样的"下一帧"可以自然重试：一次 Throttle 就会让整次
     /// 切换以错误收场（用户看到"切换失败"）。后端在压力大时会先有界等待
     /// 32ms，这里再给一次机会，覆盖绝大多数合成器抖动。
+    /// 尝试使用磁盘缩略图缓存中已有的静态封面替换当前输出表面（用于桌面可见暂停卸载后
+    /// 立即松开合成器持有的 DMA-BUF 帧而不黑屏）。返回是否成功替换。
+    fn present_cached_cover_on_pause(&mut self, key: &str, media: &Path) -> bool {
+        let Some(cover) = crate::thumb::load_cached_cover_frame(media) else {
+            return false;
+        };
+        let output = OutputId::new(key);
+        let Ok(selection) = ModeSelection::parse(&self.config.display.mode) else {
+            return false;
+        };
+        let Ok(mode) = self.backend.resolve_mode(&output, &selection) else {
+            return false;
+        };
+        if self.backend.set_mode(output, mode).is_err() {
+            return false;
+        }
+        let fit_params = self.default_fit_params(key);
+        let rotation = self
+            .config
+            .outputs
+            .get(key)
+            .map(|o| o.rotation)
+            .unwrap_or(Rotation::Deg0);
+        let brightness = self
+            .config
+            .outputs
+            .get(key)
+            .map(|o| o.brightness)
+            .unwrap_or(1.0);
+        let Ok(rotated) = liuguang_core::transform::rotate_frame(&cover, rotation) else {
+            return false;
+        };
+        let Ok(brightened) = liuguang_core::transform::scale_brightness(&rotated, brightness)
+        else {
+            return false;
+        };
+        let Ok(scanout) = render_fit(
+            &brightened,
+            (mode.width, mode.height),
+            &fit_params,
+            [0, 0, 0],
+        ) else {
+            return false;
+        };
+        self.present_static_frame(key, scanout).is_ok()
+    }
+
     fn present_static_frame(&mut self, key: &str, frame: CpuFrame) -> Result<(), ErrorBody> {
         let retry = frame.clone();
         match self.present_frame(key, frame) {
@@ -3890,6 +4066,10 @@ impl Runtime {
     {
         let info = producer.info();
         let source_fps = info.source_fps;
+        let producer_kind = producer.decoder_kind();
+        let vaapi_prefetch_enabled = std::env::var("LIUGUANG_VIDEO_PREFETCH")
+            .ok()
+            .is_none_or(|v| v.trim() != "0");
         // **8K H.264 产品告警**：判据取容器头（`probe`），不用解码器自报的
         // `MediaInfo.codec`（软解路径历史上把它写死成 "h264"，用它判断会误报）。
         let decode_alert = eight_k_h264_alert(path, &info);
@@ -3903,7 +4083,14 @@ impl Runtime {
             // ③ 该特性**从未在真机上被证明有效**，却会**推迟每一帧的上屏时间**（增加延迟）。
             // ⇒ **未经证实的行为改变不留在出厂配置里**；开关保留，需要时可显式开启做实验。
             lag_frames: 0,
-            queue_size: self.config.performance.frame_queue_size.max(1) as usize,
+            queue_size: if producer_kind == liuguang_media::video::DecoderKind::Vaapi
+                && vaapi_prefetch_enabled
+            {
+                // VA-API 预读线程内部已有独立通道缓冲，玩家队列限制为 <= 2 避免双层深队列叠加常驻 4K 表面。
+                (self.config.performance.frame_queue_size as usize).clamp(1, 2)
+            } else {
+                self.config.performance.frame_queue_size.max(1) as usize
+            },
             fps_limit: {
                 // `video_fps_limit = 0` = 跟随源帧率（不超过输出刷新率）。
                 // 先解析一次模式只为拿刷新率；真正 `set_mode` 在下面，失败会报错。
@@ -10002,6 +10189,7 @@ pub fn run(opts: DaemonOptions) -> Result<(), String> {
     // 最终实际生效的解码元素在建立视频通道时上报（`status.decoder`）。
     let va = liuguang_media::va::probe();
     let va_applied = liuguang_media::va::apply_recommended_driver(va);
+    configure_nvidia_vaapi_memory_limits();
     if va.h264_hardware_available() {
         tracing::info!(
             summary = %va.summary(),
@@ -18118,5 +18306,58 @@ mod tests {
         assert_eq!(rt.preload.bytes(), 0);
         rt.schedule_next_preload("DP-1");
         assert!(rt.channels["DP-1"].preload_target.is_none());
+    }
+
+    #[test]
+    fn pause_unload_delay_scales_with_pause_urgency() {
+        assert_eq!(
+            pause_unload_delay_for(true, false, false, false),
+            Duration::ZERO
+        );
+        assert_eq!(
+            pause_unload_delay_for(false, true, false, false),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            pause_unload_delay_for(false, false, true, false),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            pause_unload_delay_for(false, false, false, true),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            pause_unload_delay_for(false, false, false, false),
+            PAUSE_UNLOAD_DELAY
+        );
+    }
+
+    #[test]
+    fn gpu_memory_pause_unloads_immediately_and_requests_dmabuf_release() {
+        let env = TestEnv::new("gpu-pause-unload");
+        let a = env.png("a.png", 16, 16, [10, 20, 30, 255]);
+        let mp4 = env.media_dir().join("clip.mp4");
+        std::fs::write(&mp4, b"stub-mp4").unwrap();
+        let mut rt = env.runtime(&env.toml("", 3600));
+        ok_json(
+            &mut rt,
+            Method::SetWallpaper,
+            serde_json::json!({ "path": a.display().to_string(), "output": "DP-1" }),
+        );
+        attach_stub_video(&mut rt, "DP-1", true);
+        rt.channels
+            .get_mut("DP-1")
+            .unwrap()
+            .current
+            .as_mut()
+            .unwrap()
+            .media = mp4.clone();
+
+        let t0 = Instant::now();
+        let _ = rt.pause_channels_for_reason(PauseReason::GpuMemory);
+        let wake = rt.step_channel("DP-1", t0);
+        assert_eq!(wake, None, "显存压力暂停应在首个 tick 立即卸载");
+        assert!(rt.channels["DP-1"].video.is_none());
+        assert_eq!(rt.channels["DP-1"].paused_video_media.as_ref(), Some(&mp4));
     }
 }

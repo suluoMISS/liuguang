@@ -43,11 +43,11 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
     zwlr_layer_surface_v1::{Anchor, KeyboardInteractivity},
 };
 
-use super::pool::Pool;
+use super::pool::{PlaceholderBuffer, Pool};
 use super::pressure::{self, Admission, Decision, MAX_FRAMES_IN_FLIGHT};
 use super::state::{
-    DmabufParamsUdata, FractionalUdata, FrameUdata, LayerUdata, OutputEntry, OutputUdata,
-    SurfaceUdata, WlRef, WlState,
+    ActiveSurfaceBuffer, DmabufParamsUdata, FractionalUdata, FrameUdata, LayerUdata, OutputEntry,
+    OutputUdata, SurfaceUdata, WlRef, WlState, should_drop_idle_pool,
 };
 use super::{blit, sys};
 use blit::{DstRect, SrcRect};
@@ -1035,6 +1035,31 @@ impl WaylandBackend {
             entry.note_commit(committed_at);
             entry.needs_repaint = false;
             entry.sequence = entry.sequence.wrapping_add(1);
+            entry.active_buffer = if fast.is_some() {
+                ActiveSurfaceBuffer::FramePool
+            } else {
+                ActiveSurfaceBuffer::MainPool
+            };
+            if entry.pool.as_ref().is_some_and(|p| {
+                should_drop_idle_pool(
+                    entry.active_buffer,
+                    ActiveSurfaceBuffer::MainPool,
+                    p.free_slot_count(),
+                    crate::pool::SLOT_COUNT as usize,
+                )
+            }) {
+                entry.pool = None;
+            }
+            if entry.frame_pool.as_ref().is_some_and(|p| {
+                should_drop_idle_pool(
+                    entry.active_buffer,
+                    ActiveSurfaceBuffer::FramePool,
+                    p.free_slot_count(),
+                    crate::pool::SLOT_COUNT as usize,
+                )
+            }) {
+                entry.frame_pool = None;
+            }
             entry.sequence
         };
         let _ = self.conn.flush();
@@ -1406,6 +1431,7 @@ impl WaylandBackend {
             entry.note_commit(committed_at);
             entry.needs_repaint = false;
             entry.sequence = entry.sequence.wrapping_add(1);
+            entry.active_buffer = ActiveSurfaceBuffer::DmaBuf;
             // DMA-BUF 稳态下合成器已不再持有此前的 CPU 共享内存缓冲时，释放空闲池以收回 memfd 内存。
             if entry
                 .pool
@@ -1815,17 +1841,40 @@ impl DisplayBackend for WaylandBackend {
     }
 
     fn reclaim_idle_buffers(&mut self) {
-        let has_pools = self
-            .wl
-            .borrow()
-            .outputs
-            .values()
-            .any(|e| e.pool.is_some() || e.frame_pool.is_some());
-        if !has_pools || self.ensure_alive().is_err() {
+        let should_pump = {
+            let wl = self.wl.borrow();
+            !wl.dmabuf_buffer_keepalive.is_empty()
+                || !wl.dmabuf_keepalives.is_empty()
+                || wl
+                    .outputs
+                    .values()
+                    .any(|e| e.pool.is_some() || e.frame_pool.is_some())
+        };
+        if !should_pump || self.ensure_alive().is_err() {
             return;
         }
         let mut wl = self.wl.borrow_mut();
         for entry in wl.outputs.values_mut() {
+            if entry.pool.as_ref().is_some_and(|p| {
+                should_drop_idle_pool(
+                    entry.active_buffer,
+                    ActiveSurfaceBuffer::MainPool,
+                    p.free_slot_count(),
+                    crate::pool::SLOT_COUNT as usize,
+                )
+            }) {
+                entry.pool = None;
+            }
+            if entry.frame_pool.as_ref().is_some_and(|p| {
+                should_drop_idle_pool(
+                    entry.active_buffer,
+                    ActiveSurfaceBuffer::FramePool,
+                    p.free_slot_count(),
+                    crate::pool::SLOT_COUNT as usize,
+                )
+            }) {
+                entry.frame_pool = None;
+            }
             if let Some(pool) = entry.pool.as_mut() {
                 pool.reclaim_unused_slots();
             }
@@ -1833,6 +1882,102 @@ impl DisplayBackend for WaylandBackend {
                 frame_pool.reclaim_unused_slots();
             }
         }
+    }
+
+    fn release_dmabuf_surface(&mut self, output: &OutputId) -> bool {
+        if self.ensure_alive().is_err() {
+            return false;
+        }
+        let Ok(global) = self.resolve_global(output) else {
+            return false;
+        };
+        let has_dmabuf = {
+            let wl = self.wl.borrow();
+            wl.dmabuf_buffer_output.values().any(|&g| g == global)
+                || wl
+                    .outputs
+                    .get(&global)
+                    .is_some_and(|e| e.active_buffer == ActiveSurfaceBuffer::DmaBuf)
+        };
+        if !has_dmabuf {
+            return false;
+        }
+        let committed = {
+            let qh = self.qh.clone();
+            let mut wl = self.wl.borrow_mut();
+            let Some(shm) = wl.shm.clone() else {
+                return false;
+            };
+            let Some(entry) = wl.entry_mut(global) else {
+                return false;
+            };
+            let Some(surface) = entry.surface.clone().filter(Proxy::is_alive) else {
+                return false;
+            };
+            let cfg = entry.cfg.unwrap_or((1, 1));
+            if entry.placeholder.is_none() {
+                match PlaceholderBuffer::new(&shm, &qh, global) {
+                    Ok(buf) => entry.placeholder = Some(buf),
+                    Err(error) => {
+                        tracing::debug!(output = %output, %error, "创建 1x1 占位缓冲失败");
+                        return false;
+                    }
+                }
+            }
+            if let Some(viewport) = entry.viewport.as_ref().filter(|v| v.is_alive()) {
+                viewport.set_source(-1.0, -1.0, -1.0, -1.0);
+                if cfg.0 > 0 && cfg.1 > 0 {
+                    viewport.set_destination(
+                        i32::try_from(cfg.0).unwrap_or(i32::MAX),
+                        i32::try_from(cfg.1).unwrap_or(i32::MAX),
+                    );
+                }
+            }
+            if surface.version() >= 3 {
+                // 协议要求缓冲尺寸能整除 buffer_scale；1×1 必须配 scale=1。
+                surface.set_buffer_scale(1);
+            }
+            let Some(placeholder) = entry.placeholder.as_ref() else {
+                return false;
+            };
+            surface.attach(Some(placeholder.buffer()), 0, 0);
+            if surface.version() >= 4 {
+                surface.damage_buffer(0, 0, 1, 1);
+            } else {
+                surface.damage(
+                    0,
+                    0,
+                    i32::try_from(cfg.0.max(1)).unwrap_or(i32::MAX),
+                    i32::try_from(cfg.1.max(1)).unwrap_or(i32::MAX),
+                );
+            }
+            surface.commit();
+            entry.active_buffer = ActiveSurfaceBuffer::Placeholder;
+            entry.needs_repaint = true;
+            if entry
+                .pool
+                .as_ref()
+                .is_some_and(|p| p.free_slot_count() == crate::pool::SLOT_COUNT as usize)
+            {
+                entry.pool = None;
+            }
+            if entry
+                .frame_pool
+                .as_ref()
+                .is_some_and(|p| p.free_slot_count() == crate::pool::SLOT_COUNT as usize)
+            {
+                entry.frame_pool = None;
+            }
+            true
+        };
+        if !committed {
+            return false;
+        }
+        let _ = self.conn.flush();
+        let _ = self.wait_for(Instant::now() + Duration::from_millis(150), |wl| {
+            !wl.dmabuf_buffer_output.values().any(|&g| g == global)
+        });
+        true
     }
 }
 

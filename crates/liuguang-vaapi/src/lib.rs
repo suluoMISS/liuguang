@@ -136,6 +136,24 @@ fn probe_cache() -> &'static Mutex<HashMap<PathBuf, ProbeEntry>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn probe_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// 将指定节点标记为已验证可用（共享设备创建成功后调用，避免再多开一次 VaDevice）。
+pub(crate) fn record_probe_ok(node: &std::path::Path) {
+    if let Ok(mut cache) = probe_cache().lock() {
+        cache.insert(
+            node.to_path_buf(),
+            ProbeEntry {
+                ok: true,
+                at: Instant::now(),
+            },
+        );
+    }
+}
+
 /// 缓存里的结论现在还算不算数。
 fn probe_entry_is_fresh(entry: &ProbeEntry, now: Instant) -> bool {
     entry.ok || now.saturating_duration_since(entry.at) < PROBE_FAILURE_TTL
@@ -156,7 +174,23 @@ pub fn probe_node_cached(node: &std::path::Path) -> bool {
     {
         return entry.ok;
     }
-    // 探测本身要在锁外做：`vaInitialize` 慢，持锁会挡住其它节点的查询。
+    if decoder::has_shared_device(node) {
+        record_probe_ok(node);
+        return true;
+    }
+    // 串行化同一时刻跨线程的硬件探测，避免启动恢复与预热同时触发多次 vaInitialize。
+    let _guard = probe_lock().lock();
+    let now = Instant::now();
+    if let Ok(cache) = probe_cache().lock()
+        && let Some(entry) = cache.get(node)
+        && probe_entry_is_fresh(entry, now)
+    {
+        return entry.ok;
+    }
+    if decoder::has_shared_device(node) {
+        record_probe_ok(node);
+        return true;
+    }
     let ok = probe_node(node);
     if let Ok(mut cache) = probe_cache().lock() {
         cache.insert(
@@ -177,14 +211,11 @@ pub fn forget_probe_cache_for(node: &std::path::Path) {
     }
 }
 
-/// 预热一个渲染节点：能力探测 + 共享设备上下文都提前建好。
-///
-/// 两笔成本都是真机首次切换要付的钱（`vaInitialize` 190–350ms、
-/// `av_hwdevice_ctx_create` 220–400ms）；放在启动后台线程里付掉，
-/// 用户第一次切到视频壁纸就不用等。返回是否预热成功。
+/// 预热一个渲染节点：直接构建共享 `AVHWDeviceContext` 并顺带写好探测缓存，
+/// 避免额外执行一次无谓的 `VaDevice::open` + `vaTerminate`。
 #[must_use]
 pub fn warm_device(node: &std::path::Path) -> bool {
-    probe_node_cached(node) && warm_shared_device(node)
+    warm_shared_device(node)
 }
 
 /// 丢掉全部探测缓存（系统休眠恢复、整块 GPU 掉线后调用）。

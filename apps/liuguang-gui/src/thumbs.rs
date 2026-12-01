@@ -95,10 +95,10 @@ fn decode_png(key: &str, png: &[u8]) -> Option<Thumb> {
     if width <= 0 || height <= 0 {
         return None;
     }
-    let rgba = pixbuf.read_pixel_bytes().to_vec();
+    let pixel_bytes = pixbuf.read_pixel_bytes();
     let channels = usize::try_from(pixbuf.n_channels()).ok()?;
     let rowstride = usize::try_from(pixbuf.rowstride()).ok()?;
-    let rgba8 = rgba_to_rgba8(&rgba, channels, rowstride, width, height)?;
+    let rgba8 = rgba_to_rgba8(&pixel_bytes, channels, rowstride, width, height)?;
     let accent = extract_accent_color(&rgba8);
     Some(Thumb {
         key: key.to_owned(),
