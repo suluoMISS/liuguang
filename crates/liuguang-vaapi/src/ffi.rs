@@ -383,8 +383,14 @@ pub const fn parse_i32_const(raw: &str) -> i32 {
 pub const AV_PIX_FMT_VAAPI: c_int = parse_i32_const(env!("AV_PIX_FMT_VAAPI"));
 /// `AV_HWDEVICE_TYPE_VAAPI` 的枚举值。
 pub const AV_HWDEVICE_TYPE_VAAPI: c_int = parse_i32_const(env!("AV_HWDEVICE_TYPE_VAAPI"));
+/// `AV_PIX_FMT_VULKAN` 的枚举值（构建期从系统头文件读取）。
+pub const AV_PIX_FMT_VULKAN: c_int = parse_i32_const(env!("AV_PIX_FMT_VULKAN"));
+/// `AV_HWDEVICE_TYPE_VULKAN` 的枚举值。
+pub const AV_HWDEVICE_TYPE_VULKAN: c_int = parse_i32_const(env!("AV_HWDEVICE_TYPE_VULKAN"));
+/// `AV_PIX_FMT_NV12` 的枚举值。
+pub const AV_PIX_FMT_NV12: c_int = parse_i32_const(env!("AV_PIX_FMT_NV12"));
 /// `AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX`：解码器接受外部 `AVBufferRef` 设备上下文
-/// （我们就是靠这个把 VA-API 设备塞进解码器）。
+/// （我们就是靠这个把 VA-API / Vulkan 设备塞进解码器）。
 pub const AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX: c_int =
     parse_i32_const(env!("AVCODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX"));
 /// `AV_PIX_FMT_P010LE`（10bit 4:2:0，HEVC/AV1 10bit 的常见输出格式）。
@@ -395,6 +401,8 @@ pub const AV_PIX_FMT_YUV420P10LE: c_int = parse_i32_const(env!("AV_PIX_FMT_YUV42
 pub const AV_CODEC_ID_H264: c_int = parse_i32_const(env!("AV_CODEC_ID_H264"));
 /// 编码 id：HEVC。
 pub const AV_CODEC_ID_HEVC: c_int = parse_i32_const(env!("AV_CODEC_ID_HEVC"));
+/// 编码 id：VP9。
+pub const AV_CODEC_ID_VP9: c_int = parse_i32_const(env!("AV_CODEC_ID_VP9"));
 /// 编码 id：AV1。
 pub const AV_CODEC_ID_AV1: c_int = parse_i32_const(env!("AV_CODEC_ID_AV1"));
 
@@ -408,6 +416,7 @@ pub fn codec_id_name(id: c_int) -> &'static str {
     match id {
         AV_CODEC_ID_H264 => "h264",
         AV_CODEC_ID_HEVC => "hevc",
+        AV_CODEC_ID_VP9 => "vp9",
         AV_CODEC_ID_AV1 => "av1",
         _ => "other",
     }
@@ -504,11 +513,42 @@ pub unsafe fn codecpar_pix_fmt(parameters: *const AvCodecParameters) -> c_int {
     }
 }
 
+/// `AV_PIX_FMT_VULKAN` / `AVVulkan*` 相关探测偏移。
+pub mod vk_offsets {
+    use super::parse_usize_const;
+    pub const AVFRAME_HW_FRAMES_CTX: usize = probed!("AVFRAME_HW_FRAMES_CTX");
+    pub const AVHWFRAMES_CTX_HWCTX: usize = probed!("AVHWFRAMES_CTX_HWCTX");
+    pub const AVHWFRAMES_CTX_SW_FORMAT: usize = probed!("AVHWFRAMES_CTX_SW_FORMAT");
+    pub const DEV_GET_PROC_ADDR: usize = probed!("AVVK_DEV_GET_PROC_ADDR");
+    pub const DEV_INST: usize = probed!("AVVK_DEV_INST");
+    pub const DEV_PHYS_DEV: usize = probed!("AVVK_DEV_PHYS_DEV");
+    pub const DEV_ACT_DEV: usize = probed!("AVVK_DEV_ACT_DEV");
+    pub const DEV_HAS_SYNC_QUEUES: bool = probed!("AVVK_HAS_SYNC_QUEUES") != 0;
+    pub const DEV_LOCK_QUEUE: usize = probed!("AVVK_DEV_LOCK_QUEUE");
+    pub const DEV_UNLOCK_QUEUE: usize = probed!("AVVK_DEV_UNLOCK_QUEUE");
+    pub const DEV_QF: usize = probed!("AVVK_DEV_QF");
+    pub const DEV_NB_QF: usize = probed!("AVVK_DEV_NB_QF");
+    pub const DEV_QUEUE_FLAGS: usize = probed!("AVVK_DEV_QUEUE_FLAGS");
+    pub const QF_SIZE: usize = probed!("AVVK_QF_SIZE");
+    pub const QF_IDX: usize = probed!("AVVK_QF_IDX");
+    pub const QF_NUM: usize = probed!("AVVK_QF_NUM");
+    pub const QF_FLAGS: usize = probed!("AVVK_QF_FLAGS");
+    pub const FRAMES_LOCK_FRAME: usize = probed!("AVVK_FRAMES_LOCK_FRAME");
+    pub const FRAMES_UNLOCK_FRAME: usize = probed!("AVVK_FRAMES_UNLOCK_FRAME");
+    pub const FRAME_IMG: usize = probed!("AVVK_FRAME_IMG");
+    pub const FRAME_ACCESS: usize = probed!("AVVK_FRAME_ACCESS");
+    pub const FRAME_LAYOUT: usize = probed!("AVVK_FRAME_LAYOUT");
+    pub const FRAME_SEM: usize = probed!("AVVK_FRAME_SEM");
+    pub const FRAME_SEM_VALUE: usize = probed!("AVVK_FRAME_SEM_VALUE");
+}
+
 /// 像素格式名（只认我们真正会区分的那几个；其余给出 `fmt:<n>`，不猜）。
 #[must_use]
 pub fn pix_fmt_name(fmt: c_int) -> String {
     match fmt {
         AV_PIX_FMT_VAAPI => "vaapi".into(),
+        AV_PIX_FMT_VULKAN => "vulkan".into(),
+        AV_PIX_FMT_NV12 => "nv12".into(),
         AV_PIX_FMT_P010LE => "p010le".into(),
         AV_PIX_FMT_YUV420P10LE => "yuv420p10le".into(),
         other => format!("fmt:{other}"),
@@ -633,6 +673,8 @@ unsafe extern "C" {
     // libavutil
     /// 分配帧。
     pub unsafe fn av_frame_alloc() -> *mut AvFrame;
+    /// 清空帧引用计数。
+    pub unsafe fn av_frame_unref(frame: *mut AvFrame);
     /// 释放帧。
     pub unsafe fn av_frame_free(frame: *mut *mut AvFrame);
     /// 通过设备字符串创建 HW 设备。
@@ -721,7 +763,7 @@ pub unsafe fn codec_name_of(codec: *const AvCodec) -> Option<String> {
 ///
 /// `codec` 必须是有效的 `AVCodec`。
 #[must_use]
-pub unsafe fn codec_supports_vaapi_hw(codec: *const AvCodec) -> bool {
+pub unsafe fn codec_supports_hw_pix_fmt(codec: *const AvCodec, target_pix_fmt: c_int) -> bool {
     let mut index: c_int = 0;
     loop {
         // SAFETY: 由调用方保证 codec 有效；index 单调递增，直到 ffmpeg 返回空指针。
@@ -731,10 +773,27 @@ pub unsafe fn codec_supports_vaapi_hw(codec: *const AvCodec) -> bool {
         }
         // SAFETY: config 非空，指向 ffmpeg 的静态配置表项。
         let (pix_fmt, methods) = unsafe { ((*config).pix_fmt, (*config).methods) };
-        if pix_fmt == AV_PIX_FMT_VAAPI && (methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 {
+        if pix_fmt == target_pix_fmt && (methods & AV_CODEC_HW_CONFIG_METHOD_HW_DEVICE_CTX) != 0 {
             return true;
         }
         index += 1;
+    }
+}
+
+/// 读出 `AVFrame::hw_frames_ctx`。
+///
+/// # Safety
+///
+/// `frame` 必须指向有效的 `AVFrame`。
+#[must_use]
+pub unsafe fn frame_hw_frames_ctx(frame: *const AvFrame) -> *mut AvBufferRef {
+    // SAFETY: 偏移来自构建期 `offsetof(AVFrame, hw_frames_ctx)`。
+    unsafe {
+        std::ptr::read_unaligned(
+            (frame.cast::<u8>())
+                .add(vk_offsets::AVFRAME_HW_FRAMES_CTX)
+                .cast::<*mut AvBufferRef>(),
+        )
     }
 }
 

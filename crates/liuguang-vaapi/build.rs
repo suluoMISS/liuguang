@@ -15,6 +15,54 @@ use std::process::Command;
 const PKG_MODULES: [&str; 4] = ["libva", "libavformat", "libavcodec", "libavutil"];
 const LINK_LIBS: [&str; 6] = ["va", "va-drm", "drm", "avformat", "avcodec", "avutil"];
 
+/// 仅用于编译期探测 `<libavutil/hwcontext_vulkan.h>` 偏移的最小 Vulkan 桩头。
+const VK_STUB_HEADER: &str = r#"
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+
+typedef uint32_t VkBool32;
+typedef uint32_t VkFlags;
+typedef uint64_t VkFlags64;
+typedef uint32_t VkStructureType;
+typedef int32_t VkFormat;
+
+#define VK_DEFINE_HANDLE(obj) typedef struct obj##_T* obj;
+#define VK_DEFINE_NON_DISPATCHABLE_HANDLE(obj) typedef struct obj##_T* obj;
+
+VK_DEFINE_HANDLE(VkInstance)
+VK_DEFINE_HANDLE(VkPhysicalDevice)
+VK_DEFINE_HANDLE(VkDevice)
+VK_DEFINE_HANDLE(VkQueue)
+VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkImage)
+VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkDeviceMemory)
+VK_DEFINE_NON_DISPATCHABLE_HANDLE(VkSemaphore)
+
+typedef struct VkAllocationCallbacks VkAllocationCallbacks;
+typedef void (*PFN_vkVoidFunction)(void);
+typedef PFN_vkVoidFunction (*PFN_vkGetInstanceProcAddr)(VkInstance instance, const char *pName);
+
+typedef struct VkPhysicalDeviceFeatures {
+    VkBool32 features[55];
+} VkPhysicalDeviceFeatures;
+
+typedef struct VkPhysicalDeviceFeatures2 {
+    VkStructureType sType;
+    void *pNext;
+    VkPhysicalDeviceFeatures features;
+} VkPhysicalDeviceFeatures2;
+
+typedef uint32_t VkQueueFlagBits;
+typedef uint32_t VkVideoCodecOperationFlagBitsKHR;
+typedef VkFlags VkDeviceQueueCreateFlags;
+typedef uint32_t VkImageTiling;
+typedef uint32_t VkImageUsageFlagBits;
+typedef VkFlags VkImageCreateFlags;
+typedef uint32_t VkMemoryPropertyFlagBits;
+typedef VkFlags64 VkAccessFlagBits2;
+typedef uint32_t VkImageLayout;
+"#;
+
 /// 探测程序：打印 `<name>=<offset>`，一行一个。
 const PROBE_SOURCE: &str = r#"
 #include <stddef.h>
@@ -25,6 +73,7 @@ const PROBE_SOURCE: &str = r#"
 #include <libavutil/frame.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vaapi.h>
+#include <libavutil/hwcontext_vulkan.h>
 
 int main(void) {
     printf("avcodec_ctx_hw_device_ctx=%zu\n", offsetof(AVCodecContext, hw_device_ctx));
@@ -35,12 +84,11 @@ int main(void) {
     printf("avframe_height=%zu\n", offsetof(AVFrame, height));
     printf("avframe_format=%zu\n", offsetof(AVFrame, format));
     printf("avframe_pts=%zu\n", offsetof(AVFrame, pts));
+    printf("avframe_hw_frames_ctx=%zu\n", offsetof(AVFrame, hw_frames_ctx));
     printf("avformat_ctx_nb_streams=%zu\n", offsetof(AVFormatContext, nb_streams));
     printf("avformat_ctx_streams=%zu\n", offsetof(AVFormatContext, streams));
     printf("avstream_codecpar=%zu\n", offsetof(AVStream, codecpar));
     printf("avstream_time_base=%zu\n", offsetof(AVStream, time_base));
-    printf("avstream_avg_frame_rate=%zu\n", offsetof(AVStream, avg_frame_rate));
-    printf("avstream_r_frame_rate=%zu\n", offsetof(AVStream, r_frame_rate));
     printf("avstream_avg_frame_rate=%zu\n", offsetof(AVStream, avg_frame_rate));
     printf("avstream_r_frame_rate=%zu\n", offsetof(AVStream, r_frame_rate));
     printf("avpacket_stream_index=%zu\n", offsetof(AVPacket, stream_index));
@@ -51,9 +99,45 @@ int main(void) {
     printf("avcodecpar_format=%zu\n", offsetof(AVCodecParameters, format));
     printf("avbuffer_ref_data=%zu\n", offsetof(AVBufferRef, data));
     printf("avhwdevice_ctx_hwctx=%zu\n", offsetof(AVHWDeviceContext, hwctx));
+    printf("avhwframes_ctx_hwctx=%zu\n", offsetof(AVHWFramesContext, hwctx));
+    printf("avhwframes_ctx_sw_format=%zu\n", offsetof(AVHWFramesContext, sw_format));
     printf("avvaapi_device_ctx_display=%zu\n", offsetof(AVVAAPIDeviceContext, display));
     printf("av_pix_fmt_vaapi=%d\n", (int)AV_PIX_FMT_VAAPI);
     printf("av_hwdevice_type_vaapi=%d\n", (int)AV_HWDEVICE_TYPE_VAAPI);
+    printf("av_pix_fmt_vulkan=%d\n", (int)AV_PIX_FMT_VULKAN);
+    printf("av_hwdevice_type_vulkan=%d\n", (int)AV_HWDEVICE_TYPE_VULKAN);
+    printf("av_pix_fmt_nv12=%d\n", (int)AV_PIX_FMT_NV12);
+    /* Vulkan 设备 / 帧 / 上下文偏移 */
+    printf("avvk_dev_get_proc_addr=%zu\n", offsetof(AVVulkanDeviceContext, get_proc_addr));
+    printf("avvk_dev_inst=%zu\n", offsetof(AVVulkanDeviceContext, inst));
+    printf("avvk_dev_phys_dev=%zu\n", offsetof(AVVulkanDeviceContext, phys_dev));
+    printf("avvk_dev_act_dev=%zu\n", offsetof(AVVulkanDeviceContext, act_dev));
+#if defined(FF_API_VULKAN_SYNC_QUEUES) && FF_API_VULKAN_SYNC_QUEUES
+    printf("avvk_has_sync_queues=1\n");
+    printf("avvk_dev_lock_queue=%zu\n", offsetof(AVVulkanDeviceContext, lock_queue));
+    printf("avvk_dev_unlock_queue=%zu\n", offsetof(AVVulkanDeviceContext, unlock_queue));
+#else
+    printf("avvk_has_sync_queues=0\n");
+    printf("avvk_dev_lock_queue=0\n");
+    printf("avvk_dev_unlock_queue=0\n");
+#endif
+    printf("avvk_dev_qf=%zu\n", offsetof(AVVulkanDeviceContext, qf));
+    printf("avvk_dev_nb_qf=%zu\n", offsetof(AVVulkanDeviceContext, nb_qf));
+    printf("avvk_dev_queue_flags=%zu\n", offsetof(AVVulkanDeviceContext, queue_flags));
+    printf("avvk_qf_size=%zu\n", sizeof(AVVulkanDeviceQueueFamily));
+    printf("avvk_qf_idx=%zu\n", offsetof(AVVulkanDeviceQueueFamily, idx));
+    printf("avvk_qf_num=%zu\n", offsetof(AVVulkanDeviceQueueFamily, num));
+    printf("avvk_qf_flags=%zu\n", offsetof(AVVulkanDeviceQueueFamily, flags));
+    printf("avvk_qf_video_caps=%zu\n", offsetof(AVVulkanDeviceQueueFamily, video_caps));
+    printf("avvk_frames_lock_frame=%zu\n", offsetof(AVVulkanFramesContext, lock_frame));
+    printf("avvk_frames_unlock_frame=%zu\n", offsetof(AVVulkanFramesContext, unlock_frame));
+    printf("avvk_frame_img=%zu\n", offsetof(AVVkFrame, img));
+    printf("avvk_frame_tiling=%zu\n", offsetof(AVVkFrame, tiling));
+    printf("avvk_frame_access=%zu\n", offsetof(AVVkFrame, access));
+    printf("avvk_frame_layout=%zu\n", offsetof(AVVkFrame, layout));
+    printf("avvk_frame_sem=%zu\n", offsetof(AVVkFrame, sem));
+    printf("avvk_frame_sem_value=%zu\n", offsetof(AVVkFrame, sem_value));
+    printf("avvk_frame_queue_family=%zu\n", offsetof(AVVkFrame, queue_family));
     /* 解码器选择（AV1 默认解码器 libdav1d 没有硬件配置，必须按 hw_config 重挑）。 */
     printf("avcodec_hwconfig_pix_fmt=%zu\n", offsetof(AVCodecHWConfig, pix_fmt));
     printf("avcodec_hwconfig_methods=%zu\n", offsetof(AVCodecHWConfig, methods));
@@ -68,6 +152,7 @@ int main(void) {
     /* 编码 id 不手抄枚举值：按头文件读。 */
     printf("av_codec_id_h264=%d\n", (int)AV_CODEC_ID_H264);
     printf("av_codec_id_hevc=%d\n", (int)AV_CODEC_ID_HEVC);
+    printf("av_codec_id_vp9=%d\n", (int)AV_CODEC_ID_VP9);
     printf("av_codec_id_av1=%d\n", (int)AV_CODEC_ID_AV1);
     return 0;
 }
@@ -101,6 +186,12 @@ fn main() {
     // 把探测程序写到 OUT_DIR 再编译执行；用 pkg-config 给出的 cflags 保证头文件路径一致。
     let out_dir = std::env::var("OUT_DIR").unwrap_or_else(|e| fail(&format!("缺少 OUT_DIR：{e}")));
     let out = std::path::Path::new(&out_dir);
+    let vk_stub_root = out.join("vk_stub");
+    let vk_stub_dir = vk_stub_root.join("vulkan");
+    std::fs::create_dir_all(&vk_stub_dir)
+        .unwrap_or_else(|e| fail(&format!("创建 vk_stub 目录失败：{e}")));
+    std::fs::write(vk_stub_dir.join("vulkan.h"), VK_STUB_HEADER)
+        .unwrap_or_else(|e| fail(&format!("写入 vulkan.h 桩头失败：{e}")));
     let src = out.join("layout_probe.c");
     let exe = out.join("layout_probe");
     std::fs::write(&src, PROBE_SOURCE).unwrap_or_else(|e| fail(&format!("写入探测程序失败：{e}")));
@@ -117,6 +208,8 @@ fn main() {
     for flag in cflags.split_whitespace() {
         cc.arg(flag);
     }
+    // 放到系统头文件之后（-idirafter）：若系统装了 vulkan-headers 则用系统的，未装则回退到桩头。
+    cc.arg("-idirafter").arg(&vk_stub_root);
     let compiled = cc.status().unwrap_or_else(|e| {
         fail(&format!(
             "无法调用 C 编译器（CC={:?}）：{e}",
@@ -163,6 +256,14 @@ fn main() {
         "AVVAAPI_DEVICE_CTX_DISPLAY",
         "AV_PIX_FMT_VAAPI",
         "AV_HWDEVICE_TYPE_VAAPI",
+        "AV_PIX_FMT_VULKAN",
+        "AV_HWDEVICE_TYPE_VULKAN",
+        "AV_PIX_FMT_NV12",
+        "AVFRAME_HW_FRAMES_CTX",
+        "AVHWFRAMES_CTX_HWCTX",
+        "AVHWFRAMES_CTX_SW_FORMAT",
+        "AVVK_DEV_ACT_DEV",
+        "AVVK_FRAME_IMG",
     ] {
         if !seen.iter().any(|name| name == required) {
             fail(&format!("布局探测没有产出 {required}"));

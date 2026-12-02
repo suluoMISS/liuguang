@@ -31,11 +31,14 @@ use std::time::Duration;
 
 use liuguang_core::transform::RenderTransform;
 use liuguang_core::types::{
-    CpuFrame, DisplayFrame, FrameKeepalive, MediaInfo, MediaKind, PixelFormat,
+    CpuFrame, DisplayFrame, DmaBufFrame, FrameKeepalive, MediaInfo, MediaKind, PixelFormat,
 };
 use liuguang_media::video::{DecoderKind, DmabufState, FrameProducer, VideoPoll};
 
-use crate::{DecodedSurface, RgbConverter, StreamInfo, VaapiDecoder, VaapiError, export};
+use crate::{
+    DecodedSurface, RgbConverter, StreamInfo, VaapiDecoder, VaapiError, VulkanDecoder, VulkanStep,
+    export,
+};
 
 /// 未归还的表面超过这个数量就暂停解码（背压）。
 ///
@@ -181,11 +184,16 @@ fn frame_below_horizon(pts: Duration, horizon_us: u64) -> bool {
     pts_us < horizon_us
 }
 
+enum DecodeBackend {
+    Vulkan(Box<VulkanDecoder>),
+    Vaapi(VaapiDecoder),
+}
+
 /// 同步解码链：解一帧 → 导出 dma-buf →（可选）GPU 转成 XRGB8888。
 ///
 /// 没有线程概念：既被生产者直接调用（回退路径），也被预读线程独占调用。
 struct SyncPipeline {
-    decoder: VaapiDecoder,
+    backend: DecodeBackend,
     /// `Some` 时每帧先经 GPU 转成 XRGB8888 再交出去（[`VaapiProducer::open_rgb`]）。
     converter: Option<RgbConverter>,
     /// 要建 RGB 转换器时用的渲染节点；`None` = 不做转换（纯 DMA-BUF 直通）。
@@ -206,7 +214,7 @@ struct SyncPipeline {
     render_transform: RenderTransform,
     /// 导出帧计数（与生产者共享：预读线程会继续加）。
     exported: Arc<AtomicU64>,
-    /// 未归还的解码表面数（非 RGB 路径的背压来源）。
+    /// 未归还的解码表面/导出槽数（非 RGB 路径的背压来源）。
     surface_inflight: Arc<AtomicUsize>,
     /// 丢弃水位（媒体时间，微秒；`u64::MAX` = 未设置）。
     ///
@@ -218,6 +226,63 @@ struct SyncPipeline {
 }
 
 impl SyncPipeline {
+    /// 将 NV12 DMA-BUF 经 `RgbConverter` 转成 XRGB8888，并在首帧打日志。
+    fn convert_nv12_to_rgb(
+        &mut self,
+        pts: Duration,
+        nv12: &DmaBufFrame,
+        capture: bool,
+    ) -> Result<StepOutcome, VaapiError> {
+        let Some(converter) = self.converter.as_mut() else {
+            return Err(VaapiError::Unsupported("RGB 转换器未就绪".to_string()));
+        };
+        let rgb = match converter.convert(nv12) {
+            Ok(frame) => frame,
+            Err(VaapiError::Busy) => {
+                // 正常不会走到：上面已经确认有空闲槽位，而槽位只减不增。
+                // 真撞上了就把这帧丢掉让调用方重试，不要死等。
+                tracing::warn!(
+                    inflight = converter.inflight(),
+                    "RGB 转换缓冲刚好被占满，丢弃本帧"
+                );
+                return Ok(StepOutcome::Throttled);
+            }
+            Err(error) => return Err(error),
+        };
+        let converted = converter.converted();
+        // 回读必须在下一帧画进同一个槽位之前做；`convert` 里的 glFinish 已经
+        // 保证像素就绪，这里读的是刚画好的那一帧。
+        let captured = if capture {
+            converter
+                .readback_last_xrgb()
+                .ok()
+                .map(|(width, height, rgba)| Capture {
+                    width,
+                    height,
+                    rgba,
+                })
+        } else {
+            None
+        };
+        let exported_total = self.exported.fetch_add(1, Ordering::Relaxed) + 1;
+        if exported_total == 1 {
+            tracing::info!(
+                fourcc = format!("0x{:08X}", rgb.fourcc),
+                modifier = format!("0x{:016X}", rgb.modifier),
+                stride = rgb.stride,
+                width = rgb.width,
+                height = rgb.height,
+                converted,
+                "首个 RGB 转换帧已导出（NV12 → XRGB8888）"
+            );
+        }
+        Ok(StepOutcome::Frame(Produced {
+            pts,
+            frame: DisplayFrame::DmaBuf(rgb),
+            capture: captured,
+        }))
+    }
+
     /// 尝试推进一帧。
     ///
     /// **会阻塞**在解码/导出/转换上（毫秒级）；预读线程里调用它没问题，
@@ -238,118 +303,145 @@ impl SyncPipeline {
                 return Ok(StepOutcome::Throttled);
             }
         } else if self.rgb_node.is_none() {
-            // 纯 DMA-BUF 直通：按解码表面占用做背压。RGB 路径此时转换器还没建
+            // 纯 DMA-BUF 直通：按解码表面/导出槽占用做背压。RGB 路径此时转换器还没建
             // （等第一帧的分配尺寸），槽位压力由建好之后的那个分支接管。
             let inflight = self.surface_inflight.load(Ordering::Relaxed);
-            if inflight >= MAX_INFLIGHT {
+            let limit = match &self.backend {
+                DecodeBackend::Vulkan(vk) => vk.max_slots(),
+                DecodeBackend::Vaapi(_) => MAX_INFLIGHT,
+            };
+            if inflight >= limit {
                 // 背压：合成器还没归还前面的缓冲。继续解码只会挤占表面池。
-                tracing::trace!(inflight, exported = exported_so_far, "表面未归还，暂缓解码");
+                tracing::trace!(
+                    inflight,
+                    limit,
+                    exported = exported_so_far,
+                    "表面未归还，暂缓解码"
+                );
                 return Ok(StepOutcome::Throttled);
             }
         }
-        let Some(surface) = self.decoder.next_surface()? else {
-            tracing::debug!(exported = exported_so_far, "解码器已到流末尾");
-            return Ok(StepOutcome::EndOfSegment);
-        };
-        let pts = surface.pts;
-        // 源侧跳帧：水位之下的帧注定不会被呈现，连导出/转换都不做（4K120 源
-        // 配 60fps 门控时省掉一半 GPU 转换与 glFinish）。
-        if frame_below_horizon(pts, self.drop_horizon.load(Ordering::Relaxed)) {
-            self.skipped.fetch_add(1, Ordering::Relaxed);
-            drop(surface);
-            return Ok(StepOutcome::Skipped);
-        }
-        let exported_surface =
-            export::export_surface(self.decoder.display(), surface.surface_id())?;
-        self.ensure_converter(exported_surface.width, exported_surface.height)?;
-        if let Some(converter) = self.converter.as_mut() {
-            // 转换路径：NV12 只作为采样源，表面不需要吊在 keepalive 里。
-            let nv12 = exported_surface.into_frame(None)?;
-            let rgb = match converter.convert(&nv12) {
-                Ok(frame) => frame,
-                Err(VaapiError::Busy) => {
-                    // 正常不会走到：上面已经确认有空闲槽位，而槽位只减不增。
-                    // 真撞上了就把这帧丢掉让调用方重试，不要死等。
-                    tracing::warn!(
-                        inflight = converter.inflight(),
-                        "RGB 转换缓冲刚好被占满，丢弃本帧"
-                    );
-                    return Ok(StepOutcome::Throttled);
+        let horizon_us = self.drop_horizon.load(Ordering::Relaxed);
+        match &mut self.backend {
+            DecodeBackend::Vulkan(vk) => {
+                let drop_before =
+                    (horizon_us != u64::MAX).then(|| Duration::from_micros(horizon_us));
+                let step = match vk.next_frame_with_horizon(drop_before) {
+                    Ok(step) => step,
+                    Err(VaapiError::Busy) => {
+                        tracing::trace!(
+                            inflight = vk.inflight(),
+                            exported = exported_so_far,
+                            "Vulkan 导出槽位已满，暂缓解码"
+                        );
+                        return Ok(StepOutcome::Throttled);
+                    }
+                    Err(error) => return Err(error),
+                };
+                match step {
+                    VulkanStep::Ended => {
+                        tracing::debug!(exported = exported_so_far, "Vulkan 解码器已到流末尾");
+                        Ok(StepOutcome::EndOfSegment)
+                    }
+                    VulkanStep::Skipped => {
+                        self.skipped.fetch_add(1, Ordering::Relaxed);
+                        Ok(StepOutcome::Skipped)
+                    }
+                    VulkanStep::Frame { pts, mut frame } => {
+                        let (w, h) = (frame.width, frame.height);
+                        self.ensure_converter(w, h)?;
+                        if self.converter.is_some() {
+                            let outcome = self.convert_nv12_to_rgb(pts, &frame, capture)?;
+                            // `convert` 里的 glFinish 已保证采样完成，立即归还导出槽位。
+                            drop(frame);
+                            return Ok(outcome);
+                        }
+                        if self.visible.0 > 0 && self.visible.1 > 0 {
+                            frame.width = frame.width.min(self.visible.0);
+                            frame.height = frame.height.min(self.visible.1);
+                        }
+                        let exported_total = self.exported.fetch_add(1, Ordering::Relaxed) + 1;
+                        if exported_total == 1 {
+                            tracing::info!(
+                                fourcc = format!("0x{:08X}", frame.fourcc),
+                                modifier = format!("0x{:016X}", frame.modifier),
+                                objects = frame.object_count(),
+                                width = frame.width,
+                                height = frame.height,
+                                "首个 Vulkan DMA-BUF 帧已导出"
+                            );
+                        }
+                        Ok(StepOutcome::Frame(Produced {
+                            pts,
+                            frame: DisplayFrame::DmaBuf(frame),
+                            capture: None,
+                        }))
+                    }
                 }
-                Err(error) => return Err(error),
-            };
-            let converted = converter.converted();
-            // 回读必须在下一帧画进同一个槽位之前做；`convert` 里的 glFinish 已经
-            // 保证像素就绪，这里读的是刚画好的那一帧。
-            let captured = if capture {
-                converter
-                    .readback_last_xrgb()
-                    .ok()
-                    .map(|(width, height, rgba)| Capture {
-                        width,
-                        height,
-                        rgba,
-                    })
-            } else {
-                None
-            };
-            // `convert` 里的 glFinish 已经保证采样完成，解码表面现在就能还给 NVDEC。
-            drop(nv12);
-            drop(surface);
-            let exported_total = self.exported.fetch_add(1, Ordering::Relaxed) + 1;
-            if exported_total == 1 {
-                tracing::info!(
-                    fourcc = format!("0x{:08X}", rgb.fourcc),
-                    modifier = format!("0x{:016X}", rgb.modifier),
-                    stride = rgb.stride,
-                    width = rgb.width,
-                    height = rgb.height,
-                    converted,
-                    "首个 RGB 转换帧已导出（NV12 → XRGB8888）"
-                );
             }
-            return Ok(StepOutcome::Frame(Produced {
-                pts,
-                frame: DisplayFrame::DmaBuf(rgb),
-                capture: captured,
-            }));
+            DecodeBackend::Vaapi(decoder) => {
+                let Some(surface) = decoder.next_surface()? else {
+                    tracing::debug!(exported = exported_so_far, "解码器已到流末尾");
+                    return Ok(StepOutcome::EndOfSegment);
+                };
+                let pts = surface.pts;
+                // 源侧跳帧：水位之下的帧注定不会被呈现，连导出/转换都不做（4K120 源
+                // 配 60fps 门控时省掉一半 GPU 转换与 glFinish）。
+                if frame_below_horizon(pts, horizon_us) {
+                    self.skipped.fetch_add(1, Ordering::Relaxed);
+                    drop(surface);
+                    return Ok(StepOutcome::Skipped);
+                }
+                let exported_surface =
+                    export::export_surface(decoder.display(), surface.surface_id())?;
+                self.ensure_converter(exported_surface.width, exported_surface.height)?;
+                if self.converter.is_some() {
+                    // 转换路径：NV12 只作为采样源，表面不需要吊在 keepalive 里。
+                    let nv12 = exported_surface.into_frame(None)?;
+                    let outcome = self.convert_nv12_to_rgb(pts, &nv12, capture)?;
+                    // `convert` 里的 glFinish 已经保证采样完成，解码表面现在就能还给 NVDEC。
+                    drop(nv12);
+                    drop(surface);
+                    return Ok(outcome);
+                }
+                let fourcc = exported_surface.fourcc;
+                let modifier = exported_surface
+                    .objects
+                    .first()
+                    .map_or(0, |(_, modifier)| *modifier);
+                // 先增加计数再交出去：keepalive 一被 drop 就减回去。
+                self.surface_inflight.fetch_add(1, Ordering::Relaxed);
+                let guard = SurfaceGuard {
+                    _surface: surface,
+                    inflight: Arc::clone(&self.surface_inflight),
+                };
+                let keepalive = Some(FrameKeepalive::new(guard));
+                let mut frame = exported_surface.into_frame(keepalive)?;
+                // 硬件解码表面通常按 16 像素高度对齐（如 1080p -> 1920x1088），直通分支需裁剪回流可见尺寸，
+                // 避免合成器或 fit 按 1088 计算比例并在底部采样出 8 行未定义绿色填充像素。
+                if self.visible.0 > 0 && self.visible.1 > 0 {
+                    frame.width = frame.width.min(self.visible.0);
+                    frame.height = frame.height.min(self.visible.1);
+                }
+                let exported_total = self.exported.fetch_add(1, Ordering::Relaxed) + 1;
+                if exported_total == 1 {
+                    // 首个导出帧打一次完整信息：跨 GPU 场景下这条日志就是全部线索。
+                    tracing::info!(
+                        fourcc = format!("0x{fourcc:08X}"),
+                        modifier = format!("0x{modifier:016X}"),
+                        objects = frame.object_count(),
+                        width = frame.width,
+                        height = frame.height,
+                        "首个 DMA-BUF 帧已导出"
+                    );
+                }
+                Ok(StepOutcome::Frame(Produced {
+                    pts,
+                    frame: DisplayFrame::DmaBuf(frame),
+                    capture: None,
+                }))
+            }
         }
-        let fourcc = exported_surface.fourcc;
-        let modifier = exported_surface
-            .objects
-            .first()
-            .map_or(0, |(_, modifier)| *modifier);
-        // 先增加计数再交出去：keepalive 一被 drop 就减回去。
-        self.surface_inflight.fetch_add(1, Ordering::Relaxed);
-        let guard = SurfaceGuard {
-            _surface: surface,
-            inflight: Arc::clone(&self.surface_inflight),
-        };
-        let keepalive = Some(FrameKeepalive::new(guard));
-        let mut frame = exported_surface.into_frame(keepalive)?;
-        // 硬件解码表面通常按 16 像素高度对齐（如 1080p -> 1920x1088），直通分支需裁剪回流可见尺寸，
-        // 避免合成器或 fit 按 1088 计算比例并在底部采样出 8 行未定义绿色填充像素。
-        if self.visible.0 > 0 && self.visible.1 > 0 {
-            frame.width = frame.width.min(self.visible.0);
-            frame.height = frame.height.min(self.visible.1);
-        }
-        let exported_total = self.exported.fetch_add(1, Ordering::Relaxed) + 1;
-        if exported_total == 1 {
-            // 首个导出帧打一次完整信息：跨 GPU 场景下这条日志就是全部线索。
-            tracing::info!(
-                fourcc = format!("0x{fourcc:08X}"),
-                modifier = format!("0x{modifier:016X}"),
-                objects = frame.object_count(),
-                width = frame.width,
-                height = frame.height,
-                "首个 DMA-BUF 帧已导出"
-            );
-        }
-        Ok(StepOutcome::Frame(Produced {
-            pts,
-            frame: DisplayFrame::DmaBuf(frame),
-            capture: None,
-        }))
     }
 
     /// 按解码表面的**分配**尺寸建立 / 重建 RGB 转换器，并声明可见区域。
@@ -419,8 +511,10 @@ impl SyncPipeline {
     }
 
     fn seek_start(&mut self) -> Result<(), VaapiError> {
-        self.decoder.seek_start()?;
-        Ok(())
+        match &mut self.backend {
+            DecodeBackend::Vulkan(vk) => vk.seek_start(),
+            DecodeBackend::Vaapi(decoder) => decoder.seek_start(),
+        }
     }
 
     fn set_output_size(&mut self, width: u32, height: u32) {
@@ -440,9 +534,12 @@ impl SyncPipeline {
     }
 
     fn readback(&mut self) -> Result<(u32, u32, Vec<u8>), VaapiError> {
-        match self.converter.as_mut() {
-            Some(converter) => converter.readback_last_xrgb(),
-            None => Err(VaapiError::Unsupported(
+        if let Some(converter) = self.converter.as_mut() {
+            return converter.readback_last_xrgb();
+        }
+        match &mut self.backend {
+            DecodeBackend::Vulkan(vk) => vk.readback_last_rgba(),
+            DecodeBackend::Vaapi(_) => Err(VaapiError::Unsupported(
                 "生产者不在 RGB 转换模式（用 open_rgb 建立）".to_string(),
             )),
         }
@@ -1134,21 +1231,68 @@ impl VaapiProducer {
     ///
     /// 设备/解码器打不开时返回 [`VaapiError`]。
     pub fn open(path: &Path, render_node: &Path) -> Result<Self, VaapiError> {
-        let decoder = VaapiDecoder::open(path, render_node)?;
+        Self::open_with_modifiers(path, render_node, &[])
+    }
+
+    /// 同 [`Self::open`]，并把合成器声明的 `NV12` modifier 列表传给 Vulkan 导出槽分配器。
+    pub fn open_with_modifiers(
+        path: &Path,
+        render_node: &Path,
+        nv12_modifiers: &[u64],
+    ) -> Result<Self, VaapiError> {
+        let (backend, stream_info, codec_label, surface_inflight) =
+            if crate::vulkan::probe_node(render_node).is_some() {
+                match VulkanDecoder::open(path, render_node, nv12_modifiers) {
+                    Ok(vk) => {
+                        let info = vk.stream_info();
+                        let label = format!("vulkan:{}", vk.codec_name());
+                        let inflight = vk.inflight_handle();
+                        (DecodeBackend::Vulkan(Box::new(vk)), info, label, inflight)
+                    }
+                    Err(error) => {
+                        tracing::warn!(
+                            media = %path.display(),
+                            node = %render_node.display(),
+                            %error,
+                            "Vulkan Video 打开失败，回退 VA-API"
+                        );
+                        let va = VaapiDecoder::open(path, render_node)?;
+                        let info = va.stream_info();
+                        let label = format!("vaapi:{}", va.codec_name());
+                        (
+                            DecodeBackend::Vaapi(va),
+                            info,
+                            label,
+                            Arc::new(AtomicUsize::new(0)),
+                        )
+                    }
+                }
+            } else {
+                let va = VaapiDecoder::open(path, render_node)?;
+                let info = va.stream_info();
+                let label = format!("vaapi:{}", va.codec_name());
+                (
+                    DecodeBackend::Vaapi(va),
+                    info,
+                    label,
+                    Arc::new(AtomicUsize::new(0)),
+                )
+            };
         let StreamInfo {
             width,
             height,
             source_fps,
-        } = decoder.stream_info();
+        } = stream_info;
         let depth = prefetch_depth();
         tracing::info!(
             media = %path.display(),
             node = %render_node.display(),
+            codec = %codec_label,
             width,
             height,
             fps = ?source_fps,
             prefetch = depth,
-            "VA-API 解码管线已建立（零拷贝 DMA-BUF 导出；首次轮询时启动解码预读线程）"
+            "硬件解码管线已建立（零拷贝 DMA-BUF 导出；首次轮询时启动解码预读线程）"
         );
         let info = MediaInfo {
             kind: MediaKind::Video,
@@ -1156,15 +1300,14 @@ impl VaapiProducer {
             height,
             duration: None,
             source_fps,
-            codec: Some(format!("vaapi:{}", decoder.codec_name())),
+            codec: Some(codec_label),
         };
         let exported = Arc::new(AtomicU64::new(0));
-        let surface_inflight = Arc::new(AtomicUsize::new(0));
         let slot_inflight = Arc::new(AtomicUsize::new(0));
         let drop_horizon = Arc::new(AtomicU64::new(u64::MAX));
         let skipped = Arc::new(AtomicU64::new(0));
         let pipeline = SyncPipeline {
-            decoder,
+            backend,
             converter: None,
             rgb_node: None,
             visible: (0, 0),

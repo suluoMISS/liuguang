@@ -15,13 +15,13 @@ use crate::{VaapiError, ffi};
 // 打开输入流时用来限制探测预算（t47）。放在本模块是为了把改动收在
 // `decoder.rs` 里；签名与 `ffi.rs` 里其它 `av_*` 声明一致。
 unsafe extern "C" {
-    fn av_dict_set(
+    pub(crate) fn av_dict_set(
         dictionary: *mut *mut ffi::AvDictionary,
         key: *const std::ffi::c_char,
         value: *const std::ffi::c_char,
         flags: c_int,
     ) -> c_int;
-    fn av_dict_free(dictionary: *mut *mut ffi::AvDictionary);
+    pub(crate) fn av_dict_free(dictionary: *mut *mut ffi::AvDictionary);
 }
 
 /// 从解码器取出的一帧表面（持有 `AVFrame`；`Drop` 时归还表面给解码器池）。
@@ -121,7 +121,7 @@ fn profiling() -> bool {
     std::env::var_os("LIUGUANG_VAAPI_PROFILE").is_some()
 }
 
-fn profile_stage(label: &str, elapsed: std::time::Duration) {
+pub(crate) fn profile_stage(label: &str, elapsed: std::time::Duration) {
     if profiling() {
         eprintln!(
             "vaapi-open {label}: {:.1}ms",
@@ -130,21 +130,9 @@ fn profile_stage(label: &str, elapsed: std::time::Duration) {
     }
 }
 
-/// 进程内按渲染节点共享的 VA-API 设备。
-///
-/// 每次 `av_hwdevice_ctx_create` 会付一次 `vaInitialize`（外加驱动侧上下文初始化，真机实测
-/// 220–400ms）；切换壁纸时这笔钱完全白付，因为设备本身对同一节点是可复用的。这里按节点缓存
-/// 一份 `AVBufferRef`，各解码器通过 [`shared_device`] 拿**自己的一份引用**（`av_buffer_ref`），
-/// `Drop` 只 unref 自己那份；共享的那份活到进程退出。
-///
-/// # 生命周期（t47）
-///
-/// * 解码器 `Drop` 里**只** unref 自己的引用，绝不 `vaTerminate`——那会提前拆掉别人的显示
-///   （t43 崩溃的同类事故，见 `convert.rs` 里 `ImageCache` 的注释）。
-/// * `av_hwdevice_ctx_create` 在**锁外**执行：它要 220–400ms，持锁会让预读线程/主线程排队。
-///   并发首次打开可能各自建一份，但只有第一份进缓存，其余立刻丢弃，等价于"只保留一份"。
-struct SharedDevice {
-    reference: *mut ffi::AvBufferRef,
+/// 进程内按渲染节点共享的硬件设备封装。
+pub(crate) struct SharedDevice {
+    pub(crate) reference: *mut ffi::AvBufferRef,
 }
 
 // SAFETY: ffmpeg 的 `AVBufferRef` 引用计数是原子操作，VA-API 设备上下文本身被设计为可跨
@@ -217,7 +205,7 @@ fn devices() -> &'static Mutex<HashMap<PathBuf, SharedDevice>> {
     DEVICES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn device_init_lock() -> &'static Mutex<()> {
+pub(crate) fn device_init_lock() -> &'static Mutex<()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     LOCK.get_or_init(|| Mutex::new(()))
 }
@@ -351,6 +339,101 @@ pub fn warm_shared_device(render_node: &Path) -> bool {
     }
 }
 
+/// 快捷打开输入并完成快速流头探测（供 VA-API 与 Vulkan 解码器复用）。
+pub(crate) fn open_avformat_fast(path: &Path) -> Result<*mut ffi::AvFormatContext, VaapiError> {
+    let c_path = CString::new(path.to_string_lossy().as_bytes())
+        .map_err(|_| VaapiError::Unsupported(format!("路径含 NUL 字节: {}", path.display())))?;
+    let mut format: *mut ffi::AvFormatContext = std::ptr::null_mut();
+    let stage = std::time::Instant::now();
+    // 限制探测预算：默认 probesize 5MB + 5s 分析在 4K 片源上要 200–280ms，
+    // 只为拿 codecpar；我们的容器（MP4/MKV）头里已有这些信息，32KB 足够。
+    let mut options: *mut ffi::AvDictionary = std::ptr::null_mut();
+    for (key, value) in [
+        ("probesize", "32768"),
+        ("analyzeduration", "0"),
+        ("fpsprobesize", "0"),
+        ("max_probe_packets", "8"),
+    ] {
+        let (Ok(key), Ok(value)) = (CString::new(key), CString::new(value)) else {
+            continue;
+        };
+        // SAFETY: 两个指针都以 NUL 结尾；options 由 ffmpeg 分配/持有。
+        unsafe { av_dict_set(&raw mut options, key.as_ptr(), value.as_ptr(), 0) };
+    }
+    // SAFETY: c_path 以 NUL 结尾；format 是本地可写指针；options 由 ffmpeg 消费。
+    let opened = unsafe {
+        ffi::avformat_open_input(
+            &raw mut format,
+            c_path.as_ptr(),
+            std::ptr::null(),
+            &raw mut options,
+        )
+    };
+    // SAFETY: open_input 之后 options 里剩下的是未识别的键，必须释放。
+    unsafe { av_dict_free(&raw mut options) };
+    profile_stage("avformat_open_input", stage.elapsed());
+    if opened < 0 || format.is_null() {
+        return Err(VaapiError::Ffmpeg(format!(
+            "打不开视频：{}：{}",
+            path.display(),
+            ffi::av_error_text(opened)
+        )));
+    }
+    let stage = std::time::Instant::now();
+    // SAFETY: format 有效。
+    let info = unsafe { ffi::avformat_find_stream_info(format, std::ptr::null_mut()) };
+    profile_stage("avformat_find_stream_info", stage.elapsed());
+    if info < 0 {
+        // SAFETY: format 由本次创建且尚未移交。
+        unsafe { ffi::avformat_close_input(&raw mut format) };
+        return Err(VaapiError::Ffmpeg(format!(
+            "读取流信息失败：{}",
+            ffi::av_error_text(info)
+        )));
+    }
+    Ok(format)
+}
+
+/// 传 `threads=1` 打开已绑定 `hw_device_ctx` 的硬件解码器，避免 FFmpeg 按 CPU 核数多开线程上下文。
+///
+/// # Safety
+///
+/// `codec` 必须是有效的 `AVCodecContext`，`device_ref` 必须是已初始化的硬件设备引用。
+pub(crate) unsafe fn open_hw_codec(
+    path: &Path,
+    codec: *mut ffi::AvCodecContext,
+    device_ref: *mut ffi::AvBufferRef,
+) -> Result<(), VaapiError> {
+    // SAFETY: device_ref 有效；codec 上下文会释放自己那份引用。
+    let codec_ref = unsafe { ffi::av_buffer_ref(device_ref) };
+    if codec_ref.is_null() {
+        return Err(VaapiError::Ffmpeg("av_buffer_ref 失败".into()));
+    }
+    // SAFETY: codec 与 codec_ref 有效。
+    unsafe {
+        write_hw_device_ctx(codec, codec_ref);
+    }
+    let stage = std::time::Instant::now();
+    let mut codec_opts: *mut ffi::AvDictionary = std::ptr::null_mut();
+    if let (Ok(key), Ok(value)) = (CString::new("threads"), CString::new("1")) {
+        // SAFETY: key 与 value 均以 NUL 结尾。
+        unsafe { av_dict_set(&raw mut codec_opts, key.as_ptr(), value.as_ptr(), 0) };
+    }
+    // SAFETY: codec 有效且已配置；codec_opts 由 avcodec_open2 消费并在下方释放。
+    let opened = unsafe { ffi::avcodec_open2(codec, std::ptr::null(), &raw mut codec_opts) };
+    // SAFETY: 释放 avcodec_open2 后剩余的未识别键字典，空指针安全。
+    unsafe { av_dict_free(&raw mut codec_opts) };
+    profile_stage("avcodec_open2", stage.elapsed());
+    if opened < 0 {
+        return Err(VaapiError::Ffmpeg(format!(
+            "打开解码器失败（{}）：{}",
+            path.display(),
+            ffi::av_error_text(opened)
+        )));
+    }
+    Ok(())
+}
+
 impl VaapiDecoder {
     /// 用 `path` 建一条 VA-API 解码管线，显示取自 `render_node`。
     ///
@@ -358,46 +441,7 @@ impl VaapiDecoder {
     ///
     /// 打不开文件、找不到视频流、解码器打不开、或 HW 设备初始化失败时返回 [`VaapiError`]。
     pub fn open(path: &Path, render_node: &Path) -> Result<Self, VaapiError> {
-        let c_path = CString::new(path.to_string_lossy().as_bytes())
-            .map_err(|_| VaapiError::Unsupported(format!("路径含 NUL 字节: {}", path.display())))?;
-        let mut format: *mut ffi::AvFormatContext = std::ptr::null_mut();
-        let stage = std::time::Instant::now();
-        // 限制探测预算：默认 probesize 5MB + 5s 分析在 4K 片源上要 200–280ms，
-        // 只为拿 codecpar；我们的容器（MP4/MKV）头里已有这些信息，256KB/0.5s 足够，
-        // 实测把 find_stream_info 从 270ms 降到 ~10ms（t47）。
-        let mut options: *mut ffi::AvDictionary = std::ptr::null_mut();
-        for (key, value) in [
-            ("probesize", "32768"),
-            ("analyzeduration", "0"),
-            ("fpsprobesize", "0"),
-            ("max_probe_packets", "8"),
-        ] {
-            // 静态字符串不含 NUL；拿不到 CString 就跳过这一项（等同于用默认值）。
-            let (Ok(key), Ok(value)) = (CString::new(key), CString::new(value)) else {
-                continue;
-            };
-            // SAFETY: 两个指针都以 NUL 结尾；options 由 ffmpeg 分配/持有。
-            unsafe { av_dict_set(&raw mut options, key.as_ptr(), value.as_ptr(), 0) };
-        }
-        // SAFETY: c_path 以 NUL 结尾；format 是本地可写指针；options 由 ffmpeg 消费。
-        let opened = unsafe {
-            ffi::avformat_open_input(
-                &raw mut format,
-                c_path.as_ptr(),
-                std::ptr::null(),
-                &raw mut options,
-            )
-        };
-        // SAFETY: open_input 之后 options 里剩下的是未识别的键，必须释放。
-        unsafe { av_dict_free(&raw mut options) };
-        profile_stage("avformat_open_input", stage.elapsed());
-        if opened < 0 || format.is_null() {
-            return Err(VaapiError::Ffmpeg(format!(
-                "打不开视频：{}：{}",
-                path.display(),
-                ffi::av_error_text(opened)
-            )));
-        }
+        let format = open_avformat_fast(path)?;
         // 先造一个"半成品"，让 Drop 负责收尾（任何早期错误都不会泄漏 format）。
         let mut decoder = Self {
             display: std::ptr::null_mut(),
@@ -414,19 +458,6 @@ impl VaapiDecoder {
             source_fps: None,
             codec_name: String::new(),
         };
-        let stage = std::time::Instant::now();
-        // 必须跑 `avformat_find_stream_info`：10bit 判据读的是它填好的
-        // `AVCodecParameters::format`（容器头本身常常只有 -1），跳过会让 10bit 漏检、
-        // 破坏"打开前明确拒绝"的语义（t47 实测）。这里只是把探测预算压到 256KB/0.5s。
-        // SAFETY: format 有效；探测失败与原来一样返回错误。
-        let info = unsafe { ffi::avformat_find_stream_info(decoder.format, std::ptr::null_mut()) };
-        profile_stage("avformat_find_stream_info", stage.elapsed());
-        if info < 0 {
-            return Err(VaapiError::Ffmpeg(format!(
-                "读取流信息失败：{}",
-                ffi::av_error_text(info)
-            )));
-        }
         let stage = std::time::Instant::now();
         decoder.setup_streams(path)?;
         profile_stage("setup_streams", stage.elapsed());
@@ -514,7 +545,7 @@ impl VaapiDecoder {
         // 我们拿到的也永远是软件帧，还会被误判成「驱动不支持」。H.264/HEVC 的默认
         // 解码器是原生 `h264`/`hevc`（带 VAAPI 硬件配置），所以这个坑只在 AV1 暴露。
         // SAFETY: codec_ptr 来自 av_find_best_stream，非空。
-        let codec_ptr = unsafe { select_vaapi_decoder(codec_ptr) }?;
+        let codec_ptr = unsafe { select_hw_decoder(codec_ptr, ffi::AV_PIX_FMT_VAAPI, "VA-API") }?;
         // SAFETY: codec 指针来自选择结果（默认或注册表里的同类解码器），非空。
         let codec = unsafe { ffi::avcodec_alloc_context3(codec_ptr) };
         if codec.is_null() {
@@ -548,38 +579,8 @@ impl VaapiDecoder {
             ));
         }
         self.display = display;
-        // 把设备挂到解码上下文（唯一需要写 AVCodecContext 的地方，偏移见 build.rs）。
-        // SAFETY: av_buffer_ref 增加引用；codec 上下文会释放自己那份。
-        let codec_ref = unsafe { ffi::av_buffer_ref(device_ref) };
-        if codec_ref.is_null() {
-            return Err(VaapiError::Ffmpeg("av_buffer_ref 失败".into()));
-        }
-        // SAFETY: codec 非空；偏移与运行库同版本（同一套头文件推出）。
-        unsafe {
-            write_hw_device_ctx(self.codec, codec_ref);
-        }
-        let stage = std::time::Instant::now();
-        // VA-API 在 GPU 侧解码，FFmpeg 默认 threads=0 会按 CPU 核数（如 16 核）派生多线程
-        // 帧解码上下文与独立缓冲区，导致解码器打开期间堆内存和匿名页激增数十 MiB。
-        // 显式传 threads=1 只保留单线程调度即可跑满 4K60 硬件解码。
-        let mut codec_opts: *mut ffi::AvDictionary = std::ptr::null_mut();
-        if let (Ok(key), Ok(value)) = (CString::new("threads"), CString::new("1")) {
-            // SAFETY: key 与 value 均以 NUL 结尾；codec_opts 由 ffmpeg 分配/持有。
-            unsafe { av_dict_set(&raw mut codec_opts, key.as_ptr(), value.as_ptr(), 0) };
-        }
-        // SAFETY: codec 有效且已配置；codec_opts 由 avcodec_open2 消费并在下方释放。
-        let opened =
-            unsafe { ffi::avcodec_open2(self.codec, std::ptr::null(), &raw mut codec_opts) };
-        // SAFETY: 释放 avcodec_open2 后剩余的未识别键字典，空指针安全。
-        unsafe { av_dict_free(&raw mut codec_opts) };
-        profile_stage("avcodec_open2", stage.elapsed());
-        if opened < 0 {
-            return Err(VaapiError::Ffmpeg(format!(
-                "打开解码器失败（{}）：{}",
-                path.display(),
-                ffi::av_error_text(opened)
-            )));
-        }
+        // SAFETY: device_ref 与 self.codec 均已有效。
+        unsafe { open_hw_codec(path, self.codec, device_ref)? };
         // SAFETY: 分配函数要么返回新对象要么返回空指针。
         self.packet = unsafe { ffi::av_packet_alloc() };
         self.scratch = unsafe { ffi::av_frame_alloc() };
@@ -799,7 +800,10 @@ unsafe fn vaapi_display_of(device_ref: *mut ffi::AvBufferRef) -> ffi::VaDisplay 
 ///
 /// `codec` 必须是 `avcodec_alloc_context3` 返回且仍存活的上下文；`reference` 必须是
 /// 已 `av_buffer_ref` 的引用（所有权转移给上下文）。
-unsafe fn write_hw_device_ctx(codec: *mut ffi::AvCodecContext, reference: *mut ffi::AvBufferRef) {
+pub(crate) unsafe fn write_hw_device_ctx(
+    codec: *mut ffi::AvCodecContext,
+    reference: *mut ffi::AvBufferRef,
+) {
     // SAFETY: 由调用方保证 codec 有效；偏移来自构建期 offsetof，与运行库同版本。
     unsafe {
         let slot = codec.cast::<u8>().add(ffi::AVCODEC_CTX_HW_DEVICE_CTX);
@@ -814,11 +818,11 @@ struct DecoderCandidate {
     name: String,
     /// 是否可当解码器用（同编码 id 的编码器要排除）。
     is_decoder: bool,
-    /// 是否能建 VA-API 硬件管线（`avcodec_get_hw_config` 里有没有 VAAPI 项）。
+    /// 是否能建硬件管线（`avcodec_get_hw_config` 里有没有目标 pix_fmt 项）。
     has_vaapi_hw: bool,
 }
 
-/// 从候选里挑一个能建 VA-API 管线的解码器（返回下标）。
+/// 从候选里挑一个能建硬件管线的解码器（返回下标）。
 ///
 /// 顺序即优先级：下标 0 是 `av_find_best_stream` 给的默认解码器，所以「默认能硬解」
 /// 时永远选默认；否则退到注册表里第一个能硬解的同类解码器。
@@ -833,18 +837,18 @@ fn choose_vaapi_decoder(candidates: &[DecoderCandidate]) -> Option<usize> {
 /// # Safety
 ///
 /// `codec` 必须是 ffmpeg 注册表返回的有效 `AVCodec`。
-unsafe fn candidate_of(codec: *const ffi::AvCodec) -> DecoderCandidate {
+unsafe fn candidate_of(codec: *const ffi::AvCodec, target_pix_fmt: c_int) -> DecoderCandidate {
     DecoderCandidate {
         // SAFETY: 由调用方保证 codec 有效。
         name: unsafe { ffi::codec_name_of(codec) }.unwrap_or_else(|| "?".into()),
         // SAFETY: 同上。
         is_decoder: unsafe { ffi::av_codec_is_decoder(codec) } != 0,
         // SAFETY: 同上。
-        has_vaapi_hw: unsafe { ffi::codec_supports_vaapi_hw(codec) },
+        has_vaapi_hw: unsafe { ffi::codec_supports_hw_pix_fmt(codec, target_pix_fmt) },
     }
 }
 
-/// 选一个真正能用外部 VA-API 设备的解码器：默认解码器不行时，按编码 id 遍历注册表。
+/// 选一个真正能用外部硬件设备（`AV_PIX_FMT_VAAPI` / `AV_PIX_FMT_VULKAN`）的解码器。
 ///
 /// 这是 AV1 硬解缺陷的修复点：AV1 的默认解码器 `libdav1d` 没有硬件配置，
 /// `avcodec_alloc_context3` 一旦用上它，后面 `hw_device_ctx` 再怎么写都只会出软件帧。
@@ -852,11 +856,13 @@ unsafe fn candidate_of(codec: *const ffi::AvCodec) -> DecoderCandidate {
 /// # Safety
 ///
 /// `default` 必须是 `av_find_best_stream` 返回的有效 `AVCodec`。
-unsafe fn select_vaapi_decoder(
+pub(crate) unsafe fn select_hw_decoder(
     default: *const ffi::AvCodec,
+    target_pix_fmt: c_int,
+    label: &str,
 ) -> Result<*const ffi::AvCodec, VaapiError> {
     // SAFETY: 由调用方保证 default 有效。
-    let default_candidate = unsafe { candidate_of(default) };
+    let default_candidate = unsafe { candidate_of(default, target_pix_fmt) };
     if default_candidate.has_vaapi_hw {
         return Ok(default);
     }
@@ -879,7 +885,7 @@ unsafe fn select_vaapi_decoder(
             continue;
         }
         // SAFETY: 同上。
-        candidates.push(unsafe { candidate_of(codec) });
+        candidates.push(unsafe { candidate_of(codec, target_pix_fmt) });
         pointers.push(codec);
     }
     let Some(index) = choose_vaapi_decoder(&candidates) else {
@@ -897,10 +903,8 @@ unsafe fn select_vaapi_decoder(
         let tried: Vec<&str> = candidates.iter().map(|c| c.name.as_str()).collect();
         let codec_kind = ffi::codec_id_name(codec_id);
         return Err(VaapiError::Unsupported(format!(
-            "没有可用的 VA-API 硬件解码器：默认解码器 {} 不提供 VAAPI 硬件配置，\
-             同编码（{id_name}/{codec_kind}）的其它解码器（{}）也都不支持 —— \
-             请检查 ffmpeg 构建是否包含该编码的硬解（例如 AV1 需要原生 av1 解码器，\
-             而不是 libdav1d）",
+            "没有可用的 {label} 硬件解码器：默认解码器 {} 不提供对应硬件配置，\
+             同编码（{id_name}/{codec_kind}）的其它解码器（{}）也都不支持",
             default_candidate.name,
             tried.join(" / ")
         )));
@@ -910,10 +914,11 @@ unsafe fn select_vaapi_decoder(
         .map(|c| c.name.clone())
         .unwrap_or_default();
     tracing::info!(
+        backend = label,
         default = %default_candidate.name,
         selected = %selected,
         codec = ffi::codec_id_name(codec_id),
-        "解码器切换：默认解码器没有 VA-API 硬件配置，改用同编码的硬解实现"
+        "解码器切换：默认解码器没有硬件配置，改用同编码的硬解实现"
     );
     Ok(pointers[index])
 }
@@ -934,7 +939,7 @@ pub fn looks_like_render_node(path: &Path) -> bool {
 /// # Safety
 ///
 /// `stream` 必须指向 libavformat 填充过的 `AVStream`。
-unsafe fn stream_frame_rate(stream: *const ffi::AvStream) -> Option<f64> {
+pub(crate) unsafe fn stream_frame_rate(stream: *const ffi::AvStream) -> Option<f64> {
     // SAFETY: 由调用方保证 stream 非空，偏移来自构建期 offsetof。
     let (avg, raw) = unsafe {
         (
@@ -983,7 +988,7 @@ mod tests {
                 if ffi::codec_id_of(codec) == codec_id && ffi::av_codec_is_decoder(codec) != 0 {
                     out.push((
                         ffi::codec_name_of(codec).unwrap_or_default(),
-                        ffi::codec_supports_vaapi_hw(codec),
+                        ffi::codec_supports_hw_pix_fmt(codec, ffi::AV_PIX_FMT_VAAPI),
                     ));
                 }
             }

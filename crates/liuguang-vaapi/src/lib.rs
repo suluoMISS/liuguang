@@ -32,15 +32,15 @@ pub mod device;
 pub mod export;
 mod ffi;
 pub mod producer;
+mod vk_ffi;
+pub mod vulkan;
 
 pub use convert::RgbConverter;
-pub use decoder::{
-    DecodedSurface, StreamInfo, VaapiDecoder, forget_all_devices, forget_device,
-    release_idle_devices, warm_shared_device,
-};
+pub use decoder::{DecodedSurface, StreamInfo, VaapiDecoder, warm_shared_device};
 pub use device::VaDevice;
 pub use export::{ExportedPlane, ExportedSurface, export_surface};
 pub use producer::VaapiProducer;
+pub use vulkan::{VulkanDecoder, VulkanStep};
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -159,14 +159,20 @@ fn probe_entry_is_fresh(entry: &ProbeEntry, now: Instant) -> bool {
     entry.ok || now.saturating_duration_since(entry.at) < PROBE_FAILURE_TTL
 }
 
-/// 带缓存的 [`probe_node`]：每个节点真正 `vaInitialize` 一次，之后直接读结论。
-///
-/// 视频壁纸每次切换都要确认候选节点能不能开 VA-API，而一次 `vaInitialize`
-/// 在真机上要 230–350ms（`nvidia` 驱动上更久）。地址空间与设备句柄都随
-/// `VaDevice` 的 `Drop` 释放，留下的结论不会过期——除非驱动被重载或节点被拔掉，
-/// 那时调用 [`forget_probe_cache`] 重探。
+/// 判断某个渲染节点是否支持 Vulkan Video + NV12 DMA-BUF 导出（不触发 `vaInitialize`）。
+#[must_use]
+pub fn probe_vulkan_node(node: &std::path::Path) -> bool {
+    vulkan::probe_node(node).is_some()
+}
+
+/// 带缓存的 [`probe_node`]：先查轻量 Vulkan 能力探测（支持则跳过 `vaInitialize`），
+/// 不支持 Vulkan 时再每个节点真正 `vaInitialize` 一次并缓存结果。
 #[must_use]
 pub fn probe_node_cached(node: &std::path::Path) -> bool {
+    if vulkan::probe_node(node).is_some() {
+        record_probe_ok(node);
+        return true;
+    }
     let now = Instant::now();
     if let Ok(cache) = probe_cache().lock()
         && let Some(entry) = cache.get(node)
@@ -211,11 +217,34 @@ pub fn forget_probe_cache_for(node: &std::path::Path) {
     }
 }
 
-/// 预热一个渲染节点：直接构建共享 `AVHWDeviceContext` 并顺带写好探测缓存，
-/// 避免额外执行一次无谓的 `VaDevice::open` + `vaTerminate`。
+/// 丢弃指定节点的共享硬件设备上下文（VA-API + Vulkan）。
+pub fn forget_device(node: &std::path::Path) {
+    decoder::forget_device(node);
+    vulkan::forget_device(node);
+}
+
+/// 清空全部缓存的共享硬件设备上下文（VA-API + Vulkan）。
+pub fn forget_all_devices() {
+    decoder::forget_all_devices();
+    vulkan::forget_all_devices();
+}
+
+/// 拆掉闲置超过 `idle` 的共享硬件设备缓存（VA-API + Vulkan）。
+pub fn release_idle_devices(idle: Duration) -> usize {
+    decoder::release_idle_devices(idle) + vulkan::release_idle_devices(idle)
+}
+
+/// 预热一个渲染节点：Vulkan 可用时优先预热共享 Vulkan 设备上下文，否则预热 VA-API。
 #[must_use]
 pub fn warm_device(node: &std::path::Path) -> bool {
-    warm_shared_device(node)
+    if vulkan::probe_node(node).is_some() {
+        if vulkan::warm_shared_device(node) {
+            record_probe_ok(node);
+            return true;
+        }
+        return decoder::warm_shared_device(node);
+    }
+    decoder::warm_shared_device(node)
 }
 
 /// 丢掉全部探测缓存（系统休眠恢复、整块 GPU 掉线后调用）。

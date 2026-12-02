@@ -893,7 +893,7 @@ impl Renderer {
             .make_current(self.display, self.surface, self.surface, Some(self.context))
             .map_err(|error| {
                 if matches!(error, egl::Error::ContextLost) {
-                    crate::decoder::forget_device(&self.node);
+                    crate::forget_device(&self.node);
                 }
                 self.convert_error(format!("eglMakeCurrent 失败: {error}"))
             })
@@ -1099,7 +1099,7 @@ impl Renderer {
         if image.is_null() {
             let code = self.raw.take_error_code();
             if code == EGL_CONTEXT_LOST_CODE {
-                crate::decoder::forget_device(&self.node);
+                crate::forget_device(&self.node);
             }
             return Err(self.convert_error(format!(
                 "{}（fourcc=0x{:08X}, {}x{}, modifier={:?}）的 eglCreateImage 返回空: {}（0x{code:04X}）",
@@ -1287,7 +1287,7 @@ impl Renderer {
         (self.gl.finish)();
         if let Some(error) = self.gl.take_error("glFinish") {
             if self.raw.take_error_code() == EGL_CONTEXT_LOST_CODE {
-                crate::decoder::forget_device(&self.node);
+                crate::forget_device(&self.node);
             }
             return Err(self.convert_error(error));
         }
