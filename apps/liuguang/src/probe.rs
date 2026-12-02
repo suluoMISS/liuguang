@@ -514,27 +514,67 @@ fn track_fps_millihz(trak: &[u8]) -> Option<u32> {
 
 /// MP4 `colr` box 里的 `nclx` 载荷：原色 + 传输特性（HDR10 判定就靠它）。
 ///
-/// 布局：`colr` 的 payload 是 ``colour_type(4) + primaries(2) + transfer(2) + matrix(2)
-/// + full_range(1)``；`moov` 里 `colr` 只有一处或极少数几处。
-///
-/// 直接在 moov 缓冲里找 `nclx` 四字节标记，比下钻 `stsd` 样本描述更稳（也覆盖 MOV）。
-fn parse_nclx(buf: &[u8]) -> (Option<String>, Option<String>) {
+/// 布局：`colr` 的 payload 是 `colour_type(4) + primaries(2) + transfer(2) + matrix(2) + full_range(1)`。
+/// 优先从第一条视频轨的 `stsd`/`colr` box 提取，避免前面无关音轨或原子里的 `nclx` 掩盖视频轨色彩元数据；找不到时再退回 `trak` / `moov` 全局匹配。
+fn parse_nclx(moov: &[u8]) -> (Option<String>, Option<String>) {
+    if let Some(trak) = video_trak(moov) {
+        if let Some(stsd) = dig(trak, &[b"mdia", b"minf", b"stbl", b"stsd"]) {
+            let mut at = 8usize;
+            while let Some((_name, entry_payload, len)) = box_at(stsd, at) {
+                if let Some(colr) = find_nclx_in_box(entry_payload) {
+                    return colr;
+                }
+                if len == 0 {
+                    break;
+                }
+                at = at.saturating_add(len);
+            }
+            if let Some(pair) = find_nclx_marker(stsd) {
+                return pair;
+            }
+        }
+        if let Some(pair) = find_nclx_marker(trak) {
+            return pair;
+        }
+    }
+    find_nclx_marker(moov).unwrap_or((None, None))
+}
+
+/// 在 VisualSampleEntry（或子 box 序列）中找 `colr` box 且 `colour_type == "nclx"`。
+fn find_nclx_in_box(entry_payload: &[u8]) -> Option<(Option<String>, Option<String>)> {
+    // VisualSampleEntry 固定头至少 78 字节；逐级尝试子 box 起点（常规 78，亦兼容短结构）。
+    for start in [78usize, 8usize, 0usize] {
+        let Some(mut cur) = entry_payload.get(start..) else {
+            continue;
+        };
+        while let Some((name, payload, len)) = box_at(cur, 0) {
+            if &name == b"colr" && payload.get(0..4) == Some(b"nclx".as_slice()) {
+                return decode_nclx_payload(payload);
+            }
+            if len == 0 || len > cur.len() {
+                break;
+            }
+            cur = &cur[len..];
+        }
+    }
+    None
+}
+
+fn find_nclx_marker(buf: &[u8]) -> Option<(Option<String>, Option<String>)> {
     const MARK: &[u8; 4] = b"nclx";
-    let Some(at) = buf.windows(4).position(|w| w == MARK) else {
-        return (None, None);
-    };
-    let Some(primaries) = buf.get(at + 4..at + 6) else {
-        return (None, None);
-    };
-    let Some(transfer) = buf.get(at + 6..at + 8) else {
-        return (None, None);
-    };
+    let at = buf.windows(4).position(|w| w == MARK)?;
+    decode_nclx_payload(buf.get(at..)?)
+}
+
+fn decode_nclx_payload(payload: &[u8]) -> Option<(Option<String>, Option<String>)> {
+    let primaries = payload.get(4..6)?;
+    let transfer = payload.get(6..8)?;
     let primaries = u16::from_be_bytes([primaries[0], primaries[1]]);
     let transfer = u16::from_be_bytes([transfer[0], transfer[1]]);
-    (
+    Some((
         primaries_name(u64::from(primaries)).map(str::to_string),
         transfer_name(u64::from(transfer)).map(str::to_string),
-    )
+    ))
 }
 
 /// ISO/IEC 23001-8 的传输特性编号 → ffmpeg 命名（只列常用值，其余 `None`）。
@@ -1212,5 +1252,47 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
         assert!(probe_video(&path).is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_nclx_prefers_video_trak_over_earlier_dummy_track() {
+        let bmff_box = |name: &[u8; 4], payload: &[u8]| -> Vec<u8> {
+            let mut out = Vec::with_capacity(8 + payload.len());
+            out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+            out.extend_from_slice(name);
+            out.extend_from_slice(payload);
+            out
+        };
+        let mut hdlr_soun = vec![0u8; 12];
+        hdlr_soun[8..12].copy_from_slice(b"soun");
+        let dummy_nclx = bmff_box(b"colr", &[b'n', b'c', b'l', b'x', 0, 1, 0, 1, 0, 1, 0]);
+        let dummy_mdia = bmff_box(
+            b"mdia",
+            &[bmff_box(b"hdlr", &hdlr_soun), dummy_nclx].concat(),
+        );
+        let dummy_trak = bmff_box(b"trak", &dummy_mdia);
+
+        let mut hdlr_vide = vec![0u8; 12];
+        hdlr_vide[8..12].copy_from_slice(b"vide");
+        // colr with BT.2020 (9) + PQ smpte2084 (16)
+        let hdr_colr = bmff_box(b"colr", &[b'n', b'c', b'l', b'x', 0, 9, 0, 16, 0, 9, 0]);
+        let mut entry = vec![0u8; 78];
+        entry.extend_from_slice(&hdr_colr);
+        let stsd_entry = bmff_box(b"hvc1", &entry);
+        let mut stsd_payload = vec![0u8; 4];
+        stsd_payload.extend_from_slice(&1u32.to_be_bytes());
+        stsd_payload.extend_from_slice(&stsd_entry);
+        let stbl = bmff_box(b"stbl", &bmff_box(b"stsd", &stsd_payload));
+        let minf = bmff_box(b"minf", &stbl);
+        let vide_mdia = bmff_box(b"mdia", &[bmff_box(b"hdlr", &hdlr_vide), minf].concat());
+        let vide_trak = bmff_box(b"trak", &vide_mdia);
+
+        let mut moov = Vec::new();
+        moov.extend_from_slice(&dummy_trak);
+        moov.extend_from_slice(&vide_trak);
+
+        let (primaries, transfer) = parse_nclx(&moov);
+        assert_eq!(primaries.as_deref(), Some("bt2020"));
+        assert_eq!(transfer.as_deref(), Some("smpte2084"));
     }
 }

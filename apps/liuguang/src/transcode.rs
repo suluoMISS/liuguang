@@ -233,6 +233,12 @@ impl TonemapSpec {
         })
     }
 
+    /// 换算成 FFmpeg `tonemap` 的相对信号峰值（相对于参考白 `npl` 的倍数）。
+    #[must_use]
+    pub fn signal_peak(&self) -> f64 {
+        f64::from(self.peak_nits) / f64::from(self.reference_white_nits.max(1))
+    }
+
     /// 缓存 key 片段：参数变化必须重新转码（否则旧缓存会一直沿用旧画面）。
     #[must_use]
     pub fn key_fragment(&self) -> String {
@@ -244,7 +250,7 @@ impl TonemapSpec {
 }
 
 /// 滤镜链版本：改滤镜/缩放顺序时递增，缓存 key 随之变化。
-pub const FILTER_REVISION: &str = "v2";
+pub const FILTER_REVISION: &str = "v3";
 
 /// 转码任务的对外视图（`prepare_media` 直接映射成 `PrepareMediaResult`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -399,21 +405,28 @@ pub fn ffmpeg_args(spec: &JobSpec, profile: &TranscodeProfile, encoder: &str) ->
     // tone map 仍然生效（naive 8bit 截断的 YMAX=255 问题不存在）。
     let mut filters: Vec<String> = Vec::new();
     if let Some(tonemap) = spec.tonemap.as_ref() {
-        let target = profile.max_width.max(320);
-        let mid = (target * 2).clamp(1920, 2560).max(target);
-        // 逗号是 filtergraph 的分隔符，表达式里的逗号必须转义。
-        filters.push(format!(
-            "scale=min({mid}\\,iw):-2:flags=lanczos,format=yuv420p10le"
-        ));
+        if profile.max_width > 0 {
+            let target = profile.max_width.max(320);
+            let mid = (target * 2).clamp(1920, 2560).max(target);
+            // 逗号是 filtergraph 的分隔符，表达式里的逗号必须转义。
+            filters.push(format!(
+                "scale=min({mid}\\,iw):-2:flags=lanczos,format=yuv420p10le"
+            ));
+        } else {
+            filters.push("format=yuv420p10le".to_string());
+        }
         filters.push(format!(
             "zscale=t=linear:npl={},format=gbrpf32le,zscale=p=bt709,\
-             tonemap=tonemap={}:desat={:.2}:peak={},zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
-            tonemap.reference_white_nits, tonemap.curve, tonemap.desaturation, tonemap.peak_nits
+             tonemap=tonemap={}:desat={:.2}:peak={:.3},zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
+            tonemap.reference_white_nits,
+            tonemap.curve,
+            tonemap.desaturation,
+            tonemap.signal_peak()
         ));
     } else if spec.source_high_bit_depth {
-        // 10/12bit 但没开 tone map：至少走 zscale 的带抖动 10→8bit 转换，
-        // 直接 `-pix_fmt yuv420p` 截断会出现可见色带。
-        filters.push("zscale=t=709:m=709:r=tv,format=yuv420p".to_string());
+        // 10/12bit 但没开 tone map：不做强制色彩矩阵猜测（无 VUI 标签的 10bit SDR
+        // 用 zscale=t=709:m=709 会报 code 3074 失败），只走带误差扩散抖动的 10→8bit 降位深。
+        filters.push("zscale=d=error_diffusion,format=yuv420p".to_string());
     }
     if profile.max_width > 0 {
         // 等比缩放；`min(W, iw)` 保证不把窄素材放大（H.264 目标一律带 4096 上限，
@@ -1836,7 +1849,8 @@ mod tests {
         assert!(auto.allow_cpu_fallback);
     }
 
-    /// 滤镜链必须包含线性化 + tone map + 回到 BT.709，且缩放放在最后。
+    /// 滤镜链必须包含线性化 + tone map（peak 按参考白倍数换算）+ 回到 BT.709，且缩放放在最后；
+    /// `max_width == 0` 时不得擅自把 4K 压成 1920。
     #[test]
     fn hdr_filter_chain_tonemaps_before_scaling() {
         let chart = TonemapSpec {
@@ -1845,6 +1859,7 @@ mod tests {
             reference_white_nits: 100,
             desaturation: 1.0,
         };
+        assert!((chart.signal_peak() - 10.0).abs() < 1e-6);
         let dir = temp_dir("hdr-filter");
         let source = dir.path().join("in.mp4");
         std::fs::write(&source, b"x").unwrap();
@@ -1854,13 +1869,23 @@ mod tests {
         let args = ffmpeg_args(&spec, &spec.profile, &spec.profile.encoder).join(" ");
         assert!(args.contains("zscale=t=linear:npl=100"), "{args}");
         assert!(args.contains("tonemap=tonemap=hable"), "{args}");
+        assert!(args.contains(":peak=10.000"), "{args}");
         assert!(args.contains("zscale=t=bt709:m=bt709:r=tv"), "{args}");
         let tone_at = args.find("tonemap=tonemap=hable").unwrap();
         let scale_at = args.find("scale=min(1920").unwrap();
         assert!(tone_at < scale_at, "必须先 tone map 再缩放：{args}");
+
+        // `max_width == 0`（保持源尺寸）时不插中间 1920 降采样。
+        spec.profile.max_width = 0;
+        let full_args = ffmpeg_args(&spec, &spec.profile, &spec.profile.encoder).join(" ");
+        assert!(!full_args.contains("scale=min("), "{full_args}");
+        assert!(
+            full_args.contains("format=yuv420p10le,zscale=t=linear"),
+            "{full_args}"
+        );
     }
 
-    /// 10bit 但没开 tone map：仍然要做带抖动的位深转换，而不是直接截断。
+    /// 10bit 但没开 tone map：使用带误差扩散抖动的位深转换（不对无色彩标签输入强求 zscale 矩阵转换）。
     #[test]
     fn high_bit_depth_without_tonemap_uses_dithered_zscale() {
         let dir = temp_dir("hdr-dither");
@@ -1870,7 +1895,10 @@ mod tests {
         spec.tonemap = None;
         spec.source_high_bit_depth = true;
         let args = ffmpeg_args(&spec, &spec.profile, &spec.profile.encoder).join(" ");
-        assert!(args.contains("zscale=t=709:m=709:r=tv"), "{args}");
+        assert!(
+            args.contains("zscale=d=error_diffusion,format=yuv420p"),
+            "{args}"
+        );
         assert!(!args.contains("tonemap="), "{args}");
     }
 

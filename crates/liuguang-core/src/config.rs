@@ -1149,6 +1149,29 @@ impl Config {
                 "不能为空",
             ));
         }
+        if !(100..=10_000).contains(&self.media.hdr_peak_nits) {
+            return Err(ConfigError::invalid_field(
+                "media.hdr_peak_nits",
+                format!("应在 100..=10000 nits，实际: {}", self.media.hdr_peak_nits),
+            ));
+        }
+        if !(50..=500).contains(&self.media.hdr_reference_white_nits) {
+            return Err(ConfigError::invalid_field(
+                "media.hdr_reference_white_nits",
+                format!(
+                    "应在 50..=500 nits，实际: {}",
+                    self.media.hdr_reference_white_nits
+                ),
+            ));
+        }
+        if !self.media.hdr_desaturation.is_finite()
+            || !(0.0..=2.0).contains(&self.media.hdr_desaturation)
+        {
+            return Err(ConfigError::invalid_field(
+                "media.hdr_desaturation",
+                format!("应在 0.0..=2.0，实际: {}", self.media.hdr_desaturation),
+            ));
+        }
 
         // performance
         if self.performance.max_cache_mb == 0 {
@@ -1428,6 +1451,23 @@ mod tests {
         // 配置里的未知值退回 Auto（IPC 的 `set_media_options` 另有严格校验，会回 INVALID_PARAMS）。
         assert_eq!(HdrTonemap::from_id("bogus"), HdrTonemap::Auto);
         assert_eq!(TranscodeEncoder::from_id("BOGUS"), TranscodeEncoder::Auto);
+    }
+
+    #[test]
+    fn validate_rejects_out_of_range_hdr_options() {
+        let mut cfg = Config::default();
+        cfg.media.hdr_peak_nits = 50;
+        assert!(cfg.validate().is_err());
+        cfg.media.hdr_peak_nits = 1000;
+
+        cfg.media.hdr_reference_white_nits = 10;
+        assert!(cfg.validate().is_err());
+        cfg.media.hdr_reference_white_nits = 100;
+
+        cfg.media.hdr_desaturation = 3.0;
+        assert!(cfg.validate().is_err());
+        cfg.media.hdr_desaturation = 1.0;
+        assert!(cfg.validate().is_ok());
     }
 
     #[test]

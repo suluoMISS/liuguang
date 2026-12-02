@@ -6575,13 +6575,25 @@ impl Runtime {
             .is_some_and(liuguang_ipc::protocol::MediaDetails::is_hdr);
         // 壁纸只需要"显示尺寸"的清晰度：4K 源在 2560/1280 宽的屏幕上按原分辨率转码，
         // 解码/RGB 转换/合成全在 4K 量级上跑（真机实测 4K60 缓存会掉 15% 的帧）。
-        // 上限仍由 `media.transcode_max_width`（非 0 时）兜住；源本身更小时不放大。
+        // `transcode_max_width == 0` 跟随屏幕（仍受 profile 自带硬上限如 GStreamer 4096 约束）；
+        // 非 0 时也受输出屏幕宽度约束，且源更小不放大。
         let mut profile = profile;
-        let source_width = details.as_ref().map_or(u32::MAX, |item| item.width);
-        if self.config.media.transcode_max_width == 0
-            && let Some(width) = self.output_width_for(key)
-        {
-            profile.max_width = width.min(source_width).max(320);
+        let source_width = details
+            .as_ref()
+            .map(|item| item.width)
+            .filter(|&w| w > 0)
+            .unwrap_or(u32::MAX);
+        if let Some(screen_w) = self.output_width_for(key) {
+            let screen_cap = screen_w.min(source_width).max(320);
+            if self.config.media.transcode_max_width == 0 {
+                profile.max_width = if profile.max_width == 0 {
+                    screen_cap
+                } else {
+                    profile.max_width.min(screen_cap)
+                };
+            } else {
+                profile.max_width = profile.max_width.min(screen_w.max(320));
+            }
         }
         let tonemap = crate::transcode::TonemapSpec::from_config(&self.config.media, hdr);
         let tone_fragment = format!(
@@ -7374,6 +7386,7 @@ impl Runtime {
                 );
             }
         };
+        let mut candidate = self.config.clone();
         if let Some(raw) = params.hdr_tonemap.as_deref() {
             let known = ["auto", "hable", "mobius", "reinhard", "none"];
             if !known.iter().any(|id| id.eq_ignore_ascii_case(raw.trim())) {
@@ -7384,7 +7397,7 @@ impl Runtime {
                     &format!("未知的 hdr_tonemap `{raw}`（可选：{}）", known.join("/")),
                 );
             }
-            self.config.media.hdr_tonemap = liuguang_core::config::HdrTonemap::from_id(raw.trim());
+            candidate.media.hdr_tonemap = liuguang_core::config::HdrTonemap::from_id(raw.trim());
         }
         if let Some(raw) = params.transcode_encoder.as_deref() {
             let known = ["auto", "gpu", "cpu"];
@@ -7399,13 +7412,13 @@ impl Runtime {
                     ),
                 );
             }
-            self.config.media.transcode_encoder =
+            candidate.media.transcode_encoder =
                 liuguang_core::config::TranscodeEncoder::from_id(raw.trim());
         }
         if let Some(nits) = params.hdr_peak_nits {
-            self.config.media.hdr_peak_nits = nits;
+            candidate.media.hdr_peak_nits = nits;
         }
-        if let Err(error) = self.config.validate() {
+        if let Err(error) = candidate.validate() {
             return err_response_code(
                 id,
                 ErrorKind::InvalidParams,
@@ -7413,6 +7426,7 @@ impl Runtime {
                 &error.to_string(),
             );
         }
+        self.config = candidate;
         self.handle_get_media_options(id)
     }
 
@@ -18649,6 +18663,27 @@ mod tests {
         assert!(
             released.lock().unwrap().is_empty(),
             "桌面可见暂停已提交静态快照替代，不应把桌面退回空白"
+        );
+    }
+
+    #[test]
+    fn set_media_options_rejects_invalid_peak_without_mutating_config() {
+        let env = TestEnv::new("set-media-options-rollback");
+        let mut rt = env.runtime(&env.toml("", 3600));
+        assert_eq!(rt.config.media.hdr_peak_nits, 1000);
+        let resp = call(
+            &mut rt,
+            Method::SetMediaOptions,
+            serde_json::json!({
+                "hdr_tonemap": "mobius",
+                "hdr_peak_nits": 42,
+            }),
+        );
+        assert!(!resp.ok);
+        assert_eq!(rt.config.media.hdr_peak_nits, 1000);
+        assert_eq!(
+            rt.config.media.hdr_tonemap,
+            liuguang_core::config::HdrTonemap::Auto
         );
     }
 }
