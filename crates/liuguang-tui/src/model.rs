@@ -32,6 +32,11 @@ pub const MAX_RECENT_ERRORS: usize = 5;
 /// 播放列表编辑缓冲（t24）。
 ///
 /// **只改内存**：`Apply` 把 `to_params()` 下发给 daemon（`update_playlist`，只改运行时），
+/// HDR tone mapping 曲线的可选 id（顺序与 GUI 下拉一致）。
+pub const TONEMAP_IDS: [&str; 5] = ["auto", "hable", "mobius", "reinhard", "none"];
+/// 转码编码器策略的可选 id。
+pub const ENCODER_IDS: [&str; 3] = ["auto", "gpu", "cpu"];
+
 /// `Save` 才走 `save_config` 落盘；**放弃编辑不产生任何调用**（有测试证明）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaylistEdit {
@@ -900,6 +905,14 @@ pub struct AppState {
     /// daemon 回传的**实际配置路径**（来自 `SaveConfigResult.path`；未保存过时为 `None`，
     /// 不得写死规范路径）。
     pub config_path: Option<String>,
+    /// HDR→SDR tone mapping 曲线 id（`auto`/`hable`/`mobius`/`reinhard`/`none`）。
+    ///
+    /// 值来自 daemon 的 `get_media_options`；旧 daemon 不回时保持默认 `auto`。
+    pub hdr_tonemap: String,
+    /// 素材母版峰值亮度（nits，tone map 用）。
+    pub hdr_peak_nits: u32,
+    /// 转码编码器策略 id（`auto`/`gpu`/`cpu`）。
+    pub transcode_encoder: String,
     /// 会话描述（`ipc`/`mock` + socket；由 app 在构造时填充）。
     pub session_kind: String,
     /// socket 路径（仅展示）。
@@ -1208,6 +1221,9 @@ impl Default for AppState {
             subpage: SubPage::List,
             connection: Connection::Online,
             config_path: None,
+            hdr_tonemap: "auto".to_string(),
+            hdr_peak_nits: 1000,
+            transcode_encoder: "auto".to_string(),
             session_kind: "mock".to_string(),
             socket_path: "/run/liuguang/control.sock".to_string(),
             reconnect_attempts: 0,

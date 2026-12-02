@@ -67,6 +67,9 @@ pub struct TranscodeProfile {
     pub codec: &'static str,
     /// 目标容器（`.mkv` / `.mp4`）。
     pub container: Container,
+    /// 硬编失败后是否允许再试 CPU 编码器（`transcode_encoder = "gpu"` 时为 false，
+    /// 免得用户明确要求"只用 GPU"时又偷偷占满 CPU）。
+    pub allow_cpu_fallback: bool,
 }
 
 impl TranscodeProfile {
@@ -84,6 +87,7 @@ impl TranscodeProfile {
             fallback_encoder: "libx265".to_string(),
             codec: "hevc",
             container: Container::Mkv,
+            allow_cpu_fallback: true,
         }
     }
 
@@ -93,9 +97,15 @@ impl TranscodeProfile {
     /// - `GStreamer`：强制 H.264 + MP4，宽 ≤ 4096（`transcode_max_width` 更小时听配置）。
     ///   配置里若写的是 HEVC 编码器会被换成对应的 H.264 编码器（`hevc_nvenc` →
     ///   `h264_nvenc`、`libx265` → `libx264`），兜底编码器同步换成 `libx264`。
-    pub fn for_consumer(spec: &str, max_width: u32, consumer: DecodeConsumer) -> Self {
+    pub fn for_consumer(
+        spec: &str,
+        max_width: u32,
+        consumer: DecodeConsumer,
+        encoder_policy: liuguang_core::config::TranscodeEncoder,
+    ) -> Self {
+        use liuguang_core::config::TranscodeEncoder;
         let parsed = Self::parse(spec, max_width);
-        match consumer {
+        let mut profile = match consumer {
             DecodeConsumer::Vaapi => parsed,
             DecodeConsumer::GStreamer => {
                 let limit = if max_width == 0 {
@@ -110,21 +120,42 @@ impl TranscodeProfile {
                     fallback_encoder: "libx264".to_string(),
                     codec: "h264",
                     container: Container::Mp4,
+                    allow_cpu_fallback: true,
                 }
             }
+        };
+        // 编码器策略：CPU 只用软件编码器（这就是"cpu 编码缺失"的修复点——以前只有
+        // NVENC 失败后的兜底，没有"明确选 CPU"的入口）；GPU 关掉 CPU 兜底，免得
+        // 用户明确要求硬编时后台又悄悄跑满 CPU。
+        match encoder_policy {
+            TranscodeEncoder::Auto => {}
+            TranscodeEncoder::Gpu => profile.allow_cpu_fallback = false,
+            TranscodeEncoder::Cpu => {
+                let cpu = if profile.codec == "h264" {
+                    "libx264"
+                } else {
+                    "libx265"
+                };
+                profile.encoder = cpu.to_string();
+                profile.fallback_encoder = cpu.to_string();
+                profile.extra_args.clear();
+                profile.allow_cpu_fallback = false;
+            }
         }
+        profile
     }
 
     /// 参与缓存 key 的片段（编码器/参数/宽度/**编码/容器**任一变化都要重转）。
     pub fn key_fragment(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             self.encoder,
             self.extra_args.join(" "),
             self.max_width,
             self.fallback_encoder,
             self.codec,
-            self.container.as_str()
+            self.container.as_str(),
+            self.allow_cpu_fallback
         )
     }
 }
@@ -142,7 +173,7 @@ fn h264_encoder_for(encoder: &str) -> String {
 }
 
 /// 一个转码任务的输入。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct JobSpec {
     /// 源文件（绝对路径，**只读**）。
     pub source: PathBuf,
@@ -160,6 +191,53 @@ pub struct JobSpec {
     /// 不再用设备级 `detect_consumer()` 决定 target。任务自带的 profile 也保证
     /// "提交时算的 key"与"worker 实际跑的编码参数"永远是同一份。
     pub profile: TranscodeProfile,
+    /// HDR→SDR tone mapping 参数（`None` = 源不是 HDR，或配置成不做）。
+    pub tonemap: Option<TonemapSpec>,
+    /// 源是否 10/12bit：即使不是 HDR，也要用 `zscale` 做带抖动的 10→8bit 转换；
+    /// 直接 `-pix_fmt yuv420p` 截断会出现可见色带。
+    pub source_high_bit_depth: bool,
+}
+
+/// HDR→SDR tone mapping 参数（ffmpeg 滤镜链的输入，便于单测与缓存 key）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TonemapSpec {
+    /// `hable` / `mobius` / `reinhard`。
+    pub curve: &'static str,
+    /// 源峰值亮度（nits）。
+    pub peak_nits: u32,
+    /// 参考白（nits）。
+    pub reference_white_nits: u32,
+    /// 高光去饱和强度（0..=2）。
+    pub desaturation: f32,
+}
+
+impl TonemapSpec {
+    /// 从配置构造；`None` = 不 tone map（非 HDR 素材强行走 PQ→SDR 只会变灰）。
+    #[must_use]
+    pub fn from_config(
+        config: &liuguang_core::config::MediaConfig,
+        hdr: bool,
+    ) -> Option<TonemapSpec> {
+        let curve = config.hdr_tonemap.filter_curve()?;
+        if !hdr {
+            return None;
+        }
+        Some(TonemapSpec {
+            curve,
+            peak_nits: config.hdr_peak_nits.clamp(100, 10_000),
+            reference_white_nits: config.hdr_reference_white_nits.clamp(50, 500),
+            desaturation: config.hdr_desaturation.clamp(0.0, 2.0),
+        })
+    }
+
+    /// 缓存 key 片段：参数变化必须重新转码（否则旧缓存会一直沿用旧画面）。
+    #[must_use]
+    pub fn key_fragment(&self) -> String {
+        format!(
+            "{}|{}|{}|{:.2}",
+            self.curve, self.peak_nits, self.reference_white_nits, self.desaturation
+        )
+    }
 }
 
 /// 转码任务的对外视图（`prepare_media` 直接映射成 `PrepareMediaResult`）。
@@ -197,7 +275,12 @@ pub enum TranscodeEvent {
 /// 缓存 key：`sha256(路径 | 大小 | mtime | profile | 目标宽度)`。
 ///
 /// 见 [`sha256_hex`]（本仓库没有 `sha2` 依赖，自带一份实现）。
-pub fn cache_key(source: &Path, profile: &TranscodeProfile, target_width: u32) -> Option<String> {
+pub fn cache_key(
+    source: &Path,
+    profile: &TranscodeProfile,
+    target_width: u32,
+    tone_fragment: &str,
+) -> Option<String> {
     let metadata = std::fs::metadata(source).ok()?;
     let mtime = metadata
         .modified()
@@ -219,6 +302,9 @@ pub fn cache_key(source: &Path, profile: &TranscodeProfile, target_width: u32) -
     material.push_str(profile.codec);
     material.push('\u{0}');
     material.push_str(profile.container.as_str());
+    material.push('\u{0}');
+    // tone mapping 参数与"源是否高位深"也进 key：改了曲线/峰值必须重新转码。
+    material.push_str(tone_fragment);
     // key 自带容器扩展名：`cache_path_for` 只拿到 key，也要能还原出正确后缀。
     Some(format!(
         "{}.{}",
@@ -299,14 +385,32 @@ pub fn ffmpeg_args(spec: &JobSpec, profile: &TranscodeProfile, encoder: &str) ->
     } else {
         args.extend(profile.extra_args.iter().cloned());
     }
+    // 滤镜链：先把 HDR 在线性光空间里 tone map 成 SDR（`zscale` 负责解码传输曲线，
+    // `tonemap` 负责高光肩部/暗部趾部），再做缩放。**顺序不能反**：先把 4K HDR
+    // 缩到 1080p 再 tone map 会把高光细节一起抹掉。
+    let mut filters: Vec<String> = Vec::new();
+    if let Some(tonemap) = spec.tonemap.as_ref() {
+        filters.push(format!(
+            "zscale=t=linear:npl={},format=gbrpf32le,zscale=p=bt709,\
+             tonemap=tonemap={}:desat={:.2}:peak={},zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
+            tonemap.reference_white_nits, tonemap.curve, tonemap.desaturation, tonemap.peak_nits
+        ));
+    } else if spec.source_high_bit_depth {
+        // 10/12bit 但没开 tone map：至少走 zscale 的带抖动 10→8bit 转换，
+        // 直接 `-pix_fmt yuv420p` 截断会出现可见色带。
+        filters.push("zscale=t=709:m=709:r=tv,format=yuv420p".to_string());
+    }
     if profile.max_width > 0 {
         // 等比缩放；`min(W, iw)` 保证不把窄素材放大（H.264 目标一律带 4096 上限，
         // 不能因此把 1080p 拉成 4K）。高度取偶数（-2）避免编码器拒绝奇数尺寸。
         // 逗号是 filtergraph 的分隔符，表达式里的逗号必须转义。
-        args.extend([
-            "-vf".into(),
-            format!("scale=min({}\\,iw):-2:flags=lanczos", profile.max_width),
-        ]);
+        filters.push(format!(
+            "scale=min({}\\,iw):-2:flags=lanczos",
+            profile.max_width
+        ));
+    }
+    if !filters.is_empty() {
+        args.extend(["-vf".into(), filters.join(",")]);
     }
     args.extend([
         "-pix_fmt".into(),
@@ -487,7 +591,12 @@ impl Transcoder {
             TranscodePolicy::Auto => find_in_path("ffmpeg"),
             TranscodePolicy::Program(path) => Some(path.clone()),
         };
-        let profile = TranscodeProfile::for_consumer(profile_spec, max_width, consumer);
+        let profile = TranscodeProfile::for_consumer(
+            profile_spec,
+            max_width,
+            consumer,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
         tracing::info!(
             consumer = consumer.as_str(),
             codec = profile.codec,
@@ -619,8 +728,17 @@ impl Transcoder {
     ///
     /// `classify` 判 `NeedsConversion` 时给的 target 就来自同一份计算，
     /// 所以"判定说转成什么"与"worker 真的转成什么"不会再分叉。
-    pub fn profile_for(&self, consumer: DecodeConsumer) -> TranscodeProfile {
-        TranscodeProfile::for_consumer(&self.profile_spec, self.profile_max_width, consumer)
+    pub fn profile_for(
+        &self,
+        consumer: DecodeConsumer,
+        encoder_policy: liuguang_core::config::TranscodeEncoder,
+    ) -> TranscodeProfile {
+        TranscodeProfile::for_consumer(
+            &self.profile_spec,
+            self.profile_max_width,
+            consumer,
+            encoder_policy,
+        )
     }
 
     /// 热重载转码配置，保留进行中的任务与缓存状态。
@@ -631,6 +749,7 @@ impl Transcoder {
         profile_spec: &str,
         max_width: u32,
         consumer: DecodeConsumer,
+        encoder_policy: liuguang_core::config::TranscodeEncoder,
     ) {
         let policy = TranscodePolicy::resolve(config_value, env_value);
         let program = match &policy {
@@ -644,7 +763,8 @@ impl Transcoder {
         self.env_override = env_value.map(str::to_string);
         self.profile_spec = profile_spec.to_string();
         self.profile_max_width = max_width;
-        self.profile = TranscodeProfile::for_consumer(profile_spec, max_width, consumer);
+        self.profile =
+            TranscodeProfile::for_consumer(profile_spec, max_width, consumer, encoder_policy);
     }
 
     /// 找不到 ffmpeg 时的可操作提示。
@@ -786,7 +906,13 @@ impl Transcoder {
 
         if let Some(job) = self.jobs.get(&source) {
             let reusable = match job.state {
-                PrepareState::Ready | PrepareState::Running | PrepareState::Queued => !force,
+                // Ready 只有在产物**还在磁盘上**时才算可复用：缓存目录被外部清掉
+                // （用户清理 / 另一进程删缓存）后，内存里的 Ready 已经是谎言，
+                // 继续复用会把一个不存在的路径交给播放器，表现为"切了壁纸没画面"。
+                PrepareState::Ready => {
+                    !force && job.cache_path.as_ref().is_some_and(|path| path.is_file())
+                }
+                PrepareState::Running | PrepareState::Queued => !force,
                 PrepareState::Failed => false,
             };
             if reusable {
@@ -1283,7 +1409,7 @@ fn worker(
 ) {
     let mut last_error = String::new();
     let mut encoders = vec![profile.encoder.clone()];
-    if profile.fallback_encoder != profile.encoder {
+    if profile.allow_cpu_fallback && profile.fallback_encoder != profile.encoder {
         encoders.push(profile.fallback_encoder.clone());
     }
     for encoder in encoders {
@@ -1614,13 +1740,15 @@ mod tests {
             duration_ms: Some(10_000),
             limit_seconds: None,
             profile: profile(),
+            tonemap: None,
+            source_high_bit_depth: false,
         }
     }
 
     /// 按真实 cache key 造 spec（F4 的"key 变化"场景要用）。
     fn spec_for(source: &Path, dir: &Path) -> JobSpec {
         let profile = profile();
-        let key = cache_key(source, &profile, profile.max_width).unwrap();
+        let key = cache_key(source, &profile, profile.max_width, "").unwrap();
         JobSpec {
             source: source.to_path_buf(),
             cache_path: dir.join(format!("{key}.mkv")),
@@ -1628,7 +1756,107 @@ mod tests {
             duration_ms: Some(1000),
             limit_seconds: None,
             profile,
+            tonemap: None,
+            source_high_bit_depth: false,
         }
+    }
+
+    /// HDR 素材才插 tone map；SDR 素材一个滤镜都不加（避免白转一遍）。
+    #[test]
+    fn tonemap_spec_is_only_built_for_hdr_sources() {
+        let media = liuguang_core::config::MediaConfig::default();
+        assert!(TonemapSpec::from_config(&media, false).is_none());
+        let spec = TonemapSpec::from_config(&media, true).expect("HDR 素材应有 tone map");
+        assert_eq!(spec.curve, "hable");
+        assert_eq!(spec.peak_nits, 1000);
+        assert_eq!(spec.reference_white_nits, 100);
+        assert!((spec.desaturation - 1.0).abs() < f32::EPSILON);
+
+        // `hdr_tonemap = none`：明确关闭 tone map（只做位深抖动）。
+        let off = liuguang_core::config::MediaConfig {
+            hdr_tonemap: liuguang_core::config::HdrTonemap::None,
+            ..Default::default()
+        };
+        assert!(TonemapSpec::from_config(&off, true).is_none());
+    }
+
+    /// CPU 策略必须真的换成 libx265/libx264，并且不再尝试 NVENC。
+    #[test]
+    fn cpu_encoder_policy_uses_software_encoders() {
+        let vaapi = TranscodeProfile::for_consumer(
+            "hevc_nvenc -b:v 20M",
+            0,
+            DecodeConsumer::Vaapi,
+            liuguang_core::config::TranscodeEncoder::Cpu,
+        );
+        assert_eq!(vaapi.encoder, "libx265");
+        assert_eq!(vaapi.fallback_encoder, "libx265");
+        assert!(vaapi.extra_args.is_empty(), "CPU 策略不能带 NVENC 专属参数");
+        assert!(!vaapi.allow_cpu_fallback);
+
+        let gstreamer = TranscodeProfile::for_consumer(
+            "hevc_nvenc -b:v 20M",
+            0,
+            DecodeConsumer::GStreamer,
+            liuguang_core::config::TranscodeEncoder::Cpu,
+        );
+        assert_eq!(gstreamer.encoder, "libx264");
+
+        // GPU 策略：保留 NVENC，但**不许**偷偷回 CPU。
+        let gpu = TranscodeProfile::for_consumer(
+            "hevc_nvenc -b:v 20M",
+            0,
+            DecodeConsumer::Vaapi,
+            liuguang_core::config::TranscodeEncoder::Gpu,
+        );
+        assert_eq!(gpu.encoder, "hevc_nvenc");
+        assert!(!gpu.allow_cpu_fallback);
+        // auto 才允许失败回 CPU。
+        let auto = TranscodeProfile::for_consumer(
+            "hevc_nvenc -b:v 20M",
+            0,
+            DecodeConsumer::Vaapi,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
+        assert!(auto.allow_cpu_fallback);
+    }
+
+    /// 滤镜链必须包含线性化 + tone map + 回到 BT.709，且缩放放在最后。
+    #[test]
+    fn hdr_filter_chain_tonemaps_before_scaling() {
+        let chart = TonemapSpec {
+            curve: "hable",
+            peak_nits: 1000,
+            reference_white_nits: 100,
+            desaturation: 1.0,
+        };
+        let dir = temp_dir("hdr-filter");
+        let source = dir.path().join("in.mp4");
+        std::fs::write(&source, b"x").unwrap();
+        let mut spec = spec_for(&source, dir.path());
+        spec.tonemap = Some(chart);
+        spec.profile.max_width = 1920;
+        let args = ffmpeg_args(&spec, &spec.profile, &spec.profile.encoder).join(" ");
+        assert!(args.contains("zscale=t=linear:npl=100"), "{args}");
+        assert!(args.contains("tonemap=tonemap=hable"), "{args}");
+        assert!(args.contains("zscale=t=bt709:m=bt709:r=tv"), "{args}");
+        let tone_at = args.find("tonemap=tonemap=hable").unwrap();
+        let scale_at = args.find("scale=min(1920").unwrap();
+        assert!(tone_at < scale_at, "必须先 tone map 再缩放：{args}");
+    }
+
+    /// 10bit 但没开 tone map：仍然要做带抖动的位深转换，而不是直接截断。
+    #[test]
+    fn high_bit_depth_without_tonemap_uses_dithered_zscale() {
+        let dir = temp_dir("hdr-dither");
+        let source = dir.path().join("in.mkv");
+        std::fs::write(&source, b"x").unwrap();
+        let mut spec = spec_for(&source, dir.path());
+        spec.tonemap = None;
+        spec.source_high_bit_depth = true;
+        let args = ffmpeg_args(&spec, &spec.profile, &spec.profile.encoder).join(" ");
+        assert!(args.contains("zscale=t=709:m=709:r=tv"), "{args}");
+        assert!(!args.contains("tonemap="), "{args}");
     }
 
     /// 独占的临时目录；**用例结束自动删除**（临时目录不是垃圾场）。
@@ -1740,53 +1968,53 @@ mod tests {
         let dir = temp_dir("key");
         let source = dir.join("a.mp4");
         std::fs::write(&source, b"first").unwrap();
-        let base = cache_key(&source, &profile(), 0).unwrap();
+        let base = cache_key(&source, &profile(), 0, "").unwrap();
 
         // 同一份文件 → 稳定。
-        assert_eq!(cache_key(&source, &profile(), 0).unwrap(), base);
+        assert_eq!(cache_key(&source, &profile(), 0, "").unwrap(), base);
 
         // 大小变化。
         std::fs::write(&source, b"second-and-longer").unwrap();
-        let after_size = cache_key(&source, &profile(), 0).unwrap();
+        let after_size = cache_key(&source, &profile(), 0, "").unwrap();
         assert_ne!(base, after_size);
 
         // profile 变化（换编码器 / 换码率 / 换兜底）。
         let mut other = profile();
         other.extra_args = vec!["-b:v".to_string(), "8M".to_string()];
-        assert_ne!(base, cache_key(&source, &other, 0).unwrap());
+        assert_ne!(base, cache_key(&source, &other, 0, "").unwrap());
         let mut renamed = profile();
         renamed.encoder = "libx265".to_string();
-        assert_ne!(base, cache_key(&source, &renamed, 0).unwrap());
+        assert_ne!(base, cache_key(&source, &renamed, 0, "").unwrap());
 
         // 目标宽度变化（8K 降 4K 与不降是两份缓存）。
-        assert_ne!(base, cache_key(&source, &profile(), 3840).unwrap());
+        assert_ne!(base, cache_key(&source, &profile(), 3840, "").unwrap());
 
         // 路径变化（同名不同目录）。
         let copy = dir.join("b.mp4");
         std::fs::copy(&source, &copy).unwrap();
         assert_ne!(
-            cache_key(&source, &profile(), 0).unwrap(),
-            cache_key(&copy, &profile(), 0).unwrap()
+            cache_key(&source, &profile(), 0, "").unwrap(),
+            cache_key(&copy, &profile(), 0, "").unwrap()
         );
 
         // mtime 变化。
         let touched = dir.join("c.mp4");
         std::fs::write(&touched, b"first").unwrap();
-        let before = cache_key(&touched, &profile(), 0).unwrap();
+        let before = cache_key(&touched, &profile(), 0, "").unwrap();
         std::thread::sleep(std::time::Duration::from_millis(20));
         let file = std::fs::OpenOptions::new()
             .write(true)
             .open(&touched)
             .unwrap();
         file.set_modified(std::time::SystemTime::now()).unwrap();
-        assert_ne!(before, cache_key(&touched, &profile(), 0).unwrap());
+        assert_ne!(before, cache_key(&touched, &profile(), 0, "").unwrap());
 
         let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
     fn cache_key_is_none_for_missing_files() {
-        assert!(cache_key(Path::new("/nonexistent/nope.mp4"), &profile(), 0).is_none());
+        assert!(cache_key(Path::new("/nonexistent/nope.mp4"), &profile(), 0, "").is_none());
     }
 
     #[test]
@@ -1927,6 +2155,32 @@ mod tests {
         let view = transcoder.submit(spec(&dir.join("in.mp4"), dir.join("out.mkv")), false);
         assert_eq!(view.state, PrepareState::Failed);
         assert!(view.message.unwrap_or_default().contains("关闭"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn vanished_cache_is_requeued_instead_of_reused() {
+        let dir = temp_dir("vanish");
+        let source = dir.join("in.mp4");
+        std::fs::write(&source, b"x").unwrap();
+        let mut transcoder = Transcoder::new(
+            TranscodePolicy::Program("/bin/true".into()),
+            Some("/bin/true".to_string()),
+            profile(),
+        );
+        let job = spec_for(&source, &dir);
+        std::fs::write(&job.cache_path, b"cached").unwrap();
+        assert_eq!(
+            transcoder.submit(job.clone(), false).state,
+            PrepareState::Ready
+        );
+        // 缓存被外部删掉：内存里的 Ready 不该继续骗人。
+        std::fs::remove_file(&job.cache_path).unwrap();
+        let view = transcoder.submit(job.clone(), false);
+        assert_ne!(view.state, PrepareState::Ready, "缓存文件没了就不能算命中");
+        assert_eq!(view.cache_path, None);
+        assert_eq!(transcoder.ready_cache(&source, &job.key), None);
+        transcoder.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -2221,6 +2475,7 @@ mod tests {
         let dir = temp_dir("e2e");
         // NVENC 可能不在，直接指定 libx265 保证确定性（也顺带验证 fallback 分支的 preset）。
         let profile = TranscodeProfile {
+            allow_cpu_fallback: true,
             encoder: "libx265".to_string(),
             extra_args: Vec::new(),
             max_width: 1920,
@@ -2273,7 +2528,12 @@ mod tests {
     #[test]
     fn gstreamer_profile_switches_to_h264_mp4() {
         // VA-API 构型：配置原样（hevc_nvenc + mkv）。
-        let vaapi = TranscodeProfile::for_consumer("hevc_nvenc -b:v 20M", 0, DecodeConsumer::Vaapi);
+        let vaapi = TranscodeProfile::for_consumer(
+            "hevc_nvenc -b:v 20M",
+            0,
+            DecodeConsumer::Vaapi,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
         assert_eq!(vaapi.codec, "hevc");
         assert_eq!(vaapi.container, Container::Mkv);
         assert_eq!(vaapi.encoder, "hevc_nvenc");
@@ -2281,8 +2541,12 @@ mod tests {
         assert_eq!(vaapi.max_width, 0);
 
         // 纯 GStreamer 构型：强制 h264 + mp4，宽上限 4096，兜底 libx264。
-        let gst =
-            TranscodeProfile::for_consumer("hevc_nvenc -b:v 20M", 0, DecodeConsumer::GStreamer);
+        let gst = TranscodeProfile::for_consumer(
+            "hevc_nvenc -b:v 20M",
+            0,
+            DecodeConsumer::GStreamer,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
         assert_eq!(gst.codec, "h264");
         assert_eq!(gst.container, Container::Mp4);
         assert_eq!(gst.encoder, "h264_nvenc");
@@ -2291,18 +2555,30 @@ mod tests {
         assert_eq!(gst.extra_args, vec!["-b:v".to_string(), "20M".to_string()]);
 
         // 配置的宽度上限更小时听配置的（但不会超过 4096）。
-        let small =
-            TranscodeProfile::for_consumer("libx265 -crf 20", 1920, DecodeConsumer::GStreamer);
+        let small = TranscodeProfile::for_consumer(
+            "libx265 -crf 20",
+            1920,
+            DecodeConsumer::GStreamer,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
         assert_eq!(small.max_width, 1920);
         assert_eq!(small.encoder, "libx264");
         assert_eq!(small.fallback_encoder, "libx264");
-        let huge =
-            TranscodeProfile::for_consumer("libx265 -crf 20", 8192, DecodeConsumer::GStreamer);
+        let huge = TranscodeProfile::for_consumer(
+            "libx265 -crf 20",
+            8192,
+            DecodeConsumer::GStreamer,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
         assert_eq!(huge.max_width, H264_HARDWARE_MAX_WIDTH);
 
         // 已经是 h264 的编码器保持不变。
-        let custom =
-            TranscodeProfile::for_consumer("libx264 -crf 23", 0, DecodeConsumer::GStreamer);
+        let custom = TranscodeProfile::for_consumer(
+            "libx264 -crf 23",
+            0,
+            DecodeConsumer::GStreamer,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
         assert_eq!(custom.encoder, "libx264");
     }
 
@@ -2311,11 +2587,20 @@ mod tests {
         let dir = temp_dir("t26key");
         let source = dir.join("clip.mp4");
         std::fs::write(&source, b"not-a-real-video").unwrap();
-        let vaapi = TranscodeProfile::for_consumer("hevc_nvenc -b:v 20M", 0, DecodeConsumer::Vaapi);
-        let gst =
-            TranscodeProfile::for_consumer("hevc_nvenc -b:v 20M", 0, DecodeConsumer::GStreamer);
-        let vaapi_key = cache_key(&source, &vaapi, vaapi.max_width).unwrap();
-        let gst_key = cache_key(&source, &gst, gst.max_width).unwrap();
+        let vaapi = TranscodeProfile::for_consumer(
+            "hevc_nvenc -b:v 20M",
+            0,
+            DecodeConsumer::Vaapi,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
+        let gst = TranscodeProfile::for_consumer(
+            "hevc_nvenc -b:v 20M",
+            0,
+            DecodeConsumer::GStreamer,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
+        let vaapi_key = cache_key(&source, &vaapi, vaapi.max_width, "").unwrap();
+        let gst_key = cache_key(&source, &gst, gst.max_width, "").unwrap();
         assert_ne!(vaapi_key, gst_key, "两种构型不得互相命中对方的缓存");
         assert!(vaapi_key.ends_with(".mkv"), "{vaapi_key}");
         assert!(gst_key.ends_with(".mp4"), "{gst_key}");
@@ -2337,8 +2622,12 @@ mod tests {
     #[test]
     fn mp4_targets_use_the_mp4_muxer_and_part_suffix() {
         let dir = temp_dir("t26args");
-        let gst =
-            TranscodeProfile::for_consumer("hevc_nvenc -b:v 20M", 0, DecodeConsumer::GStreamer);
+        let gst = TranscodeProfile::for_consumer(
+            "hevc_nvenc -b:v 20M",
+            0,
+            DecodeConsumer::GStreamer,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
         let spec = spec(&dir.join("in.mp4"), dir.join("out.mp4"));
         let args = ffmpeg_args(&spec, &gst, "h264_nvenc");
         let joined = args.join(" ");
@@ -2357,10 +2646,16 @@ mod tests {
     #[test]
     fn profile_for_follows_the_output_consumer() {
         let transcoder = Transcoder::new(TranscodePolicy::Auto, None, profile());
-        let vaapi = transcoder.profile_for(DecodeConsumer::Vaapi);
+        let vaapi = transcoder.profile_for(
+            DecodeConsumer::Vaapi,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
         assert_eq!(vaapi.codec, "hevc");
         assert_eq!(vaapi.container, Container::Mkv);
-        let gstreamer = transcoder.profile_for(DecodeConsumer::GStreamer);
+        let gstreamer = transcoder.profile_for(
+            DecodeConsumer::GStreamer,
+            liuguang_core::config::TranscodeEncoder::Auto,
+        );
         assert_eq!(gstreamer.codec, "h264");
         assert_eq!(gstreamer.container, Container::Mp4);
         assert_eq!(gstreamer.encoder, "h264_nvenc");
@@ -2370,8 +2665,8 @@ mod tests {
         let dir = temp_dir("t37-profile-for");
         let source = dir.join("clip.mp4");
         std::fs::write(&source, b"placeholder").unwrap();
-        let mkv = cache_key(&source, &vaapi, vaapi.max_width).unwrap();
-        let mp4 = cache_key(&source, &gstreamer, gstreamer.max_width).unwrap();
+        let mkv = cache_key(&source, &vaapi, vaapi.max_width, "").unwrap();
+        let mp4 = cache_key(&source, &gstreamer, gstreamer.max_width, "").unwrap();
         assert_ne!(mkv, mp4);
         assert!(mkv.ends_with(".mkv"), "{mkv}");
         assert!(mp4.ends_with(".mp4"), "{mp4}");

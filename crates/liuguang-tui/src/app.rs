@@ -369,6 +369,12 @@ impl<C: Session> App<C> {
                         return;
                     }
                 }
+                // 旧 daemon 不认识 get_media_options：失败时静默保留默认值。
+                if let Ok(opts) = self.client.get_media_options() {
+                    self.state.hdr_tonemap = opts.hdr_tonemap;
+                    self.state.hdr_peak_nits = opts.hdr_peak_nits;
+                    self.state.transcode_encoder = opts.transcode_encoder;
+                }
                 match self.client.outputs() {
                     Ok(o) => {
                         if self.state.selected_output.is_none() {
@@ -559,6 +565,35 @@ impl<C: Session> App<C> {
             Effect::Reload => {
                 let r = self.client.reload();
                 self.report("重载配置", r);
+            }
+            Effect::SetMediaOptions {
+                hdr_tonemap,
+                hdr_peak_nits,
+                transcode_encoder,
+            } => {
+                let params = liuguang_ipc::protocol::SetMediaOptionsParams {
+                    hdr_tonemap,
+                    hdr_peak_nits,
+                    transcode_encoder,
+                };
+                match self.client.set_media_options(&params) {
+                    Ok(info) => {
+                        self.state.hdr_tonemap = info.hdr_tonemap.clone();
+                        self.state.hdr_peak_nits = info.hdr_peak_nits;
+                        self.state.transcode_encoder = info.transcode_encoder.clone();
+                        self.state.notify(
+                            NotificationKind::Info,
+                            format!(
+                                "运行时已更新：HDR 映射 {} / 峰值 {} nits / 编码器 {}（按 S 保存配置）",
+                                info.hdr_tonemap, info.hdr_peak_nits, info.transcode_encoder
+                            ),
+                        );
+                    }
+                    Err(e) => self.state.notify(
+                        NotificationKind::Error,
+                        format!("HDR/转码选项下发失败：{e}"),
+                    ),
+                }
             }
             Effect::SetTransition(p) => {
                 let params = liuguang_ipc::TransitionParams {

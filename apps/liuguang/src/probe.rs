@@ -127,6 +127,8 @@ fn image_details(
         duration_ms: None,
         codec: Some(codec.to_string()),
         pix_fmt: pix_fmt.map(str::to_string),
+        color_transfer: None,
+        color_primaries: None,
     })
 }
 
@@ -316,7 +318,13 @@ fn probe_iso_bmff(mut file: File) -> Option<MediaDetails> {
             let mut payload = Vec::with_capacity(payload_len as usize);
             file.seek(SeekFrom::Start(payload_at)).ok()?;
             file.take(payload_len).read_to_end(&mut payload).ok()?;
-            return parse_moov(&payload);
+            let mut details = parse_moov(&payload);
+            if let Some(details) = details.as_mut() {
+                let (primaries, transfer) = parse_nclx(&payload);
+                details.color_primaries = primaries;
+                details.color_transfer = transfer;
+            }
+            return details;
         }
         at = at.checked_add(box_len)?;
     }
@@ -401,6 +409,8 @@ pub fn parse_moov(moov: &[u8]) -> Option<MediaDetails> {
         fps_millihz,
         duration_ms,
         codec,
+        color_transfer: None,
+        color_primaries: None,
         pix_fmt: None,
     })
 }
@@ -500,6 +510,55 @@ fn track_fps_millihz(trak: &[u8]) -> Option<u32> {
     u32::try_from(millihz).ok()
 }
 
+// ---------------------------------------------------------------- 色彩元数据
+
+/// MP4 `colr` box 里的 `nclx` 载荷：原色 + 传输特性（HDR10 判定就靠它）。
+///
+/// 布局：`colr` 的 payload 是 ``colour_type(4) + primaries(2) + transfer(2) + matrix(2)
+/// + full_range(1)``；`moov` 里 `colr` 只有一处或极少数几处。
+///
+/// 直接在 moov 缓冲里找 `nclx` 四字节标记，比下钻 `stsd` 样本描述更稳（也覆盖 MOV）。
+fn parse_nclx(buf: &[u8]) -> (Option<String>, Option<String>) {
+    const MARK: &[u8; 4] = b"nclx";
+    let Some(at) = buf.windows(4).position(|w| w == MARK) else {
+        return (None, None);
+    };
+    let Some(primaries) = buf.get(at + 4..at + 6) else {
+        return (None, None);
+    };
+    let Some(transfer) = buf.get(at + 6..at + 8) else {
+        return (None, None);
+    };
+    let primaries = u16::from_be_bytes([primaries[0], primaries[1]]);
+    let transfer = u16::from_be_bytes([transfer[0], transfer[1]]);
+    (
+        primaries_name(u64::from(primaries)).map(str::to_string),
+        transfer_name(u64::from(transfer)).map(str::to_string),
+    )
+}
+
+/// ISO/IEC 23001-8 的传输特性编号 → ffmpeg 命名（只列常用值，其余 `None`）。
+fn transfer_name(value: u64) -> Option<&'static str> {
+    match value {
+        1 => Some("bt709"),
+        8 => Some("linear"),
+        13 => Some("iec61966-2-1"),
+        16 => Some("smpte2084"),
+        18 => Some("arib-std-b67"),
+        _ => None,
+    }
+}
+
+/// ISO/IEC 23001-8 的原色编号 → ffmpeg 命名。
+fn primaries_name(value: u64) -> Option<&'static str> {
+    match value {
+        1 => Some("bt709"),
+        5 => Some("bt470bg"),
+        9 => Some("bt2020"),
+        _ => None,
+    }
+}
+
 // ---------------------------------------------------------------- Matroska / WebM
 
 /// EBML 元素 ID（保留标记位，直接用原始数值比较）。
@@ -509,6 +568,9 @@ const INFO: u64 = 0x1549_A966;
 const TRACKS: u64 = 0x1654_AE6B;
 const TRACK_ENTRY: u64 = 0xAE;
 const VIDEO: u64 = 0xE0;
+const COLOUR: u64 = 0x55B0;
+const COLOUR_TRANSFER: u64 = 0x55BA;
+const COLOUR_PRIMARIES: u64 = 0x55BB;
 const TRACK_TYPE: u64 = 0x83;
 const CODEC_ID: u64 = 0x86;
 // EBML ID 是 1–4 字节的变长整数；这三个是 3 字节 ID，按 4 位一组写出完整宽度，
@@ -525,6 +587,8 @@ const DURATION: u64 = 0x4489;
 /// 一条轨道的关键元数据。
 #[derive(Default)]
 struct Track {
+    colour_transfer: Option<u64>,
+    colour_primaries: Option<u64>,
     kind: Option<u64>,
     codec: Option<String>,
     default_duration_ns: Option<u64>,
@@ -584,6 +648,12 @@ pub fn parse_mkv(buf: &[u8]) -> Option<MediaDetails> {
         duration_ms,
         codec: video.codec,
         pix_fmt: None,
+        color_transfer: video
+            .colour_transfer
+            .and_then(|v| transfer_name(v).map(str::to_string)),
+        color_primaries: video
+            .colour_primaries
+            .and_then(|v| primaries_name(v).map(str::to_string)),
     })
 }
 
@@ -621,6 +691,19 @@ fn walk_ebml(buf: &[u8], mut at: usize, end: usize, depth: u32, mkv: &mut Mkv) -
             }
             VIDEO => {
                 walk_ebml(buf, payload_at, payload_end, depth + 1, mkv)?;
+            }
+            COLOUR => {
+                walk_ebml(buf, payload_at, payload_end, depth + 1, mkv)?;
+            }
+            COLOUR_TRANSFER => {
+                if let Some(t) = mkv.current.as_mut() {
+                    t.colour_transfer = read_uint(payload);
+                }
+            }
+            COLOUR_PRIMARIES => {
+                if let Some(t) = mkv.current.as_mut() {
+                    t.colour_primaries = read_uint(payload);
+                }
             }
             TRACK_TYPE => {
                 if let Some(t) = mkv.current.as_mut() {
@@ -746,6 +829,20 @@ mod tests {
         out.extend_from_slice(name);
         out.extend_from_slice(payload);
         out
+    }
+
+    #[test]
+    fn nclx_box_yields_primaries_and_transfer() {
+        // colr 载荷：colour_type "nclx" + primaries=9(bt2020) + transfer=16(PQ) + matrix=9 + full_range=1。
+        let mut payload = b"nclx".to_vec();
+        payload.extend_from_slice(&[0, 9, 0, 16, 0, 9, 1]);
+        let buf = bx(b"colr", &payload);
+        assert_eq!(
+            parse_nclx(&buf),
+            (Some("bt2020".to_string()), Some("smpte2084".to_string()))
+        );
+        // 没有 nclx 标记就不是色彩盒（老 SDR 文件常见）。
+        assert_eq!(parse_nclx(b"no colour box here"), (None, None));
     }
 
     /// 拼一个 `moov`：mvhd(时长 12.345s) + trak(hdlr=vide, stsd=avc1 1920x1080,

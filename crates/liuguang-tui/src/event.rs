@@ -59,6 +59,10 @@ pub enum Action {
     PlaylistNew,
     /// 播放列表：编辑当前选中项。
     PlaylistEdit,
+    /// 系统页：切换 HDR tone mapping 曲线（**立即下发运行时**）。
+    CycleTonemap,
+    /// 系统页：切换转码编码器策略（**立即下发运行时**）。
+    CycleEncoder,
     /// 播放列表：顺序/随机切换。
     PlaylistCycleMode,
     /// 播放列表：间隔 ±（秒）。
@@ -202,6 +206,15 @@ pub enum Effect {
     Resume(Option<String>),
     /// 重载配置。
     Reload,
+    /// **只改运行时**的 HDR/转码选项（持久化走 `SaveConfig`）。
+    SetMediaOptions {
+        /// 新的 tone mapping 曲线 id；`None` = 不变。
+        hdr_tonemap: Option<String>,
+        /// 新的峰值亮度；`None` = 不变。
+        hdr_peak_nits: Option<u32>,
+        /// 新的编码器策略 id；`None` = 不变。
+        transcode_encoder: Option<String>,
+    },
     /// 应用转场参数。
     SetTransition(TransitionParamsOwned),
     /// 更新/新建播放列表（**只改运行时**；落盘走 `SaveConfig`）。
@@ -353,6 +366,14 @@ pub fn action_for(state: &AppState, key: KeyEvent) -> Option<Action> {
         return Some(Action::ApplyTransition);
     }
     // 2.5) 静态/播放列表页键。
+    // 2.45) 系统页：HDR/转码选项（只改运行时，落盘仍靠 `S`）。
+    if state.page == Page::System && !ctrl {
+        match key.code {
+            KeyCode::Char('t') => return Some(Action::CycleTonemap),
+            KeyCode::Char('e') => return Some(Action::CycleEncoder),
+            _ => {}
+        }
+    }
     if state.page == Page::Static && !ctrl {
         match key.code {
             KeyCode::Char('a') => return Some(Action::StaticSet),
@@ -698,6 +719,24 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
             state.playlist_begin_new();
         }
         Action::PlaylistEdit => state.playlist_begin_edit(),
+        Action::CycleTonemap => {
+            let next = next_id(&crate::model::TONEMAP_IDS, &state.hdr_tonemap);
+            state.hdr_tonemap.clone_from(&next);
+            effects.push(Effect::SetMediaOptions {
+                hdr_tonemap: Some(next),
+                hdr_peak_nits: None,
+                transcode_encoder: None,
+            });
+        }
+        Action::CycleEncoder => {
+            let next = next_id(&crate::model::ENCODER_IDS, &state.transcode_encoder);
+            state.transcode_encoder.clone_from(&next);
+            effects.push(Effect::SetMediaOptions {
+                hdr_tonemap: None,
+                hdr_peak_nits: None,
+                transcode_encoder: Some(next),
+            });
+        }
         Action::PlaylistCycleMode => state.playlist_cycle_mode(),
         Action::PlaylistInterval(delta) => state.playlist_interval_delta(delta),
         Action::PlaylistToggleVideoEnd => state.playlist_toggle_video_end(),
@@ -1064,6 +1103,11 @@ fn targets(state: &AppState) -> Vec<Option<String>> {
 }
 
 /// 只做"形状"检查：**不是**安全边界（白名单/规范化在 daemon）。
+fn next_id(ids: &[&'static str], current: &str) -> String {
+    let idx = ids.iter().position(|id| *id == current).unwrap_or(0);
+    ids[(idx + 1) % ids.len()].to_string()
+}
+
 pub fn is_absolute_server_path(path: &str) -> bool {
     let t = path.trim();
     t.starts_with('/') && !t.starts_with("//") && !t.contains('\0')

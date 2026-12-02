@@ -89,6 +89,13 @@ pub enum Method {
     SetOutputTransform,
     /// 原子写回配置文件（未授权用户明确拒绝）。
     SaveConfig,
+    /// 读取 HDR/转码的可配置项（TUI 用来显示当前值）。
+    GetMediaOptions,
+    /// **只改运行时**的 HDR/转码选项（持久化走 [`Method::SaveConfig`]）。
+    ///
+    /// 参数见 [`SetMediaOptionsParams`]；返回应用后的完整值
+    /// （[`MediaOptionsInfo`]），调用方不必再查一次。
+    SetMediaOptions,
     /// 设为**静态壁纸**（最高优先级：暂停播放列表并记住位置，静止显示该图）。
     ///
     /// ⚠️ **协议已声明、运行时行为尚未实现**（见 [`Method::awaits_handler`]）：
@@ -139,6 +146,8 @@ impl Method {
             Self::DeletePlaylist => "delete_playlist",
             Self::SetOutputTransform => "set_output_transform",
             Self::SaveConfig => "save_config",
+            Self::GetMediaOptions => "get_media_options",
+            Self::SetMediaOptions => "set_media_options",
             Self::SetStaticWallpaper => "set_static_wallpaper",
             Self::ClearStaticWallpaper => "clear_static_wallpaper",
         }
@@ -841,6 +850,52 @@ pub struct MediaDetails {
     /// 像素格式（如 `yuv420p` / `yuv420p10le`；只有容器里**能直接读到**时才给）。
     #[serde(default)]
     pub pix_fmt: Option<String>,
+    /// 传输特性（ffmpeg 命名：`bt709` / `smpte2084`（PQ/HDR10）/ `arib-std-b67`（HLG）…）。
+    ///
+    /// 来自 MP4 的 `colr`/`nclx` box 或 Matroska 的 `Colour` 元素；容器没写就是
+    /// `None`（此时按 SDR 处理，绝不当成 HDR 去 tone map）。
+    #[serde(default)]
+    pub color_transfer: Option<String>,
+    /// 色度原色（`bt709` / `bt2020` …）。
+    #[serde(default)]
+    pub color_primaries: Option<String>,
+}
+
+impl MediaDetails {
+    /// 是否 HDR 素材（PQ 或 HLG 传输曲线）。
+    ///
+    /// 只认容器里明确写出的传输特性：没有元数据时不会"猜成 HDR"——猜错的代价是
+    /// SDR 被强行 tone map 成灰暗画面，比不处理更糟。
+    #[must_use]
+    pub fn is_hdr(&self) -> bool {
+        matches!(
+            self.color_transfer.as_deref(),
+            Some("smpte2084" | "arib-std-b67")
+        )
+    }
+}
+
+/// HDR/转码选项的当前值（`GetMediaOptions`/`SetMediaOptions` 的返回体）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaOptionsInfo {
+    /// tone mapping 曲线 id（`auto`/`hable`/`mobius`/`reinhard`/`none`）。
+    pub hdr_tonemap: String,
+    /// 素材母版峰值亮度（nits）。
+    pub hdr_peak_nits: u32,
+    /// 转码编码器策略（`auto`/`gpu`/`cpu`）。
+    pub transcode_encoder: String,
+}
+
+/// `SetMediaOptions` 的参数：**全部可选**，只改给出的项。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SetMediaOptionsParams {
+    /// 见 [`MediaOptionsInfo::hdr_tonemap`]。
+    pub hdr_tonemap: Option<String>,
+    /// 见 [`MediaOptionsInfo::hdr_peak_nits`]。
+    pub hdr_peak_nits: Option<u32>,
+    /// 见 [`MediaOptionsInfo::transcode_encoder`]。
+    pub transcode_encoder: Option<String>,
 }
 
 /// 单条媒体项（**不含文件内容**，只有 TUI/GUI 需要的元数据）。
@@ -2397,6 +2452,8 @@ mod tests {
             duration_ms: Some(12_345),
             codec: Some("hevc".to_string()),
             pix_fmt: Some("yuv420p10le".to_string()),
+            color_transfer: Some("smpte2084".to_string()),
+            color_primaries: Some("bt2020".to_string()),
         };
         let item = MediaItem {
             details: Some(details.clone()),
@@ -2416,6 +2473,8 @@ mod tests {
             duration_ms: None,
             codec: None,
             pix_fmt: None,
+            color_transfer: Some("smpte2084".into()),
+            color_primaries: Some("bt2020".into()),
         };
         let json = serde_json::to_value(&d).unwrap();
         assert_eq!(json["fps_millihz"], serde_json::json!(23_976));

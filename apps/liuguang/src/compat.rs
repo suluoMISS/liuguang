@@ -1501,6 +1501,8 @@ mod tests {
             fps_millihz: None,
             duration_ms: None,
             codec: Some(codec.to_string()),
+            color_transfer: None,
+            color_primaries: None,
             pix_fmt: pix_fmt.map(str::to_string),
         }
     }

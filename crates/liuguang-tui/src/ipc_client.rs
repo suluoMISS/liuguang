@@ -11,9 +11,10 @@
 
 use liuguang_ipc::protocol::{
     AddSourceParams, CompatInfo, ErrorKind, EventKind, EventMessage, GetMediaParams,
-    GetMediaResult, ListMediaParams, ListMediaResult, ListSourcesResult, MediaItem, MediaSource,
-    Method, MetricsResult, OutputsResult, Playlist, RemoveSourceParams, Request, Response,
-    ScanSourceParams, ScanSourceResult, SetOutputTransformParams, SetWallpaperParams, StatusResult,
+    GetMediaResult, ListMediaParams, ListMediaResult, ListSourcesResult, MediaItem,
+    MediaOptionsInfo, MediaSource, Method, MetricsResult, OutputsResult, Playlist,
+    RemoveSourceParams, Request, Response, ScanSourceParams, ScanSourceResult,
+    SetMediaOptionsParams, SetOutputTransformParams, SetWallpaperParams, StatusResult,
     TransitionParams, UpdatePlaylistParams,
 };
 use liuguang_ipc::{NdjsonDecoder, decode_message, encode_message};
@@ -129,6 +130,17 @@ pub trait ControlClient {
     /// **持久保存**配置；返回值里只有 `verified` 代表"改动真的进了配置"
     /// （`saved` 仅表示字节写出去了 —— T25-F1 的教训）。
     fn save_config(&mut self) -> Result<liuguang_ipc::protocol::SaveConfigResult, String>;
+    /// 读取 HDR/转码选项的当前值（旧 daemon 返回 `Err`，UI 据此显示不可用）。
+    fn get_media_options(&mut self) -> Result<MediaOptionsInfo, String> {
+        Err("当前 daemon 不支持 get_media_options".to_string())
+    }
+    /// **只改运行时**的 HDR/转码选项（持久化走 `save_config`）。
+    fn set_media_options(
+        &mut self,
+        _params: &SetMediaOptionsParams,
+    ) -> Result<MediaOptionsInfo, String> {
+        Err("当前 daemon 不支持 set_media_options".to_string())
+    }
     /// 列出播放列表（t22 已提供）。
     fn list_playlists(&mut self) -> Result<Vec<liuguang_ipc::protocol::Playlist>, String>;
     /// 新增/更新播放列表（**只改运行时**；持久化走 [`ControlClient::save_config`]）。
@@ -480,6 +492,23 @@ impl ControlClient for IpcControl {
             serde_json::to_value(params).map_err(|e| e.to_string())?,
         )
         .map(|_| ())
+    }
+
+    fn get_media_options(&mut self) -> Result<MediaOptionsInfo, String> {
+        let value = self.request(Method::GetMediaOptions, serde_json::json!({}))?;
+        serde_json::from_value(value)
+            .map_err(|e| format!("INTERNAL: get_media_options 结果解析失败: {e}"))
+    }
+
+    fn set_media_options(
+        &mut self,
+        params: &SetMediaOptionsParams,
+    ) -> Result<MediaOptionsInfo, String> {
+        let payload = serde_json::to_value(params)
+            .map_err(|e| format!("INTERNAL: set_media_options 参数序列化失败: {e}"))?;
+        let value = self.request(Method::SetMediaOptions, payload)?;
+        serde_json::from_value(value)
+            .map_err(|e| format!("INTERNAL: set_media_options 结果解析失败: {e}"))
     }
 
     fn save_config(&mut self) -> Result<liuguang_ipc::protocol::SaveConfigResult, String> {

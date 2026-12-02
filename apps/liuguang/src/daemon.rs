@@ -26,10 +26,10 @@ use liuguang_ipc::protocol::{
     CpuPressureStatus, DeleteMediaParams, DeleteMediaResult, DeletePlaylistParams,
     DeletePlaylistResult, DisplayCommitStatus, DisplayMasterStatus, ErrorBody, ErrorKind,
     EventKind, EventMessage, FullscreenInfo, ListMediaResult, ListPlaylistsResult, MediaItem,
-    Method, MetricsResult, OutputParams, OutputStatus, OutputsResult, PlaylistEntry,
-    RemoveSourceParams, Request, Response, SaveConfigResult, ScanSourceParams, ScanSourceResult,
-    SetOutputTransformParams, SetWallpaperParams, StatusResult, TransitionParams,
-    UpdatePlaylistParams,
+    MediaOptionsInfo, Method, MetricsResult, OutputParams, OutputStatus, OutputsResult,
+    PlaylistEntry, RemoveSourceParams, Request, Response, SaveConfigResult, ScanSourceParams,
+    ScanSourceResult, SetMediaOptionsParams, SetOutputTransformParams, SetWallpaperParams,
+    StatusResult, TransitionParams, UpdatePlaylistParams,
 };
 use liuguang_media::FramePoll;
 use liuguang_media::prepared::prepare_image_fitted;
@@ -4383,7 +4383,8 @@ impl Runtime {
             self.backend
                 .dmabuf_modifiers_for(liuguang_vaapi::export::DRM_FORMAT_XRGB8888)
         } else {
-            Vec::new()
+            self.backend
+                .dmabuf_modifiers_for(liuguang_vaapi::export::DRM_FORMAT_NV12)
         };
         let mut candidates: Vec<PathBuf> = if forced_node {
             vec![PathBuf::from(&setting)]
@@ -5570,6 +5571,12 @@ impl Runtime {
                 liuguang_ipc::Dispatch::Reply(self.handle_set_output_transform(id, request.params))
             }
             Method::SaveConfig => liuguang_ipc::Dispatch::Reply(self.handle_save_config(id)),
+            Method::GetMediaOptions => {
+                liuguang_ipc::Dispatch::Reply(self.handle_get_media_options(id))
+            }
+            Method::SetMediaOptions => {
+                liuguang_ipc::Dispatch::Reply(self.handle_set_media_options(id, request.params))
+            }
             Method::Outputs => liuguang_ipc::Dispatch::Reply(self.handle_outputs(id)),
             Method::SetWallpaper => {
                 liuguang_ipc::Dispatch::Reply(self.handle_set(id, request.params))
@@ -6550,9 +6557,32 @@ impl Runtime {
         duration_ms: Option<u64>,
         consumer: crate::compat::DecodeConsumer,
     ) -> Result<crate::transcode::JobSpec, ErrorBody> {
-        let profile = self.transcode.profile_for(consumer);
-        let key =
-            crate::transcode::cache_key(path, &profile, profile.max_width).ok_or_else(|| {
+        let profile = self
+            .transcode
+            .profile_for(consumer, self.config.media.transcode_encoder);
+        // 源是否 HDR / 高位深：决定要不要在线性光空间 tone map（以及 10→8bit 抖动）。
+        // 这里复用 `classify_path` 的探测缓存，不会多跑一次容器解析。
+        let caps = self.hardware_caps().with_consumer(consumer);
+        let (details, _) = crate::compat::classify_path(path, "video", &caps);
+        let high_bit_depth = details
+            .as_ref()
+            .and_then(|item| item.pix_fmt.as_deref())
+            .and_then(crate::compat::depth_from_pix_fmt)
+            .is_some_and(|depth| depth > 8);
+        let hdr = details
+            .as_ref()
+            .is_some_and(liuguang_ipc::protocol::MediaDetails::is_hdr);
+        let tonemap = crate::transcode::TonemapSpec::from_config(&self.config.media, hdr);
+        let tone_fragment = format!(
+            "{}|{}",
+            tonemap
+                .as_ref()
+                .map(crate::transcode::TonemapSpec::key_fragment)
+                .unwrap_or_else(|| "none".to_string()),
+            high_bit_depth
+        );
+        let key = crate::transcode::cache_key(path, &profile, profile.max_width, &tone_fragment)
+            .ok_or_else(|| {
                 ErrorBody::new(
                     ErrorKind::Internal,
                     format!(
@@ -6571,6 +6601,8 @@ impl Runtime {
                 .ok()
                 .and_then(|value| value.trim().parse().ok()),
             profile,
+            tonemap,
+            source_high_bit_depth: high_bit_depth,
         })
     }
 
@@ -7288,6 +7320,76 @@ impl Runtime {
     /// `set_output_transform`：**只改运行时**（持久化走 `save_config`）。
     ///
     /// 与 `set_wallpaper` 的 fit/zoom/offset/rotation 覆盖共用同一套校验与单位（不引入第二套）。
+    /// `get_media_options`：HDR/转码选项的当前值（只读）。
+    fn handle_get_media_options(&self, id: String) -> Response {
+        ok_response(
+            id,
+            &MediaOptionsInfo {
+                hdr_tonemap: self.config.media.hdr_tonemap.id().to_owned(),
+                hdr_peak_nits: self.config.media.hdr_peak_nits,
+                transcode_encoder: self.config.media.transcode_encoder.id().to_owned(),
+            },
+        )
+    }
+
+    /// `set_media_options`：**只改运行时**的 HDR/转码选项；持久化仍走 `save_config`。
+    ///
+    /// 只接受已知 id：拼错时明确报 `INVALID_PARAMS`，而不是静默回落到默认值
+    /// （TUI 的循环键是按 id 走的，静默回落会让用户以为"改了没反应"）。
+    fn handle_set_media_options(&mut self, id: String, params: serde_json::Value) -> Response {
+        let params: SetMediaOptionsParams = match serde_json::from_value(params) {
+            Ok(params) => params,
+            Err(error) => {
+                return err_response_code(
+                    id,
+                    ErrorKind::InvalidParams,
+                    "INVALID_PARAMS",
+                    &error.to_string(),
+                );
+            }
+        };
+        if let Some(raw) = params.hdr_tonemap.as_deref() {
+            let known = ["auto", "hable", "mobius", "reinhard", "none"];
+            if !known.iter().any(|id| id.eq_ignore_ascii_case(raw.trim())) {
+                return err_response_code(
+                    id,
+                    ErrorKind::InvalidParams,
+                    "INVALID_PARAMS",
+                    &format!("未知的 hdr_tonemap `{raw}`（可选：{}）", known.join("/")),
+                );
+            }
+            self.config.media.hdr_tonemap = liuguang_core::config::HdrTonemap::from_id(raw.trim());
+        }
+        if let Some(raw) = params.transcode_encoder.as_deref() {
+            let known = ["auto", "gpu", "cpu"];
+            if !known.iter().any(|id| id.eq_ignore_ascii_case(raw.trim())) {
+                return err_response_code(
+                    id,
+                    ErrorKind::InvalidParams,
+                    "INVALID_PARAMS",
+                    &format!(
+                        "未知的 transcode_encoder `{raw}`（可选：{}）",
+                        known.join("/")
+                    ),
+                );
+            }
+            self.config.media.transcode_encoder =
+                liuguang_core::config::TranscodeEncoder::from_id(raw.trim());
+        }
+        if let Some(nits) = params.hdr_peak_nits {
+            self.config.media.hdr_peak_nits = nits;
+        }
+        if let Err(error) = self.config.validate() {
+            return err_response_code(
+                id,
+                ErrorKind::InvalidParams,
+                "INVALID_PARAMS",
+                &error.to_string(),
+            );
+        }
+        self.handle_get_media_options(id)
+    }
+
     fn handle_set_output_transform(&mut self, id: String, params: serde_json::Value) -> Response {
         let params: SetOutputTransformParams = match serde_json::from_value(params) {
             Ok(p) => p,
@@ -8662,6 +8764,7 @@ impl Runtime {
                     &self.config.media.transcode_crf_or_bitrate,
                     self.config.media.transcode_max_width,
                     startup,
+                    self.config.media.transcode_encoder,
                 );
                 let keys: Vec<String> = self.channels.keys().cloned().collect();
                 // T68：播放列表也是配置的一部分 ⇒ reload 必须重新装载，否则
@@ -9948,8 +10051,12 @@ fn build_vaapi_producer(
                 &plan.preferred_mods,
             )
         } else {
-            liuguang_vaapi::VaapiProducer::open(&plan.path, node)
-                .map_err(liuguang_media::MediaError::from)
+            liuguang_vaapi::VaapiProducer::open_with_modifiers(
+                &plan.path,
+                node,
+                &plan.preferred_mods,
+            )
+            .map_err(liuguang_media::MediaError::from)
         };
         let mut producer = match opened {
             Ok(mut producer) => {

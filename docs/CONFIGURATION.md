@@ -40,6 +40,11 @@ liuguang check-config ~/.config/liuguang/config.toml
 | `transcode` | `"auto"` | `auto` / `off` / ffmpeg 路径；将 8K H.264 / 10bit 转成可硬解缓存 |
 | `transcode_max_width` | `0` | 0 为原尺寸；非 0 时等比限宽转码（如 `3840`） |
 | `transcode_crf_or_bitrate` | `"hevc_nvenc -b:v 20M"` | 转码编码器与参数（首词为主编码器，不可用时自动退回 `libx265`） |
+| `transcode_encoder` | `"auto"` | 编码器策略：`auto` 先硬编、失败回 CPU；`gpu` 只硬编；`cpu` 只用 `libx265`/`libx264`（没有 NVENC、或不想让硬编抢 GPU 时用） |
+| `hdr_tonemap` | `"auto"` | HDR10/HLG 素材转 SDR 时的 tone mapping 曲线：`auto`/`hable`/`mobius`/`reinhard`/`none`。`auto` 对 PQ/HLG 用 Hable；`none` 会直接截断到 8bit（丢高光，仅供排查） |
+| `hdr_peak_nits` | `1000` | 素材母版峰值亮度（100–10000 nits）；主流 HDR10 母版为 1000，越大高光压得越多 |
+| `hdr_reference_white_nits` | `100` | SDR 白点对应的 HDR 亮度（50–500 nits），按 ITU-R BT.2408 推荐取 100 |
+| `hdr_desaturation` | `1.0` | 高光去饱和强度（0.0–2.0）；`1.0` 尽量保留色相，`2.0` 接近 ffmpeg 默认（画面偏灰） |
 | `allowed_roots` | `[]` | IPC `set_wallpaper` 允许访问的额外白名单根目录（空 = 继承媒体库目录） |
 
 ## `[performance]`

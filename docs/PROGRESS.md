@@ -10,6 +10,10 @@
 - **游戏识别暂停不再"只生效一次"**：扫描结果消费后曾把常驻扫描通道的接收端丢掉，线程静默退出且不再重建，命中永远到不了确认次数。现在消费不丢通道、只在断连时重建，并补 `csrss.exe`/`lsass.exe` 到 Wine 基础设施过滤，避免只开 Steam/Epic 就误暂停；
 - **空闲时更快释放 VA-API 设备缓存**：静态壁纸期间设备缓存闲置回收由 45 秒缩到 15 秒（检查间隔 30 秒→2 秒）；恢复播放走后台建管线，重新初始化的 200–400 ms 不会变成可见停顿；
 - **移除合成器专用转译层**：删除 Denial 帧时间线/刷新率匹配代码（`timeline`、`refresh_match`、私有协议 XML 与 CLI），保留通用的提交节拍观测；配置里的旧键 `display.match_content_refresh` 读入后忽略、保存时不再写出。
+- **10bit HDR 素材自动转为 SDR 不再截断高光**：10bit HEVC/AV1（HDR10、PQ/BT.2020）走自动转码时，此前直接 `format=yuv420p` 压到 8bit，高光一片死白；现在滤镜链先到线性光再 tone map（默认 `hable`，可选 `mobius`/`reinhard`/`none`），可调 `hdr_peak_nits`、`hdr_reference_white_nits`、`hdr_desaturation`。同一帧实测：naive 直转 `YAVG=170.4 / YMAX=255`（顶死），tone map 后 `YAVG=117.8 / YMAX=186`，缓存产物与参考帧一致（`117.5 / 184`）。色彩元数据从 MP4 `colr/nclx` 与 MKV `Colour` 元素解析，IPC 的 `MediaDetails` 暴露 `color_transfer` / `color_primaries` 与 `is_hdr()`；
+- **补齐 CPU 转码编码器**：新增 `[media].transcode_encoder = "auto" | "gpu" | "cpu"`。此前只有 GPU 编码失败后的兜底分支，用户无法主动选 CPU；现在 `cpu` 直接走 `libx265`/`libx264`（`veryfast`/`crf 20`），`gpu` 明确不回退（适合排查驱动问题），`auto` 保持"先硬件、失败再兜底"。真机验证：`cpu` 时日志编码器为 `libx264`、滤镜链为 tone map 宏块，转码完成后自动播放；
+- **HDR/转码设置可配置（GUI + TUI + IPC）**：GUI 设置页新增 HDR 映射、峰值亮度、转码编码器三项；TUI 系统页用 `t` / `e` 即时切换（只改运行时），`S` 落盘；IPC 新增 `get_media_options` / `set_media_options`（未知值回 `INVALID_PARAMS` 并列出可选值），旧 daemon 上 TUI 失败时静默保留默认值；
+- **缓存被外部删掉后不再"假命中"**：转码任务在内存里是 `Ready`、产物文件却被清理掉时，`submit` 现在会按 key 重新排队（此前会把不存在的缓存路径交给播放器，表现为切了壁纸没画面）。
 
 - **零门槛桌面首启与 GUI 服务控制**：桌面首次启动自动初始化默认配置与壁纸库目录，GUI 内置 `systemd --user` 启停/自启/初始化面板与一键处理横幅，并支持热加载手工补写的 `[library]` 配置；
 

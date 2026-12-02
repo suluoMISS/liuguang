@@ -53,6 +53,12 @@ pub struct SettingsView {
     pub gpu_below: adw::SpinRow,
     pub rgb: adw::ComboRow,
     pub vaapi: adw::EntryRow,
+    /// HDR→SDR tone mapping 曲线（`media.hdr_tonemap`）。
+    pub hdr_tonemap: adw::ComboRow,
+    /// tone map 的峰值亮度（`media.hdr_peak_nits`）。
+    pub hdr_peak: adw::SpinRow,
+    /// 转码编码器策略（`media.transcode_encoder`）。
+    pub encoder: adw::ComboRow,
     pub autostart: adw::SwitchRow,
     pub autostart_status: adw::ActionRow,
     pub apply: gtk::Button,
@@ -68,6 +74,8 @@ pub struct SettingsView {
 }
 
 const RGB_IDS: [&str; 3] = ["auto", "always", "never"];
+const TONEMAP_IDS: [&str; 5] = ["auto", "hable", "mobius", "reinhard", "none"];
+const ENCODER_IDS: [&str; 3] = ["auto", "gpu", "cpu"];
 const SOURCE_KINDS: [(&str, &str); 2] = [("image", "图片目录"), ("video", "视频目录")];
 
 /// 构建设置页。
@@ -208,10 +216,38 @@ pub fn build(app: &Rc<App>) -> Rc<SettingsView> {
     let vaapi = adw::EntryRow::new();
     vaapi.set_title("VA-API 节点");
     vaapi.set_tooltip_text(Some("auto / off / /dev/dri/renderD128 之类的绝对路径"));
+    let hdr_tonemap = adw::ComboRow::new();
+    hdr_tonemap.set_title("HDR 映射到 SDR");
+    hdr_tonemap.set_subtitle("HDR10/HLG 素材转码时用的 tone mapping 曲线（auto = 自动选 hable）");
+    hdr_tonemap.set_model(Some(&gtk::StringList::new(&[
+        "自动（推荐）",
+        "Hable（高光肩部自然）",
+        "Mobius（保色相）",
+        "Reinhard（更亮但平淡）",
+        "不映射（会丢高光）",
+    ])));
+    hdr_tonemap.set_selected(0);
+    let hdr_peak = adw::SpinRow::with_range(100.0, 10000.0, 100.0);
+    hdr_peak.set_title("HDR 峰值亮度");
+    hdr_peak.set_subtitle("素材母版峰值（nits）；1000 = 常见 HDR10 母版，越大高光压得越多");
+    hdr_peak.set_digits(0);
+    hdr_peak.set_value(1000.0);
+    let encoder = adw::ComboRow::new();
+    encoder.set_title("转码编码器");
+    encoder.set_subtitle("GPU 不够快或想避免硬编抢 GPU 时选 CPU（libx265/libx264）");
+    encoder.set_model(Some(&gtk::StringList::new(&[
+        "自动（GPU 优先，失败回 CPU）",
+        "只用 GPU",
+        "只用 CPU",
+    ])));
+    encoder.set_selected(0);
     let media_group = adw::PreferencesGroup::new();
-    media_group.set_title("解码");
+    media_group.set_title("解码与 HDR");
     media_group.add(&rgb);
     media_group.add(&vaapi);
+    media_group.add(&hdr_tonemap);
+    media_group.add(&hdr_peak);
+    media_group.add(&encoder);
 
     let autostart = adw::SwitchRow::new();
     autostart.set_title("开机自启");
@@ -299,6 +335,9 @@ pub fn build(app: &Rc<App>) -> Rc<SettingsView> {
         gpu_below,
         rgb,
         vaapi,
+        hdr_tonemap,
+        hdr_peak,
+        encoder,
         autostart,
         autostart_status,
         apply,
@@ -348,6 +387,14 @@ pub fn build(app: &Rc<App>) -> Rc<SettingsView> {
             .connect_value_notify(move |_| mark_gpu_below());
         let mark_vaapi = mark.clone();
         view.vaapi.connect_changed(move |_| mark_vaapi());
+        let mark_tonemap = mark.clone();
+        view.hdr_tonemap
+            .connect_selected_notify(move |_| mark_tonemap());
+        let mark_peak = mark.clone();
+        view.hdr_peak.connect_value_notify(move |_| mark_peak());
+        let mark_encoder = mark.clone();
+        view.encoder
+            .connect_selected_notify(move |_| mark_encoder());
     }
 
     // —— 后台服务控制（桌面用户模式） ——
@@ -704,6 +751,12 @@ fn fill(view: &Rc<SettingsView>, config: &Config) {
     view.rgb
         .set_selected(rgb_index(&config.media.video_dmabuf_rgb));
     view.vaapi.set_text(&config.media.video_vaapi);
+    view.hdr_tonemap
+        .set_selected(tonemap_index(config.media.hdr_tonemap));
+    view.hdr_peak
+        .set_value(f64::from(config.media.hdr_peak_nits));
+    view.encoder
+        .set_selected(encoder_index(config.media.transcode_encoder));
     view.syncing.set(false);
 }
 
@@ -830,6 +883,16 @@ pub fn save(app: &Rc<App>, view: &Rc<SettingsView>) {
     } else {
         vaapi
     };
+    config.media.hdr_tonemap = liuguang_core::config::HdrTonemap::from_id(
+        TONEMAP_IDS[view
+            .hdr_tonemap
+            .selected()
+            .min(TONEMAP_IDS.len() as u32 - 1) as usize],
+    );
+    config.media.hdr_peak_nits = view.hdr_peak.value().round() as u32;
+    config.media.transcode_encoder = liuguang_core::config::TranscodeEncoder::from_id(
+        ENCODER_IDS[view.encoder.selected().min(ENCODER_IDS.len() as u32 - 1) as usize],
+    );
     if let Err(error) = config.validate() {
         app.toast(&format!("配置不合法：{error}"));
         return;
@@ -850,6 +913,20 @@ pub fn save(app: &Rc<App>, view: &Rc<SettingsView>) {
             app.toast(&format!("写入配置失败：{error}"));
         }
     }
+}
+
+fn tonemap_index(value: liuguang_core::config::HdrTonemap) -> u32 {
+    TONEMAP_IDS
+        .iter()
+        .position(|id| *id == value.id())
+        .unwrap_or(0) as u32
+}
+
+fn encoder_index(value: liuguang_core::config::TranscodeEncoder) -> u32 {
+    ENCODER_IDS
+        .iter()
+        .position(|id| *id == value.id())
+        .unwrap_or(0) as u32
 }
 
 fn rgb_index(value: &str) -> u32 {

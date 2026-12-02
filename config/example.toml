@@ -39,6 +39,11 @@ refresh_matched_pacing = false  # 生效：高刷屏把播放节奏对齐刷新�
 transcode = "auto"                 # 生效：auto=用 ffmpeg 把硬件解不动的素材（8K H.264 / 10bit）转成 8bit HEVC 缓存 | off=关闭 | /path/to/ffmpeg（也可用 LIUGUANG_TRANSCODE=off）
 transcode_max_width = 0            # 生效：0=保持原分辨率；非 0 时等比缩到该宽度（例如 3840 把 8K 降到 4K，转码更快、画质仍够用）
 transcode_crf_or_bitrate = "hevc_nvenc -b:v 20M"  # 生效：编码器 + 参数（首个词是编码器，其余原样传给 ffmpeg；失败自动退 libx265，空串回落 hevc_nvenc）
+transcode_encoder = "auto"          # 生效：auto=GPU 优先、失败回 CPU | gpu=只硬编（不偷偷占满 CPU）| cpu=只用 libx265/libx264
+hdr_tonemap = "auto"               # 生效：HDR10/HLG 转 SDR 的曲线 auto|hable|mobius|reinhard|none（auto 对 HDR 用 hable）
+hdr_peak_nits = 1000               # 生效：素材母版峰值亮度（100..=10000）；越大高光压得越多
+hdr_reference_white_nits = 100     # 生效：SDR 白点对应的 HDR 亮度（50..=500）；100 = BT.2408 推荐
+hdr_desaturation = 1.0             # 生效：高光去饱和强度（0.0..=2.0）；1.0 保留色相、2.0 接近 ffmpeg 默认（较灰）
 
 [performance]
 preload_next = true             # 生效（2026-10-20）：轮换后预解码"下一张"，命中即跳过同步解码

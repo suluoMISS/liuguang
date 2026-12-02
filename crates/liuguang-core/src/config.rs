@@ -229,6 +229,101 @@ pub enum HardwareDecode {
     Disabled,
 }
 
+/// HDR→SDR tone mapping 曲线（`[media].hdr_tonemap`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HdrTonemap {
+    /// 自动：素材是 PQ/HLG 时用 `hable`，否则不 tone map（只做 10→8bit 抖动）。
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// Hable filmic（推荐：高光有肩部、暗部不完全压死）。
+    #[serde(rename = "hable")]
+    Hable,
+    /// Mobius（保色相更好，暗部更平）。
+    #[serde(rename = "mobius")]
+    Mobius,
+    /// Reinhard（简单，高光压缩更明显）。
+    #[serde(rename = "reinhard")]
+    Reinhard,
+    /// 不 tone map（HDR 素材直接截断到 8bit，**会丢高光细节**，仅用于排查）。
+    #[serde(rename = "none")]
+    None,
+}
+
+impl HdrTonemap {
+    /// 配置里的字符串 id（GUI/TUI 下拉用）。
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Hable => "hable",
+            Self::Mobius => "mobius",
+            Self::Reinhard => "reinhard",
+            Self::None => "none",
+        }
+    }
+
+    /// 从字符串 id 解析（未知值回 `Auto`，与 serde 的宽容策略一致）。
+    #[must_use]
+    pub fn from_id(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "hable" => Self::Hable,
+            "mobius" => Self::Mobius,
+            "reinhard" => Self::Reinhard,
+            "none" => Self::None,
+            _ => Self::Auto,
+        }
+    }
+}
+impl HdrTonemap {
+    /// ffmpeg `tonemap` 滤镜的曲线名；`None` 表示不插入 tonemap。
+    #[must_use]
+    pub fn filter_curve(self) -> Option<&'static str> {
+        match self {
+            Self::Auto | Self::Hable => Some("hable"),
+            Self::Mobius => Some("mobius"),
+            Self::Reinhard => Some("reinhard"),
+            Self::None => None,
+        }
+    }
+}
+
+/// 转码编码器策略（`[media].transcode_encoder`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum TranscodeEncoder {
+    /// 先硬编（NVENC），失败回退 CPU（`libx265`/`libx264`）。
+    #[default]
+    #[serde(rename = "auto")]
+    Auto,
+    /// 只用 GPU 硬编（失败就报错，不偷偷占满 CPU）。
+    #[serde(rename = "gpu")]
+    Gpu,
+    /// 只用 CPU 编码（`libx265`/`libx264`）——没有 NVENC、或想避免硬编抢 GPU 时用。
+    #[serde(rename = "cpu")]
+    Cpu,
+}
+
+impl TranscodeEncoder {
+    /// 配置里的字符串 id（GUI/TUI 下拉用）。
+    #[must_use]
+    pub fn id(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Gpu => "gpu",
+            Self::Cpu => "cpu",
+        }
+    }
+
+    /// 从字符串 id 解析（未知值回 `Auto`）。
+    #[must_use]
+    pub fn from_id(value: &str) -> Self {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "gpu" => Self::Gpu,
+            "cpu" => Self::Cpu,
+            _ => Self::Auto,
+        }
+    }
+}
 /// `[media]` 段。
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
@@ -320,6 +415,24 @@ pub struct MediaConfig {
     /// CPU）；NVENC 不可用/失败时自动回退 `libx265`（CPU 编码，慢但一定在）。
     /// 目标像素格式固定 `yuv420p`（我方解码/RGB 转换链只认 8bit NV12）。
     pub transcode_crf_or_bitrate: String,
+    /// HDR（PQ/HLG）素材转 SDR 时的 tone mapping 曲线（默认 `auto` = hable）。
+    ///
+    /// **实现状态：生效**（2026-12-02）。HDR 素材在被转码成 8bit 缓存时会先在线性
+    /// 光空间做 tone map（`zscale` → `tonemap`），而不是直接把 10bit 截断成 8bit——
+    /// 后者会把高光烧白、暗部压死。`none` 只用于排查。
+    pub hdr_tonemap: HdrTonemap,
+    /// 源峰值亮度（nits，`tonemap` 滤镜的 `peak`），默认 1000。
+    pub hdr_peak_nits: u32,
+    /// 参考白亮度（nits，`zscale` 的 `npl`），默认 100。
+    pub hdr_reference_white_nits: u32,
+    /// 高光去饱和强度（0..=2，`tonemap` 的 `desat`），默认 1.0：保留高光颜色层次，
+    /// 2.0 会把高光洗成白色。
+    pub hdr_desaturation: f32,
+    /// 转码编码器策略：`auto`（NVENC 优先、CPU 兜底）/ `gpu` / `cpu`。
+    ///
+    /// **实现状态：生效**（2026-12-02）。`cpu` 走 `libx265`（VA-API 目标）或
+    /// `libx264`（GStreamer 目标），不依赖 NVENC。
+    pub transcode_encoder: TranscodeEncoder,
 }
 
 impl Default for MediaConfig {
@@ -340,6 +453,11 @@ impl Default for MediaConfig {
             transcode: "auto".to_string(),
             transcode_max_width: 0,
             transcode_crf_or_bitrate: "hevc_nvenc -b:v 20M".to_string(),
+            hdr_tonemap: HdrTonemap::default(),
+            hdr_peak_nits: 1000,
+            hdr_reference_white_nits: 100,
+            hdr_desaturation: 1.0,
+            transcode_encoder: TranscodeEncoder::default(),
         }
     }
 }
@@ -1288,6 +1406,29 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), ConfigError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tonemap_and_encoder_ids_round_trip() {
+        for value in [
+            HdrTonemap::Auto,
+            HdrTonemap::Hable,
+            HdrTonemap::Mobius,
+            HdrTonemap::Reinhard,
+            HdrTonemap::None,
+        ] {
+            assert_eq!(HdrTonemap::from_id(value.id()), value, "{value:?}");
+        }
+        for value in [
+            TranscodeEncoder::Auto,
+            TranscodeEncoder::Gpu,
+            TranscodeEncoder::Cpu,
+        ] {
+            assert_eq!(TranscodeEncoder::from_id(value.id()), value, "{value:?}");
+        }
+        // 配置里的未知值退回 Auto（IPC 的 `set_media_options` 另有严格校验，会回 INVALID_PARAMS）。
+        assert_eq!(HdrTonemap::from_id("bogus"), HdrTonemap::Auto);
+        assert_eq!(TranscodeEncoder::from_id("BOGUS"), TranscodeEncoder::Auto);
+    }
 
     #[test]
     fn example_config_parses() {

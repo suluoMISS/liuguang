@@ -49,6 +49,22 @@ pub fn render(f: &mut Frame, area: Rect, st: &AppState) {
             cols,
         ),
         kv("运行", &format!("{} 秒", m.uptime_seconds), cols),
+        kv(
+            "HDR 映射",
+            &format!("{}   （t 切换）", st.hdr_tonemap),
+            cols,
+        ),
+        kv(
+            "HDR 峰值",
+            &format!("{} nits（母版峰值）", st.hdr_peak_nits),
+            cols,
+        ),
+        kv(
+            "转码编码器",
+            &format!("{}   （e 切换）", st.transcode_encoder),
+            cols,
+        ),
+        text_line(" t 切换 HDR 曲线 · e 切换编码器 · S 保存配置（落盘）", cols),
         text_line("", cols),
     ];
     match &m.commit {

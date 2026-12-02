@@ -408,6 +408,8 @@ mod tests {
                 fps_millihz,
                 duration_ms: None,
                 codec: None,
+                color_transfer: None,
+                color_primaries: None,
                 pix_fmt: None,
             }),
         }
