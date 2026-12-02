@@ -14,6 +14,7 @@
 - **HDR 转码按屏幕宽度产出、滤镜链提速**：`media.transcode_max_width = 0` 现在是"跟随屏幕"——按该输出的显示宽度转码（源更小不放大），4K 素材在 1440p/1600p 屏上不再白转 4K，缓存体积与解码/合成负担一起下降（真机 4K60 HDR 缓存播放 `dropped_late` 由 169 降到 0）。同一条链把 `zscale`/`tonemap` 放到 1920–2560 的中间分辨率上再收尾缩放，4K HDR 8 秒片段转码 21.5s→7.6s，与"先 tone map 再缩放"的参考帧 SSIM 0.994；
 - **补齐 CPU 转码编码器**：新增 `[media].transcode_encoder = "auto" | "gpu" | "cpu"`。此前只有 GPU 编码失败后的兜底分支，用户无法主动选 CPU；现在 `cpu` 直接走 `libx265`/`libx264`（`veryfast`/`crf 20`），`gpu` 明确不回退（适合排查驱动问题），`auto` 保持"先硬件、失败再兜底"。真机验证：`cpu` 时日志编码器为 `libx264`、滤镜链为 tone map 宏块，转码完成后自动播放；
 - **HDR/转码设置可配置（GUI + TUI + IPC）**：GUI 设置页新增 HDR 映射、峰值亮度、转码编码器三项；TUI 系统页用 `t` / `e` 即时切换（只改运行时），`S` 落盘；IPC 新增 `get_media_options` / `set_media_options`（未知值回 `INVALID_PARAMS` 并列出可选值），旧 daemon 上 TUI 失败时静默保留默认值；
+- **真 HDR10 素材实测通过**：用 Jellyfin 官方测试库的 1080p60 10bit HDR10 片（HEVC 36.8MB / AV1 37.4MB，BT.2020 + PQ）跑完整链路：首次自动转码 19s / 20s（软件解码 + 线性光 tone map + NVENC），之后以缓存 60fps 播放，`presented` 持续增长、`dropped_late` 仅启动 3 帧；缓存帧与"同参数参考帧"（缩放对齐后）**SSIM 0.998**，naive 直转则高光整体压暗。
 - **缓存被外部删掉后不再"假命中"**：转码任务在内存里是 `Ready`、产物文件却被清理掉时，`submit` 现在会按 key 重新排队（此前会把不存在的缓存路径交给播放器，表现为切了壁纸没画面）。
 
 - **零门槛桌面首启与 GUI 服务控制**：桌面首次启动自动初始化默认配置与壁纸库目录，GUI 内置 `systemd --user` 启停/自启/初始化面板与一键处理横幅，并支持热加载手工补写的 `[library]` 配置；
