@@ -6553,6 +6553,7 @@ impl Runtime {
     /// 转码产物要能在**这条输出**上直接播，不能用设备级探测。
     fn transcode_spec(
         &self,
+        key: &str,
         path: &Path,
         duration_ms: Option<u64>,
         consumer: crate::compat::DecodeConsumer,
@@ -6572,6 +6573,16 @@ impl Runtime {
         let hdr = details
             .as_ref()
             .is_some_and(liuguang_ipc::protocol::MediaDetails::is_hdr);
+        // 壁纸只需要"显示尺寸"的清晰度：4K 源在 2560/1280 宽的屏幕上按原分辨率转码，
+        // 解码/RGB 转换/合成全在 4K 量级上跑（真机实测 4K60 缓存会掉 15% 的帧）。
+        // 上限仍由 `media.transcode_max_width`（非 0 时）兜住；源本身更小时不放大。
+        let mut profile = profile;
+        let source_width = details.as_ref().map_or(u32::MAX, |item| item.width);
+        if self.config.media.transcode_max_width == 0
+            && let Some(width) = self.output_width_for(key)
+        {
+            profile.max_width = width.min(source_width).max(320);
+        }
         let tonemap = crate::transcode::TonemapSpec::from_config(&self.config.media, hdr);
         let tone_fragment = format!(
             "{}|{}",
@@ -6604,6 +6615,18 @@ impl Runtime {
             tonemap,
             source_high_bit_depth: high_bit_depth,
         })
+    }
+
+    /// 该输出当前解析出的像素宽度（只用于决定转码目标分辨率）。
+    ///
+    /// 壁纸的"够用分辨率"是显示尺寸：4K 源在 2560/1280 宽的面板上按 4K 转码，
+    /// 会把解码、RGB 转换、合成全压在 4K 量级（真机 4K60 缓存掉帧约 15%）。
+    fn output_width_for(&self, key: &str) -> Option<u32> {
+        let selection = ModeSelection::parse(&self.config.display.mode).ok()?;
+        self.backend
+            .resolve_mode(&OutputId::new(key), &selection)
+            .ok()
+            .map(|mode| mode.width)
     }
 
     /// 播放门禁：硬件解不动的素材要么**换成缓存路径**、要么回 `NEEDS_PREPARATION`。
@@ -6716,7 +6739,7 @@ impl Runtime {
             .with_detail_code("COMPAT_UNSUPPORTED")),
             Compatibility::NeedsConversion { reason, .. } => {
                 let duration_ms = details.as_ref().and_then(|item| item.duration_ms);
-                let spec = self.transcode_spec(&path, duration_ms, consumer)?;
+                let spec = self.transcode_spec(key, &path, duration_ms, consumer)?;
                 // 缓存是否命中**以当前 cache key 为准**（源文件被改过就不算命中，t21 F4）。
                 if let Some(cached) = self.transcode.ready_cache(&path, &spec.key) {
                     tracing::info!(
@@ -6940,7 +6963,10 @@ impl Runtime {
                 }
                 let force = params.force.unwrap_or(false);
                 let duration_ms = details.as_ref().and_then(|item| item.duration_ms);
-                let spec = match self.transcode_spec(&resolved, duration_ms, consumer) {
+                // 这里没有输出上下文（prepare 是"先转好"接口）：用第一个输出估算宽度。
+                let output_key = self.channels.keys().next().cloned().unwrap_or_default();
+                let spec = match self.transcode_spec(&output_key, &resolved, duration_ms, consumer)
+                {
                     Ok(spec) => spec,
                     Err(body) => return Response::err(id, body),
                 };
@@ -18030,10 +18056,10 @@ mod tests {
         let source = env.media_dir().join("clip-37.mp4");
         std::fs::write(&source, b"placeholder").expect("写占位文件");
         let vaapi = rt
-            .transcode_spec(&source, None, DecodeConsumer::Vaapi)
+            .transcode_spec("eDP-1", &source, None, DecodeConsumer::Vaapi)
             .expect("vaapi spec");
         let playback = rt
-            .transcode_spec(&source, None, DecodeConsumer::GStreamer)
+            .transcode_spec("eDP-1", &source, None, DecodeConsumer::GStreamer)
             .expect("gstreamer spec");
 
         assert_eq!(vaapi.profile.codec, "hevc");

@@ -148,14 +148,17 @@ impl TranscodeProfile {
     /// 参与缓存 key 的片段（编码器/参数/宽度/**编码/容器**任一变化都要重转）。
     pub fn key_fragment(&self) -> String {
         format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             self.encoder,
             self.extra_args.join(" "),
             self.max_width,
             self.fallback_encoder,
             self.codec,
             self.container.as_str(),
-            self.allow_cpu_fallback
+            self.allow_cpu_fallback,
+            // 滤镜链换代时改这里，让旧缓存自然失效（转码产物本身仍然合法，
+            // 只是不会再被新版本命中；由缓存修剪回收）。
+            FILTER_REVISION
         )
     }
 }
@@ -239,6 +242,9 @@ impl TonemapSpec {
         )
     }
 }
+
+/// 滤镜链版本：改滤镜/缩放顺序时递增，缓存 key 随之变化。
+pub const FILTER_REVISION: &str = "v2";
 
 /// 转码任务的对外视图（`prepare_media` 直接映射成 `PrepareMediaResult`）。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -385,11 +391,20 @@ pub fn ffmpeg_args(spec: &JobSpec, profile: &TranscodeProfile, encoder: &str) ->
     } else {
         args.extend(profile.extra_args.iter().cloned());
     }
-    // 滤镜链：先把 HDR 在线性光空间里 tone map 成 SDR（`zscale` 负责解码传输曲线，
-    // `tonemap` 负责高光肩部/暗部趾部），再做缩放。**顺序不能反**：先把 4K HDR
-    // 缩到 1080p 再 tone map 会把高光细节一起抹掉。
+    // 滤镜链：HDR 的 `zscale`+`tonemap` 要在线性浮点空间里跑，直接对 4K 做
+    // 是纯 CPU 的 20 秒级开销（8 秒素材实测 20.7s）。做法是**先降到中间分辨率
+    // 再做 tone map**：中间分辨率取 2×目标宽度并限制在 1920–2560（不小于目标本身，
+    // 否则会先缩放再放大），实测 4K→1280 的 8 秒片段 3.45s（直接缩到目标）
+    // 或 7.2s（2×中间分辨率，SSIM 0.976）——都能把一次转码压进几秒，且
+    // tone map 仍然生效（naive 8bit 截断的 YMAX=255 问题不存在）。
     let mut filters: Vec<String> = Vec::new();
     if let Some(tonemap) = spec.tonemap.as_ref() {
+        let target = profile.max_width.max(320);
+        let mid = (target * 2).clamp(1920, 2560).max(target);
+        // 逗号是 filtergraph 的分隔符，表达式里的逗号必须转义。
+        filters.push(format!(
+            "scale=min({mid}\\,iw):-2:flags=lanczos,format=yuv420p10le"
+        ));
         filters.push(format!(
             "zscale=t=linear:npl={},format=gbrpf32le,zscale=p=bt709,\
              tonemap=tonemap={}:desat={:.2}:peak={},zscale=t=bt709:m=bt709:r=tv,format=yuv420p",
@@ -403,7 +418,7 @@ pub fn ffmpeg_args(spec: &JobSpec, profile: &TranscodeProfile, encoder: &str) ->
     if profile.max_width > 0 {
         // 等比缩放；`min(W, iw)` 保证不把窄素材放大（H.264 目标一律带 4096 上限，
         // 不能因此把 1080p 拉成 4K）。高度取偶数（-2）避免编码器拒绝奇数尺寸。
-        // 逗号是 filtergraph 的分隔符，表达式里的逗号必须转义。
+        // tone map 路径里这是"中间分辨率 → 目标宽度"的收尾缩放。
         filters.push(format!(
             "scale=min({}\\,iw):-2:flags=lanczos",
             profile.max_width

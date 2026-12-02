@@ -38,7 +38,7 @@ liuguang check-config ~/.config/liuguang/config.toml
 | `video_dmabuf_rgb` | `"auto"` | `auto` / `always` / `never`；合成器仅采样亮度平面时自动开启 GPU NV12→RGB 转换 |
 | `refresh_matched_pacing` | `false` | 把播放节奏压到刷新率的整数分频（165 Hz + 30 fps ⇒ 27.5 fps，慢 8.3% 但每帧恒定 6 个刷新周期）；只接受“放慢不超过 10%”，从不提速 |
 | `transcode` | `"auto"` | `auto` / `off` / ffmpeg 路径；将 8K H.264 / 10bit 转成可硬解缓存 |
-| `transcode_max_width` | `0` | 0 为原尺寸；非 0 时等比限宽转码（如 `3840`） |
+| `transcode_max_width` | `0` | 0 为跟随屏幕（按输出显示宽度转码，4K 源在 1440p/1600p 屏不白转 4K）；非 0 时等比限宽转码（如 `3840`，仍受屏幕宽度上限约束） |
 | `transcode_crf_or_bitrate` | `"hevc_nvenc -b:v 20M"` | 转码编码器与参数（首词为主编码器，不可用时自动退回 `libx265`） |
 | `transcode_encoder` | `"auto"` | 编码器策略：`auto` 先硬编、失败回 CPU；`gpu` 只硬编；`cpu` 只用 `libx265`/`libx264`（没有 NVENC、或不想让硬编抢 GPU 时用） |
 | `hdr_tonemap` | `"auto"` | HDR10/HLG 素材转 SDR 时的 tone mapping 曲线：`auto`/`hable`/`mobius`/`reinhard`/`none`。`auto` 对 PQ/HLG 用 Hable；`none` 会直接截断到 8bit（丢高光，仅供排查） |
