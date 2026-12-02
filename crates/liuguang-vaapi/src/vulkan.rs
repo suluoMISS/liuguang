@@ -31,14 +31,15 @@ use crate::vk_ffi::{
     VK_ACCESS_2_NONE, VK_ACCESS_2_TRANSFER_READ_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
     VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_COMMAND_BUFFER_LEVEL_PRIMARY,
     VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT, VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
-    VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT,
-    VK_FORMAT_FEATURE_TRANSFER_DST_BIT, VK_FORMAT_FEATURE_TRANSFER_SRC_BIT,
-    VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, VK_IMAGE_ASPECT_COLOR_BIT,
-    VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT, VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT,
-    VK_IMAGE_ASPECT_PLANE_0_BIT, VK_IMAGE_ASPECT_PLANE_1_BIT, VK_IMAGE_LAYOUT_GENERAL,
-    VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-    VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_TYPE_2D,
-    VK_IMAGE_USAGE_SAMPLED_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
+    VK_ERROR_DEVICE_LOST, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT, VK_FORMAT_FEATURE_TRANSFER_DST_BIT,
+    VK_FORMAT_FEATURE_TRANSFER_SRC_BIT, VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+    VK_IMAGE_ASPECT_COLOR_BIT, VK_IMAGE_ASPECT_MEMORY_PLANE_0_BIT_EXT,
+    VK_IMAGE_ASPECT_MEMORY_PLANE_1_BIT_EXT, VK_IMAGE_ASPECT_PLANE_0_BIT,
+    VK_IMAGE_ASPECT_PLANE_1_BIT, VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+    VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
+    VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_SAMPLED_BIT,
+    VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
     VK_PIPELINE_STAGE_2_COPY_BIT, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_FAMILY_IGNORED,
@@ -57,28 +58,30 @@ use crate::vk_ffi::{
     VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_MEMORY_GET_FD_INFO_KHR, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRM_PROPERTIES_EXT,
     VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-    VK_STRUCTURE_TYPE_SUBMIT_INFO_2, VK_SUCCESS, VkApplicationInfo, VkBuffer, VkBufferCreateInfo,
-    VkBufferImageCopy, VkCommandBuffer, VkCommandBufferAllocateInfo, VkCommandBufferBeginInfo,
-    VkCommandBufferSubmitInfo, VkCommandPool, VkCommandPoolCreateInfo, VkDependencyInfo, VkDevice,
-    VkDeviceDispatch, VkDeviceMemory, VkDeviceQueueInfo2, VkDrmFormatModifierPropertiesEXT,
-    VkDrmFormatModifierPropertiesListEXT, VkExportMemoryAllocateInfo, VkExtensionProperties,
-    VkExtent3D, VkExternalMemoryImageCreateInfo, VkFence, VkFenceCreateInfo, VkFormatProperties2,
-    VkImage, VkImageCopy, VkImageCreateInfo, VkImageDrmFormatModifierListCreateInfoEXT,
-    VkImageDrmFormatModifierPropertiesEXT, VkImageMemoryBarrier2, VkImageSubresource,
-    VkImageSubresourceLayers, VkImageSubresourceRange, VkInstance, VkInstanceCreateInfo,
-    VkInstanceDispatch, VkLoader, VkMemoryAllocateInfo, VkMemoryDedicatedAllocateInfo,
-    VkMemoryGetFdInfoKHR, VkMemoryRequirements, VkOffset3D, VkPhysicalDevice,
-    VkPhysicalDeviceDrmPropertiesEXT, VkPhysicalDeviceMemoryProperties, VkPhysicalDeviceProperties,
-    VkPhysicalDeviceProperties2, VkQueue, VkSemaphore, VkSemaphoreSubmitInfo, VkSubmitInfo2,
-    VkSubresourceLayout, vk_make_api_version,
+    VK_STRUCTURE_TYPE_SUBMIT_INFO_2, VK_SUCCESS, VK_TIMEOUT, VkApplicationInfo, VkBuffer,
+    VkBufferCreateInfo, VkBufferImageCopy, VkCommandBuffer, VkCommandBufferAllocateInfo,
+    VkCommandBufferBeginInfo, VkCommandBufferSubmitInfo, VkCommandPool, VkCommandPoolCreateInfo,
+    VkDependencyInfo, VkDevice, VkDeviceDispatch, VkDeviceMemory, VkDeviceQueueInfo2,
+    VkDrmFormatModifierPropertiesEXT, VkDrmFormatModifierPropertiesListEXT,
+    VkExportMemoryAllocateInfo, VkExtensionProperties, VkExtent3D, VkExternalMemoryImageCreateInfo,
+    VkFence, VkFenceCreateInfo, VkFormatProperties2, VkImage, VkImageCopy, VkImageCreateInfo,
+    VkImageDrmFormatModifierListCreateInfoEXT, VkImageDrmFormatModifierPropertiesEXT,
+    VkImageMemoryBarrier2, VkImageSubresource, VkImageSubresourceLayers, VkImageSubresourceRange,
+    VkInstance, VkInstanceCreateInfo, VkInstanceDispatch, VkLoader, VkMemoryAllocateInfo,
+    VkMemoryDedicatedAllocateInfo, VkMemoryGetFdInfoKHR, VkMemoryRequirements, VkOffset3D,
+    VkPhysicalDevice, VkPhysicalDeviceDrmPropertiesEXT, VkPhysicalDeviceMemoryProperties,
+    VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2, VkQueue, VkSemaphore,
+    VkSemaphoreSubmitInfo, VkSubmitInfo2, VkSubresourceLayout, vk_make_api_version,
 };
 #[cfg(test)]
 use crate::vk_ffi::{VkMemoryHeap, VkMemoryType};
 use crate::{VaapiError, ffi};
 
-const INITIAL_SLOTS: usize = 3;
+// 初始按需只分配 1 个导出槽位，RGB 转换模式全程只占 1 槽；直通 DMA-BUF 模式按需惰性扩到 MAX_SLOTS（5）。
+const INITIAL_SLOTS: usize = 1;
 const MAX_SLOTS: usize = 5;
 const FENCE_TIMEOUT_NS: u64 = 2_000_000_000;
+const VK_PROBE_FAILURE_TTL: Duration = Duration::from_secs(60);
 
 /// 检查是否启用 Vulkan Video 后端（`LIUGUANG_VIDEO_VULKAN=0/off/false/no` 关闭）。
 #[must_use]
@@ -92,9 +95,39 @@ pub fn vulkan_enabled() -> bool {
     )
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VkNodeCaps {
+    device_index: u32,
+    decode_h264: bool,
+    decode_hevc: bool,
+    decode_av1: bool,
+    decode_vp9: bool,
+}
+
+impl VkNodeCaps {
+    fn supports_codec(self, codec_id: c_int) -> bool {
+        if codec_id == ffi::AV_CODEC_ID_H264 {
+            self.decode_h264
+        } else if codec_id == ffi::AV_CODEC_ID_HEVC {
+            self.decode_hevc
+        } else if codec_id == ffi::AV_CODEC_ID_AV1 {
+            self.decode_av1
+        } else if codec_id == ffi::AV_CODEC_ID_VP9 {
+            self.decode_vp9
+        } else {
+            false
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct VkProbeEntry {
-    device_index: Option<u32>,
+    caps: Option<VkNodeCaps>,
+    probed_at: Instant,
+}
+
+fn vk_probe_entry_is_fresh(entry: VkProbeEntry, now: Instant) -> bool {
+    entry.caps.is_some() || now.saturating_duration_since(entry.probed_at) < VK_PROBE_FAILURE_TTL
 }
 
 fn vk_probe_cache() -> &'static Mutex<HashMap<PathBuf, VkProbeEntry>> {
@@ -117,7 +150,7 @@ fn render_node_major_minor(render_node: &Path) -> Option<(i64, i64)> {
     Some((maj, min))
 }
 
-fn probe_node_uncached(render_node: &Path) -> Option<u32> {
+fn probe_node_uncached(render_node: &Path) -> Option<VkNodeCaps> {
     if !vulkan_enabled() {
         return None;
     }
@@ -196,13 +229,14 @@ fn probe_node_uncached(render_node: &Path) -> Option<u32> {
         if rmaj != maj || rmin != min {
             continue;
         }
-        if !device_supports_required_extensions(&inst_disp, phys) {
+        let dev_idx = u32::try_from(idx).ok()?;
+        let Some(caps) = query_device_video_caps(&inst_disp, phys, dev_idx) else {
             tracing::debug!(
                 node = %render_node.display(),
-                "Vulkan 节点缺少 VK_KHR_video_decode_queue 或 DMA-BUF 导出扩展，继续用 VA-API"
+                "Vulkan 节点缺少 VK_KHR_video_decode_* 或 DMA-BUF 导出扩展，继续用 VA-API"
             );
             return None;
-        }
+        };
         let mods = query_nv12_modifiers(inst_disp.get_physical_device_format_properties2, phys);
         if mods.is_empty() {
             tracing::debug!(
@@ -211,7 +245,7 @@ fn probe_node_uncached(render_node: &Path) -> Option<u32> {
             );
             return None;
         }
-        return u32::try_from(idx).ok();
+        return Some(caps);
     }
     None
 }
@@ -249,10 +283,11 @@ fn phys_dev_drm_render_ids(
     unsafe { phys_dev_drm_render_ids_raw(inst_disp.get_physical_device_properties2, phys) }
 }
 
-fn device_supports_required_extensions(
+fn query_device_video_caps(
     inst_disp: &VkInstanceDispatch,
     phys: VkPhysicalDevice,
-) -> bool {
+    device_index: u32,
+) -> Option<VkNodeCaps> {
     let mut count: u32 = 0;
     // SAFETY: 查询设备扩展数量。
     if unsafe {
@@ -265,7 +300,7 @@ fn device_supports_required_extensions(
     } != VK_SUCCESS
         || count == 0
     {
-        return false;
+        return None;
     }
     let mut props = vec![
         VkExtensionProperties {
@@ -284,21 +319,32 @@ fn device_supports_required_extensions(
         )
     } != VK_SUCCESS
     {
-        return false;
+        return None;
     }
+    let has_ext = |target: &str| {
+        props.iter().take(count as usize).any(|ext| {
+            // SAFETY: `extension_name` 为 NUL 结尾定长缓冲区。
+            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
+            name.to_str().is_ok_and(|s| s == target)
+        })
+    };
     let required = [
         "VK_KHR_video_decode_queue",
         "VK_KHR_external_memory_fd",
         "VK_EXT_external_memory_dma_buf",
         "VK_EXT_image_drm_format_modifier",
     ];
-    required.iter().all(|need| {
-        props.iter().take(count as usize).any(|ext| {
-            // SAFETY: `extension_name` 为 NUL 结尾定长缓冲区。
-            let name = unsafe { CStr::from_ptr(ext.extension_name.as_ptr()) };
-            name.to_str().is_ok_and(|s| s == *need)
-        })
-    })
+    if !required.iter().all(|need| has_ext(need)) {
+        return None;
+    }
+    let caps = VkNodeCaps {
+        device_index,
+        decode_h264: has_ext("VK_KHR_video_decode_h264"),
+        decode_hevc: has_ext("VK_KHR_video_decode_h265"),
+        decode_av1: has_ext("VK_KHR_video_decode_av1"),
+        decode_vp9: has_ext("VK_KHR_video_decode_vp9"),
+    };
+    (caps.decode_h264 || caps.decode_hevc || caps.decode_av1 || caps.decode_vp9).then_some(caps)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -371,27 +417,34 @@ fn pick_nv12_modifiers(device_mods: &[Nv12ModifierSupport], accepted: &[u64]) ->
     }
 }
 
-/// 探测该渲染节点是否支持 Vulkan Video 硬解 + NV12 DMA-BUF 导出；支持则返回 Vulkan 设备序号。
-#[must_use]
-pub fn probe_node(render_node: &Path) -> Option<u32> {
+fn probe_node_caps(render_node: &Path) -> Option<VkNodeCaps> {
     if !vulkan_enabled() {
         return None;
     }
+    let now = Instant::now();
     if let Ok(cache) = vk_probe_cache().lock()
-        && let Some(entry) = cache.get(render_node)
+        && let Some(&entry) = cache.get(render_node)
+        && vk_probe_entry_is_fresh(entry, now)
     {
-        return entry.device_index;
+        return entry.caps;
     }
     let detected = probe_node_uncached(render_node);
     if let Ok(mut cache) = vk_probe_cache().lock() {
         cache.insert(
             render_node.to_path_buf(),
             VkProbeEntry {
-                device_index: detected,
+                caps: detected,
+                probed_at: Instant::now(),
             },
         );
     }
     detected
+}
+
+/// 探测该渲染节点是否支持 Vulkan Video 硬解 + NV12 DMA-BUF 导出；支持则返回 Vulkan 设备序号。
+#[must_use]
+pub fn probe_node(render_node: &Path) -> Option<u32> {
+    probe_node_caps(render_node).map(|caps| caps.device_index)
 }
 
 // ── 共享 Vulkan AVHWDeviceContext 缓存 ─────────────────────────────────────
@@ -592,16 +645,29 @@ pub fn forget_device(render_node: &Path) {
     if let Ok(mut cache) = vk_devices().lock() {
         cache.remove(render_node);
     }
+    forget_probe_cache_for(render_node);
+}
+
+/// 丢掉某个节点的 Vulkan 探测缓存。
+pub(crate) fn forget_probe_cache_for(render_node: &Path) {
     if let Ok(mut cache) = vk_probe_cache().lock() {
         cache.remove(render_node);
     }
 }
 
-/// 清空全部缓存的共享 Vulkan 设备。
+/// 丢掉全部 Vulkan 探测缓存。
+pub(crate) fn forget_probe_cache() {
+    if let Ok(mut cache) = vk_probe_cache().lock() {
+        cache.clear();
+    }
+}
+
+/// 清空全部缓存的共享 Vulkan 设备与探测缓存。
 pub fn forget_all_devices() {
     if let Ok(mut cache) = vk_devices().lock() {
         cache.clear();
     }
+    forget_probe_cache();
 }
 
 /// 拆掉闲置超过 `idle` 的共享 Vulkan 设备缓存。
@@ -700,6 +766,7 @@ impl Drop for SlotGuard {
 }
 
 struct VulkanExportPool {
+    render_node: PathBuf,
     vk: Arc<VkDeviceDispatch>,
     hw_device_ctx: *mut c_void,
     device_guard: Arc<DeviceRefGuard>,
@@ -719,11 +786,13 @@ struct VulkanExportPool {
     next_slot: usize,
     last_slot: Option<usize>,
     shared_inflight: Arc<AtomicUsize>,
+    poisoned: bool,
 }
 
 impl VulkanExportPool {
     /// 从已建好的 `AV_HWDEVICE_TYPE_VULKAN` 设备引用初始化导出池（槽位在首帧按实际尺寸懒建）。
     unsafe fn new(
+        render_node: &Path,
         device_ref: *mut ffi::AvBufferRef,
         accepted_nv12_mods: &[u64],
     ) -> Result<Self, VaapiError> {
@@ -940,6 +1009,7 @@ impl VulkanExportPool {
         }
 
         Ok(Self {
+            render_node: render_node.to_path_buf(),
             vk,
             hw_device_ctx,
             device_guard: Arc::new(DeviceRefGuard(owned_dev_ref)),
@@ -959,7 +1029,23 @@ impl VulkanExportPool {
             next_slot: 0,
             last_slot: None,
             shared_inflight: Arc::new(AtomicUsize::new(0)),
+            poisoned: false,
         })
+    }
+
+    fn finish_or_poison(&mut self, rc: i32, op: &str) -> Result<(), VaapiError> {
+        if rc == VK_SUCCESS {
+            return Ok(());
+        }
+        self.poisoned = true;
+        forget_device(&self.render_node);
+        let detail = match rc {
+            VK_ERROR_DEVICE_LOST => "Vulkan 设备丢失 (VK_ERROR_DEVICE_LOST)".to_string(),
+            VK_TIMEOUT => "Vulkan fence 等待超时 (VK_TIMEOUT)".to_string(),
+            other => format!("{op} 失败 (VkResult={other})"),
+        };
+        tracing::warn!(node = %self.render_node.display(), rc, "{detail}；已标记导出池失效并清理共享设备缓存");
+        Err(VaapiError::Ffmpeg(detail))
     }
 
     fn find_memory_type(&self, type_bits: u32, preferred: u32, required: u32) -> Option<u32> {
@@ -1220,6 +1306,9 @@ impl VulkanExportPool {
         &mut self,
         av_frame: *mut ffi::AvFrame,
     ) -> Result<DmaBufFrame, VaapiError> {
+        if self.poisoned {
+            return Err(VaapiError::Ffmpeg("Vulkan 导出池已失效（等待重建）".into()));
+        }
         // SAFETY: `av_frame` 为有效的 `AV_PIX_FMT_VULKAN` 帧。
         let (width, height, hw_frames_ref, vk_frame_ptr) = unsafe {
             (
@@ -1609,18 +1698,17 @@ impl VulkanExportPool {
                 signal_semaphore_info_count: signals.len() as u32,
                 p_signal_semaphore_infos: signals.as_ptr(),
             };
-            if let Some(lock_q) = self.lock_queue {
-                lock_q(self.hw_device_ctx, self.queue_family, 0);
-            }
-            let sub_rc = (self.vk.queue_submit2)(self.queue, 1, &raw const submit, self.fence);
-            if let Some(unlock_q) = self.unlock_queue {
-                unlock_q(self.hw_device_ctx, self.queue_family, 0);
-            }
-            if sub_rc != VK_SUCCESS {
-                return Err(VaapiError::Ffmpeg(format!(
-                    "vkQueueSubmit2 失败 ({sub_rc})"
-                )));
-            }
+            let sub_rc = {
+                if let Some(lock_q) = self.lock_queue {
+                    lock_q(self.hw_device_ctx, self.queue_family, 0);
+                }
+                let sub_rc = (self.vk.queue_submit2)(self.queue, 1, &raw const submit, self.fence);
+                if let Some(unlock_q) = self.unlock_queue {
+                    unlock_q(self.hw_device_ctx, self.queue_family, 0);
+                }
+                sub_rc
+            };
+            self.finish_or_poison(sub_rc, "vkQueueSubmit2")?;
 
             // 更新 AVVkFrame 状态再解锁：告知 FFmpeg 布局与新 semaphore 值。
             let layout_arr = vk_frame_ptr
@@ -1660,11 +1748,7 @@ impl VulkanExportPool {
         let wait_rc = unsafe {
             (self.vk.wait_for_fences)(self.device, 1, &raw const self.fence, 1, FENCE_TIMEOUT_NS)
         };
-        if wait_rc != VK_SUCCESS {
-            return Err(VaapiError::Ffmpeg(format!(
-                "vkWaitForFences 失败 (VkResult={wait_rc})"
-            )));
-        }
+        self.finish_or_poison(wait_rc, "vkWaitForFences")?;
 
         self.slots[slot_idx].initialized = true;
         self.slots[slot_idx].in_use.store(true, Ordering::Release);
@@ -1695,6 +1779,9 @@ impl VulkanExportPool {
 
     /// 暂停卸载或诊断探针时按需从最后一个已写好的输出槽回读 NV12 并转为顶到下的 `RGBA8888`。
     fn readback_last_rgba(&mut self) -> Result<(u32, u32, Vec<u8>), VaapiError> {
+        if self.poisoned {
+            return Err(VaapiError::Ffmpeg("Vulkan 导出池已失效（等待重建）".into()));
+        }
         let Some(slot_idx) = self.last_slot else {
             return Err(VaapiError::Unsupported("尚未产出任何 Vulkan 视频帧".into()));
         };
@@ -1949,18 +2036,17 @@ impl VulkanExportPool {
                 signal_semaphore_info_count: 0,
                 p_signal_semaphore_infos: std::ptr::null(),
             };
-            if let Some(lock_q) = self.lock_queue {
-                lock_q(self.hw_device_ctx, self.queue_family, 0);
-            }
-            let sub_rc = (self.vk.queue_submit2)(self.queue, 1, &raw const submit, self.fence);
-            if let Some(unlock_q) = self.unlock_queue {
-                unlock_q(self.hw_device_ctx, self.queue_family, 0);
-            }
-            if sub_rc != VK_SUCCESS {
-                return Err(VaapiError::Ffmpeg(format!(
-                    "vkQueueSubmit2 失败 ({sub_rc})"
-                )));
-            }
+            let sub_rc = {
+                if let Some(lock_q) = self.lock_queue {
+                    lock_q(self.hw_device_ctx, self.queue_family, 0);
+                }
+                let sub_rc = (self.vk.queue_submit2)(self.queue, 1, &raw const submit, self.fence);
+                if let Some(unlock_q) = self.unlock_queue {
+                    unlock_q(self.hw_device_ctx, self.queue_family, 0);
+                }
+                sub_rc
+            };
+            self.finish_or_poison(sub_rc, "vkQueueSubmit2")?;
             let wait_rc = (self.vk.wait_for_fences)(
                 self.device,
                 1,
@@ -1968,11 +2054,7 @@ impl VulkanExportPool {
                 1,
                 FENCE_TIMEOUT_NS,
             );
-            if wait_rc != VK_SUCCESS {
-                return Err(VaapiError::Ffmpeg(format!(
-                    "vkWaitForFences 失败 ({wait_rc})"
-                )));
-            }
+            self.finish_or_poison(wait_rc, "vkWaitForFences")?;
         }
 
         let mut mapped: *mut c_void = std::ptr::null_mut();
@@ -2131,15 +2213,32 @@ impl VulkanDecoder {
                 ffi::pix_fmt_name(src_pix_fmt)
             )));
         }
-        let codec_name = unsafe {
+        let (codec_id, codec_name) = unsafe {
             let id = (*parameters).codec_id;
             let name = ffi::avcodec_get_name(id);
-            if name.is_null() {
+            let label = if name.is_null() {
                 format!("id:{id}")
             } else {
                 CStr::from_ptr(name).to_string_lossy().into_owned()
-            }
+            };
+            (id, label)
         };
+        let Some(node_caps) = probe_node_caps(render_node) else {
+            let mut fmt = format;
+            unsafe { ffi::avformat_close_input(&raw mut fmt) };
+            return Err(VaapiError::Unsupported(format!(
+                "节点不支持 Vulkan Video + DMA-BUF: {}",
+                render_node.display()
+            )));
+        };
+        if !node_caps.supports_codec(codec_id) {
+            let mut fmt = format;
+            unsafe { ffi::avformat_close_input(&raw mut fmt) };
+            return Err(VaapiError::Unsupported(format!(
+                "Vulkan 节点 {} 不支持 {codec_name} 硬解，回退 VA-API",
+                render_node.display()
+            )));
+        }
         let source_fps = unsafe { stream_frame_rate(stream) };
 
         let selected_codec =
@@ -2163,18 +2262,19 @@ impl VulkanDecoder {
         };
         profile_stage("shared_vulkan_device", stage.elapsed());
 
-        let pool = match unsafe { VulkanExportPool::new(device_ref, accepted_nv12_mods) } {
-            Ok(pool) => pool,
-            Err(err) => {
-                let mut tmp_dev = device_ref;
-                let mut fmt = format;
-                unsafe {
-                    ffi::av_buffer_unref(&raw mut tmp_dev);
-                    ffi::avformat_close_input(&raw mut fmt);
+        let pool =
+            match unsafe { VulkanExportPool::new(render_node, device_ref, accepted_nv12_mods) } {
+                Ok(pool) => pool,
+                Err(err) => {
+                    let mut tmp_dev = device_ref;
+                    let mut fmt = format;
+                    unsafe {
+                        ffi::av_buffer_unref(&raw mut tmp_dev);
+                        ffi::avformat_close_input(&raw mut fmt);
+                    }
+                    return Err(err);
                 }
-                return Err(err);
-            }
-        };
+            };
 
         let codec = unsafe { ffi::avcodec_alloc_context3(selected_codec) };
         if codec.is_null() {
@@ -2412,5 +2512,42 @@ mod tests {
         assert_eq!(std::mem::size_of::<VkExtensionProperties>(), 260);
         assert_eq!(std::mem::size_of::<VkDrmFormatModifierPropertiesEXT>(), 16);
         assert_eq!(std::mem::size_of::<VkPhysicalDeviceDrmPropertiesEXT>(), 56);
+    }
+
+    #[test]
+    fn vk_node_caps_filters_supported_codecs_and_failure_ttl() {
+        let caps = VkNodeCaps {
+            device_index: 0,
+            decode_h264: true,
+            decode_hevc: false,
+            decode_av1: true,
+            decode_vp9: false,
+        };
+        assert!(caps.supports_codec(ffi::AV_CODEC_ID_H264));
+        assert!(!caps.supports_codec(ffi::AV_CODEC_ID_HEVC));
+        assert!(caps.supports_codec(ffi::AV_CODEC_ID_AV1));
+        assert!(!caps.supports_codec(ffi::AV_CODEC_ID_VP9));
+
+        let now = Instant::now();
+        let fail_fresh = VkProbeEntry {
+            caps: None,
+            probed_at: now,
+        };
+        assert!(vk_probe_entry_is_fresh(
+            fail_fresh,
+            now + Duration::from_secs(10)
+        ));
+        assert!(!vk_probe_entry_is_fresh(
+            fail_fresh,
+            now + VK_PROBE_FAILURE_TTL + Duration::from_secs(1)
+        ));
+        let ok_old = VkProbeEntry {
+            caps: Some(caps),
+            probed_at: now,
+        };
+        assert!(vk_probe_entry_is_fresh(
+            ok_old,
+            now + Duration::from_secs(3600)
+        ));
     }
 }

@@ -215,6 +215,7 @@ pub fn forget_probe_cache_for(node: &std::path::Path) {
     if let Ok(mut cache) = probe_cache().lock() {
         cache.remove(node);
     }
+    vulkan::forget_probe_cache_for(node);
 }
 
 /// 丢弃指定节点的共享硬件设备上下文（VA-API + Vulkan）。
@@ -252,6 +253,7 @@ pub fn forget_probe_cache() {
     if let Ok(mut cache) = probe_cache().lock() {
         cache.clear();
     }
+    vulkan::forget_probe_cache();
 }
 
 /// 列出 `/dev/dri` 下形如 `renderD*` 的节点（已排序，稳定顺序）。

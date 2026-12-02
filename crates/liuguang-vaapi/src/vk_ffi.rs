@@ -27,6 +27,8 @@ pub type VkFence = *mut c_void;
 pub type VkSemaphore = *mut c_void;
 
 pub const VK_SUCCESS: VkResult = 0;
+pub const VK_TIMEOUT: VkResult = 2;
+pub const VK_ERROR_DEVICE_LOST: VkResult = -4;
 pub const VK_NULL_HANDLE: *mut c_void = std::ptr::null_mut();
 pub const VK_QUEUE_FAMILY_IGNORED: u32 = u32::MAX;
 
