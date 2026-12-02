@@ -6,7 +6,7 @@
 #   若日后需要调试符号，删掉这行并加 BuildRequires: rust-debugger-common。
 
 Name:           liuguang
-Version:        0.3.5
+Version:        0.3.6
 Release:        1%{?dist}
 Summary:        Dynamic wallpaper engine: Wayland layer (desktop) and DRM/KMS (headless)
 
@@ -162,6 +162,9 @@ install -d %{buildroot}/srv/wallpapers/videos
 %{_bindir}/liuguangctl
 
 %changelog
+* Wed Dec 02 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.3.6-1
+- vaapi/vulkan: add native FFmpeg Vulkan Video (VK_KHR_video_decode_*) decode + DMA-BUF export backend with single-slot lazy startup, per-codec capability probing, device-lost/timeout cleanup, and automatic VA-API fallback
+- hdr/transcode: fix `tonemap` signal peak units (`peak_nits / reference_white_nits`), preserve source width when `max_width == 0`, fix untagged 10-bit `zscale` crash (`d=error_diffusion`), bump filter revision to `v3`, scope MP4 `nclx` parsing to the video track, and validate `set_media_options` transactionally
 * Tue Dec 01 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.3.5-1
 - wayland: put the wallpaper layer on Bottom so desktop-shell wallpaper layers (DMS/Quickshell) cannot cover it after a restart
 - daemon: never let the first-frame prime overwrite the wallpaper restored at startup; game detection keeps its resident scan channel and ignores csrss/lsass

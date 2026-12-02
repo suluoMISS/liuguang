@@ -22,7 +22,7 @@
 
 pkgbase=liuguang
 pkgname=liuguang
-pkgver=0.3.5
+pkgver=0.3.6
 pkgrel=1
 pkgdesc='Linux 动态壁纸（桌面 Wayland 壁纸层 / 无头 DRM-KMS）'
 arch=('x86_64' 'aarch64')
@@ -58,6 +58,7 @@ makedepends=(
   'wayland'
 )
 optdepends=(
+  'vulkan-icd-loader: Vulkan Video 硬件解码（NVIDIA 上大幅降低显存与内存占用）'
   'gst-plugin-va: GStreamer 的 VA-API 硬解（仅在零拷贝不可用时的回退路径上才需要）'
   'intel-media-driver: Intel 核显的 VA-API 驱动（iHD）'
   'libva-nvidia-driver: NVIDIA 的 VA-API 驱动（NVDEC）'

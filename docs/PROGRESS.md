@@ -1,8 +1,12 @@
 # 项目进度与演进路线
 
-当前版本：**0.3.5**（协议：`MIT`，主仓库：<https://github.com/suluoMISS/liuguang>）。
+当前版本：**0.3.6**（协议：`MIT`，主仓库：<https://github.com/suluoMISS/liuguang>）。
 
-## 1. 当前状态（0.3.5）
+## 1. 当前状态（0.3.6）
+
+- **FFmpeg Vulkan Video 硬解与显存优化**：新增原生 Vulkan Video（`AV_HWDEVICE_TYPE_VULKAN`）解码 + `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` DMA-BUF 导出路径，支持直通 NV12 与 `RgbConverter` 转换链路；采用按需单槽启动（`INITIAL_SLOTS=1`，最多惰性扩至 5 槽）、按节点扩展核对 `H.264/HEVC/AV1/VP9` 能力及失败 60s TTL、`VK_ERROR_DEVICE_LOST` / `VK_TIMEOUT` 失效标记与自动清理，不支持时安静回退 VA-API；
+- **HDR10 tone map 精度与 10bit 稳定性修复**：修正 `ffmpeg` `tonemap` 滤镜 `peak` 参数为相对参考白倍数（`peak_nits / reference_white_nits`）、`max_width == 0` 时保留源分辨率、无 VUI 标签 10bit SDR 改用 `zscale=d=error_diffusion,format=yuv420p` 避免 `code 3074` 崩溃、缓存链版本号升为 `FILTER_REVISION = "v3"`、MP4 `colr/nclx` 优先提取视频轨、`Config::validate()` 与 `set_media_options` 事务式校验回滚，以及 `transcode_max_width` 与输出屏幕宽度联动；
+- **可见暂停全分辨率快照与 DMA-BUF 及时释放**：桌面可见暂停改为回读最后一帧全分辨率 GPU 像素并释放解码/导出缓冲，恢复后透明切回零拷贝播放；
 
 - **壁纸层改 Bottom，压过桌面壳的 Background 壁纸**：此前与 DMS/Quickshell 等桌面壳的壁纸同为 `WlrLayer.Background`，同层后创建者在上——桌面壳一重启就把壁纸盖住（用户只能靠包装脚本重启 daemon 兜底）。改到 `Bottom`（在 Background 壁纸之上、普通窗口之下）后与创建顺序无关，headless sway 用三层对照 surface 验证过：Background 新 surface 仍在壁纸下，Top 对照正常；
 - **重启恢复的壁纸不再被"启动首帧"覆盖**：恢复上次显示状态是异步建管线，而首帧补偿只避让待上屏队列，会在恢复期间先铺一张媒体库首项。现在恢复成功即标记 `primed_first_frame`，且补偿会避让正在后台建管线的视频；
