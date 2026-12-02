@@ -90,8 +90,8 @@ uptime:     6128s
 ```
 
 - **`decoder`**：
-  - `vaapi:nvdec(dmabuf)` / `vaapi:vah264dec(dmabuf)`：零拷贝 DMA-BUF 直通；
-  - `vaapi:nvdec(dmabuf-rgb)`：GPU 端完成 NV12→RGB 后仍保持零拷贝；
+  - `vulkan:<codec>(dmabuf)` / `vaapi:nvdec(dmabuf)` / `vaapi:vah264dec(dmabuf)`：零拷贝 DMA-BUF 直通（优先 Vulkan Video，不支持时回退 VA-API）；
+  - `vulkan:<codec>(dmabuf-rgb)` / `vaapi:nvdec(dmabuf-rgb)`：GPU 端完成 NV12→RGB 后仍保持零拷贝；
   - `software:...(rgba)`：CPU 共享内存回退路径；
   - `static` / `none`：静态图片展示（此时不占用视频解码器与高频轮询）。
 - **`paused_by`**：展示当前触发暂停的所有原因（例如 `battery`、`fullscreen`、`game_running`、`gpu_memory`、`screen_off`、`user`）。
@@ -104,5 +104,6 @@ uptime:     6128s
 |---|---|---|
 | 返回码 `3` 连不上服务 | 服务未起或不在 `liuguang-ctl` 组 | 检查 `systemctl --user status liuguang` 或系统模式加组后重登 |
 | 媒体列表返回 `NOT_CONFIGURED` | 配置缺少 `[library]` 段 | 补全 `[library] root = "..."` 或重跑 `./scripts/install.sh --mode user` |
-| 视频应用返回 `NEEDS_PREPARATION` | 超出硬件解码规格（8K H.264 / 10bit） | 在 GUI 点击「准备」或等待自动转码完成通知 `MEDIA_PREPARED` |
+| 视频应用返回 `NEEDS_PREPARATION` | 超出硬件解码规格（8K H.264 / 10bit HDR10） | 在 GUI 点击「准备」或等待自动转码完成通知 `MEDIA_PREPARED`（10bit HDR 自动在线性光做 tone map 转 SDR，旧版本缓存升版后自动重转） |
 | 壁纸整屏发红 | 合成器只读取多平面 YUV 的 Y 通道 | 确保 `[media] video_dmabuf_rgb = "auto"`（或设为 `"always"`） |
+| 需排查 Vulkan Video 驱动问题 | 确认是否与 Vulkan Video 解码相关 | 临时设置 `LIUGUANG_VIDEO_VULKAN=0` 后重启守护进程，强制回退 VA-API 对照 |

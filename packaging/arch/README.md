@@ -4,7 +4,7 @@
 
 | 包名 | 内容 | 说明 |
 |---|---|---|
-| `liuguang` | `liuguang` 守护进程 + `liuguangctl`（CLI/TUI）、systemd 单元、sysusers、tmpfiles、配置与文档 | 默认编译启用 `vaapi` 零拷贝，系统服务默认 `disable` |
+| `liuguang` | `liuguang` 守护进程 + `liuguangctl`（CLI/TUI）、systemd 单元、sysusers、tmpfiles、配置与文档 | 默认编译启用 `vaapi` 零拷贝，系统服务默认 `disable`；可选安装 `vulkan-icd-loader` 以在 NVIDIA 上启用 Vulkan Video 降显存 |
 | `liuguang-gui` | GTK4 + libadwaita 图形界面 `liuguang-gui`、桌面项与图标 | 依赖 `liuguang`、`gtk4`、`libadwaita`、`gdk-pixbuf2` |
 
 ## 构建与安装

@@ -56,14 +56,14 @@ liuguang wayland-caps
 ## 2. 系统依赖
 
 - **基础运行时**：Wayland 客户端库、`libdrm`、GStreamer（`base` / `good` / `libav`）
-- **硬件硬解与零拷贝（推荐）**：`ffmpeg`、`libva`、`gst-plugin-va`（Intel 需 `intel-media-driver`，NVIDIA 需 `libva-nvidia-driver` 或闭源驱动自带 backends）
+- **硬件硬解与零拷贝（推荐）**：`ffmpeg`、`libva`、`gst-plugin-va`（Intel 需 `intel-media-driver`，NVIDIA 需 `libva-nvidia-driver` 或闭源驱动自带 backends），以及可选 **Vulkan ICD 加载器**（Arch `vulkan-icd-loader` / Fedora `vulkan-loader` / Debian `libvulkan1`，在支持 Vulkan Video 的显卡上可优先走低显存 Vulkan Video 解码）
 - **图形界面（可选）**：`gtk4 >= 4.12`、`libadwaita >= 1.5`、`gdk-pixbuf2`
 
 | 发行版 | 安装命令 |
 |---|---|
-| **Arch Linux** | `sudo pacman -S wayland libdrm gstreamer gst-plugins-base gst-plugins-good gst-libav gst-plugin-va ffmpeg libva gtk4 libadwaita gdk-pixbuf2` |
-| **Fedora** | `sudo dnf install wayland-libs libdrm gstreamer1{,-plugins-base,-plugins-good,-plugins-libav} gstreamer1-plugin-vaapi ffmpeg-free libva gtk4 libadwaita` |
-| **Debian / Ubuntu** | `sudo apt install libwayland-client0 libdrm2 gstreamer1.0-{plugins-base,plugins-good,plugins-libav,libav} gstreamer1.0-vaapi ffmpeg libva2 libgtk-4-1 libadwaita-1-0` |
+| **Arch Linux** | `sudo pacman -S wayland libdrm gstreamer gst-plugins-base gst-plugins-good gst-libav gst-plugin-va ffmpeg libva vulkan-icd-loader gtk4 libadwaita gdk-pixbuf2` |
+| **Fedora** | `sudo dnf install wayland-libs libdrm gstreamer1{,-plugins-base,-plugins-good,-plugins-libav} gstreamer1-plugin-vaapi ffmpeg-free libva vulkan-loader gtk4 libadwaita` |
+| **Debian / Ubuntu** | `sudo apt install libwayland-client0 libdrm2 gstreamer1.0-{plugins-base,plugins-good,plugins-libav,libav} gstreamer1.0-vaapi ffmpeg libva2 libvulkan1 libgtk-4-1 libadwaita-1-0` |
 
 > **NVIDIA 提示**：请勿在全局环境变量中设置 `LIBVA_DRIVER_NAME=iHD`（仅适用于 Intel 核显），否则系统在 NVIDIA 渲染节点执行 `vaInitialize` 时会失败。
 

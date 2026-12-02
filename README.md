@@ -17,7 +17,7 @@
 
 ---
 
-**流光（Liuguang）** 是一款用 Rust 编写的轻量级 Linux 动态壁纸与展示屏引擎，支持在支持硬件上以 **VA-API 解码 → DMA-BUF 零拷贝** 直通输出视频与高清静态壁纸：4K60 仅需约 **12–19% 单核 CPU**，并在全屏应用、游戏进程、显存吃紧、电池供电或熄屏时自动暂停让路。
+**流光（Liuguang）** 是一款用 Rust 编写的轻量级 Linux 动态壁纸与展示屏引擎，支持在支持硬件上以 **Vulkan Video / VA-API 解码 → DMA-BUF 零拷贝** 直通输出视频与高清静态壁纸：4K60 仅需约 **12–19% 单核 CPU**（NVIDIA RTX 4060 上 Vulkan Video 可将 4K60 显存由 VA-API 的 581 MiB 降至 ~187 MiB，直通 NV12 约 185 MiB），支持 **10bit HDR10/HLG 线性光自动 tone mapping 转 SDR**，并在全屏应用、游戏进程、显存吃紧、电池供电或熄屏时自动暂停让路。
 
 项目提供三件协同工具：
 - `liuguang`：核心守护进程（Wayland `wlr-layer-shell` 桌面壁纸层 / 无头 DRM-KMS 输出）
@@ -50,11 +50,11 @@
 
 | 能力 | 实现说明 |
 |---|---|
-| **零拷贝视频播放** | 基于 `liuguang-vaapi`（FFmpeg VA-API 解码 + `libva` 导出 DMA-BUF），支持合成器零转换直接扫描输出 |
+| **零拷贝视频播放** | 基于 `liuguang-vaapi` 优先探测原生 Vulkan Video（`AV_HWDEVICE_TYPE_VULKAN` + DMA-BUF 导出，按需单槽启动、编解码器能力预检与设备丢失恢复），不可用时自动回退 FFmpeg VA-API + `libva` |
 | **合成器 NV12→RGB 修正** | 对只采样亮度平面（整屏发红）的合成器，自动在 GPU 端经 EGL/GLES2 转为 RGB，全链路仍保持 DMA-BUF |
-| **高帧率与低内存** | 实测 4K60 稳定零丢帧、4K120 可达 ~118.6fps；长时间暂停自动卸载解码管线释放显存与内存 |
+| **高帧率与低内存** | 实测 4K60 稳定零丢帧、4K120 可达 ~118.6fps；桌面可见暂停回读全分辨率最后一帧快照并释放解码与 DMA-BUF 显存 |
 | **五重自动让路** | 全屏窗口、游戏进程（Steam/Proton/Wine/Lutris/模拟器）、显存阈值、电池供电、熄屏五信号独立仲裁、互不覆盖 |
-| **智能兼容转码** | 硬解不支持的素材（8K H.264 / 10bit / 12bit）可自动用 `ffmpeg` 转为高兼容缓存，绝不静默卡死软解 |
+| **智能兼容转码** | 硬解不支持的素材（8K H.264 / 10bit HDR10/HLG / 12bit）可自动用 `ffmpeg` 转成高兼容缓存；支持线性光 tone mapping（默认 `hable`，可选 `mobius`/`reinhard`/`none`）、`transcode_max_width=0` 跟随屏幕宽度、以及 GPU/CPU 编码器（`auto`/`gpu`/`cpu`）可选 |
 | **无闪烁实时画质调优** | 画面亮度（10%–100%）、裁剪适配（`cover`/`contain`/`stretch`/`center`）、缩放、偏移、旋转均实时下发，不重启解码管线 |
 
 ---
@@ -142,6 +142,8 @@ liuguang-gui                                    # 打开 GTK4 图形界面
 | 4K120 视频壁纸 | ~19–21% | 118.6 fps |
 | 8K60 HEVC | ~30.6% | 60.1 fps |
 | GPU NV12→RGB 修正路径（4K60） | ~13.7% | 58.5 fps |
+| 4K60（Vulkan Video + EGL RGB，RTX 4060） | — | VRAM 187 MiB（较 VA-API 581 MiB 降 67.8%）；直通 NV12 185 MiB / 246.5 fps |
+| 1080p60 10bit HDR10（HEVC/AV1 转码缓存） | — | 首次转码 19s / 20s；缓存播放 60 fps，SSIM 0.998 |
 
 ---
 

@@ -34,17 +34,17 @@ liuguang check-config ~/.config/liuguang/config.toml
 | `preferred_decoder` | `"vaapi"` | 解码器策略标识 |
 | `video_fps_limit` | `0` | 视频提交帧率上限。`0` = 跟随源帧率、只受输出刷新率收窄（30/60/120 fps 素材都按自身帧率播放）；`1..=240` = 固定上限，会主动跳帧（仅在明确省电时使用）。CPU 降载档位在此基准上再减半 |
 | `software_decode_fallback` | `true` | 硬件无法解码时是否允许退回软解（超规格素材建议配合 `transcode`） |
-| `video_vaapi` | `"auto"` | `auto` / `off` / `/dev/dri/renderDNN`；`auto` 优先挑选与显示同卡的渲染节点 |
+| `video_vaapi` | `"auto"` | `auto` / `off` / `/dev/dri/renderDNN`；同时作用于 Vulkan Video 与 VA-API 渲染节点选择，`auto` 优先挑选与显示同卡的渲染节点 |
 | `video_dmabuf_rgb` | `"auto"` | `auto` / `always` / `never`；合成器仅采样亮度平面时自动开启 GPU NV12→RGB 转换 |
 | `refresh_matched_pacing` | `false` | 把播放节奏压到刷新率的整数分频（165 Hz + 30 fps ⇒ 27.5 fps，慢 8.3% 但每帧恒定 6 个刷新周期）；只接受“放慢不超过 10%”，从不提速 |
 | `transcode` | `"auto"` | `auto` / `off` / ffmpeg 路径；将 8K H.264 / 10bit 转成可硬解缓存 |
 | `transcode_max_width` | `0` | 0 为跟随屏幕（按输出显示宽度转码，4K 源在 1440p/1600p 屏不白转 4K）；非 0 时等比限宽转码（如 `3840`，仍受屏幕宽度上限约束） |
 | `transcode_crf_or_bitrate` | `"hevc_nvenc -b:v 20M"` | 转码编码器与参数（首词为主编码器，不可用时自动退回 `libx265`） |
 | `transcode_encoder` | `"auto"` | 编码器策略：`auto` 先硬编、失败回 CPU；`gpu` 只硬编；`cpu` 只用 `libx265`/`libx264`（没有 NVENC、或不想让硬编抢 GPU 时用） |
-| `hdr_tonemap` | `"auto"` | HDR10/HLG 素材转 SDR 时的 tone mapping 曲线：`auto`/`hable`/`mobius`/`reinhard`/`none`。`auto` 对 PQ/HLG 用 Hable；`none` 会直接截断到 8bit（丢高光，仅供排查） |
-| `hdr_peak_nits` | `1000` | 素材母版峰值亮度（100–10000 nits）；主流 HDR10 母版为 1000，越大高光压得越多 |
-| `hdr_reference_white_nits` | `100` | SDR 白点对应的 HDR 亮度（50–500 nits），按 ITU-R BT.2408 推荐取 100 |
-| `hdr_desaturation` | `1.0` | 高光去饱和强度（0.0–2.0）；`1.0` 尽量保留色相，`2.0` 接近 ffmpeg 默认（画面偏灰） |
+| `hdr_tonemap` | `"auto"` | HDR10/HLG 素材转 SDR 时的 tone mapping 曲线：`auto`/`hable`/`mobius`/`reinhard`/`none`。`auto` 对 PQ/HLG 用 Hable；`none` 会直接截断到 8bit（丢高光，仅供排查）；当前转码缓存滤镜版本 `FILTER_REVISION = "v3"` |
+| `hdr_peak_nits` | `1000` | 素材母版峰值亮度（合法校验区间 `100..=10000` nits）；主流 HDR10 母版为 1000，越大高光压得越多 |
+| `hdr_reference_white_nits` | `100` | SDR 白点对应的 HDR 亮度（合法校验区间 `50..=500` nits），按 ITU-R BT.2408 推荐取 100 |
+| `hdr_desaturation` | `1.0` | 高光去饱和强度（有限浮点，合法校验区间 `0.0..=2.0`）；`1.0` 尽量保留色相，`2.0` 接近 ffmpeg 默认（画面偏灰） |
 | `allowed_roots` | `[]` | IPC `set_wallpaper` 允许访问的额外白名单根目录（空 = 继承媒体库目录） |
 
 ## `[performance]`
@@ -99,6 +99,7 @@ liuguang check-config ~/.config/liuguang/config.toml
 | 变量名 | 作用 |
 |---|---|
 | `LIUGUANG_VIDEO_VAAPI` | 覆盖 `[media].video_vaapi`（`auto` / `off` / 渲染节点路径） |
+| `LIUGUANG_VIDEO_VULKAN` | 设为 `0` / `off` / `false` / `no` 时禁用 Vulkan Video 后端并强制回退 VA-API |
 | `LIUGUANG_DMABUF_RGB` | 覆盖 `[media].video_dmabuf_rgb`（`auto` / `always` / `never`） |
 | `LIUGUANG_TRANSCODE` | 覆盖 `[media].transcode`（如设为 `off`） |
 | `LIUGUANG_VIDEO_PREFETCH` | 预读深度覆盖（`0` 退回同步解码链路） |

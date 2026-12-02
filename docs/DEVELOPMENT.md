@@ -55,6 +55,7 @@ cargo test -p liuguang --features vaapi --lib
 | 变量 | 用途 |
 |---|---|
 | `LIUGUANG_VAAPI_PROFILE=1` | 打印 VA-API 冷启动、节点挑选与首帧导出耗时 |
+| `LIUGUANG_VIDEO_VULKAN=0` | 关闭 Vulkan Video 后端、强制走 VA-API（用于显存对比与驱动排障；可配合 `cargo run --release -p liuguang-vaapi --example vulkan_probe` / `rgb_convert_probe` 实测） |
 | `LIUGUANG_RGB_STATS=1` | 周期性打印 GPU NV12→RGB 转换各阶段耗时 |
 | `LIUGUANG_VIDEO_PREFETCH=0..4` | 调整视频解码预读缓冲队列深度（`0` 退回同步拉帧） |
 | `LIUGUANG_DMABUF_IMMED=0` | 禁用 `zwp_linux_dmabuf_v1` 同步立即导入 |

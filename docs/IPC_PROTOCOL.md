@@ -54,9 +54,9 @@
 
 - **状态与输出**：`status`、`outputs`、`get_metrics`、`subscribe`
 - **壁纸控制**：`set_wallpaper`、`next`、`set_pinned`、`pause`、`resume`、`transition`、`set_output_transform`（支持实时 `fit`/`zoom`/`offset_x`/`offset_y`/`rotation`/`brightness`）、`set_static_wallpaper`、`clear_static_wallpaper`
-- **媒体库**：`list_sources`、`add_source`、`remove_source`、`scan_source`、`rescan_library`、`list_media`、`get_media`、`get_thumbnail`、`prepare_media`、`delete_media`
+- **媒体库**：`list_sources`、`add_source`、`remove_source`、`scan_source`、`rescan_library`、`list_media`、`get_media`（`MediaDetails` 暴露 `color_transfer` / `color_primaries` / `is_hdr`）、`get_thumbnail`、`prepare_media`、`delete_media`
 - **播放列表**：`list_playlists`、`update_playlist`、`delete_playlist`
-- **配置管理**：`reload`、`save_config`
+- **配置管理**：`get_media_options`、`set_media_options`（运行时修改 HDR/转码参数，事务式校验失败回 `INVALID_PARAMS` 且不污染当前配置；持久化走 `save_config`）、`reload`、`save_config`
 
 ---
 

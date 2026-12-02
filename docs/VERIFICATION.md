@@ -6,7 +6,7 @@
 
 | 维度 | 达标标准 |
 |---|---|
-| **解码路径** | `liuguangctl status` 报告零拷贝路径（`vaapi:nvdec(dmabuf)` 或 `vaapi:nvdec(dmabuf-rgb)`） |
+| **解码路径** | `liuguangctl status` 报告零拷贝路径（`vulkan:<codec>(dmabuf)` / `vulkan:<codec>(dmabuf-rgb)` 或 `vaapi:nvdec(dmabuf)` / `vaapi:nvdec(dmabuf-rgb)`） |
 | **帧率与丢帧** | 实测帧率偏差 ≤5%；稳态 `dropped_late` ≈ 0，`dropped_queue_full = 0` |
 | **颜色准确性** | 与 FFmpeg 参考帧逐像素平均绝对误差（MAE）≤ 2.0 |
 | **提交健康度** | `present.failures = 0`、`keepalive_len` 有界不泄漏 |
@@ -21,8 +21,14 @@
 - **4K60 / 4K120 零拷贝播放**：1080p60 单核约 4.5–6%，4K60 单核约 12–19%（`dropped_late=0`），120Hz+ 输出实测可达 **118.6 fps**；
 - **GPU NV12→RGB 色彩修正**：针对仅读取亮度平面的合成器，GPU 着色器输出实测 MAE **1.214**（颜色正确且单核保持 ~13.7%）；
 - **自动让路叠加仲裁**：全屏、游戏进程、显存阈值（85%/75%）、电池供电及熄屏均独立生效、恢复不误放；
-- **内存与冷加载优化**：缩略图 worker 并发 + `malloc_trim` 堆回收、稳态 DMA-BUF 期间释放闲置 `wl_shm` 内存池、长时间暂停 20s 自动卸载视频管线，UI 交互延迟保持流畅；
-- **全套自动化门禁**：`./scripts/ci.sh`（默认构型 + `gstreamer` / `gles` feature 矩阵）、`liuguang-vaapi`、`liuguang --features vaapi` 及 `liuguang-gui`（64 项单测）全部通过。
+- **Vulkan Video 显存与精度实测（RTX 4060 `/dev/dri/renderD129`，4K60 H.264）**：
+  - `vulkan_probe` 直通 NV12：VRAM `185 MiB`（单槽启动 `INITIAL_SLOTS=1` 较优化前 `210 MiB` 再降 `25 MiB`）、PSS `163997 kB`、`dmabuf_fds=3`、`600 frames in 2.43366544s`（`246.5 fps`）、`MAE(vs ffmpeg)`（第 5 帧）`1.1274`；
+  - `rgb_convert_probe`（Vulkan + EGL RGB）：VRAM `187 MiB` vs VA-API+EGL `581 MiB`（降 **`394 MiB` / `-67.8%`**），PSS `269471 kB` vs `380093 kB`，`dmabuf_fds=6` vs `15`，`MAE(vk_rgb vs vaapi_rgb)=0.0000`、`MAE(vk_rgb vs ffmpeg)=1.6119`；
+- **HDR10 真素材与滤镜链验证**：
+  - Jellyfin 1080p60 10bit HDR10 HEVC/AV1（36.8MB / 37.4MB，PQ + BT.2020）：首次转码 `19s / 20s`、`60 fps` 稳定播放，缩放对齐后与参考帧 `SSIM 0.998`；
+  - 合成 1000 nits PQ/BT.2020 验证：`tonemap` 传 `peak=10.000`（`peak_nits / reference_white_nits`）与 `peak=0` 输出亮度分布一致（`YMIN: 21, YAVG: 123.683, YMAX: 194`）；无 VUI 色彩标签 10bit SDR 经 `zscale=d=error_diffusion,format=yuv420p` 正常退出（退出码 `0`）；
+- **内存与冷加载优化**：缩略图 worker 并发 + `malloc_trim` 堆回收、桌面可见暂停按需全分辨率快照替换并释放 DMA-BUF/解码上下文、分级暂停卸载（`0s / 5s / 20s`），UI 交互延迟保持流畅；
+- **全套自动化门禁**：`./scripts/ci.sh`（默认构型 + `gstreamer` / `gles` feature 矩阵）、`liuguang-vaapi`（60 项）、`liuguang --features vaapi --lib`（363 项）及 `liuguang-gui`（68 项单测）全部通过。
 
 ---
 
