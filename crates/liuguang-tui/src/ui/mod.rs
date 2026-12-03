@@ -16,12 +16,8 @@ use ratatui::Frame;
 /// 渲染一帧（`Frame` 由调用方持有；本函数不做任何 I/O）。
 pub fn draw(f: &mut Frame, st: &AppState) {
     let area = f.area();
-    // 先清屏并铺上 Obsidian Crystal 深邃墨玉底色，避免透明终端出现灰白底。
+    // 仅清屏，不铺实心底块，以透传终端原生背景（含透明/毛玻璃终端）。
     f.render_widget(ratatui::widgets::Clear, area);
-    f.render_widget(
-        ratatui::widgets::Block::default().style(theme::surface_bg()),
-        area,
-    );
     let t = tier(area);
 
     if t == Tier::Tiny {
@@ -32,32 +28,15 @@ pub fn draw(f: &mut Frame, st: &AppState) {
 
     let r = compute(area, t);
     match t {
-        Tier::Wide => {
-            widgets::bars::render_top_wide(f, r.top, st);
-            widgets::nav::render_nav(f, r.nav, st);
-            pages::render(f, r, st, false);
-            // 底栏 2 行：状态 + 快捷键（均随页面/焦点变化）
-            let row1 = ratatui::layout::Rect {
-                height: 1.min(r.bottom.height),
-                ..r.bottom
-            };
-            let row2 = ratatui::layout::Rect {
-                y: r.bottom.y.saturating_add(1),
-                height: r.bottom.height.saturating_sub(1),
-                ..r.bottom
-            };
-            widgets::bars::render_bottom_status(f, row1, st);
-            widgets::bars::render_bottom_keys(f, row2, st);
-        }
-        Tier::Medium => {
+        Tier::Wide | Tier::Medium => {
             widgets::nav::render_tabs(f, r.tabs, st);
             pages::render(f, r, st, false);
-            widgets::bars::render_bottom_compact(f, r.bottom, st);
+            widgets::bars::render_bottom_bar(f, r.bottom, st);
         }
         Tier::Small => {
             widgets::bars::render_top_compact(f, r.top, st, true);
             pages::render(f, r, st, true);
-            widgets::bars::render_bottom_status(f, r.bottom, st);
+            widgets::bars::render_bottom_small(f, r.bottom, st);
         }
         Tier::Tiny => unreachable!("上面已提前返回"),
     }

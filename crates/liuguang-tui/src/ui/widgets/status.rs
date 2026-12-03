@@ -36,11 +36,11 @@ pub fn tiny_lines(st: &AppState, cols: usize, size: (u16, u16)) -> Vec<Line<'sta
             th::muted(),
         )),
         Line::from(Span::styled(
-            truncate_display(&format!("页面：{}（按 1-6 可切）", st.page.title()), cols),
+            truncate_display(&format!("页面：{}（按 1-5 可切）", st.page.title()), cols),
             Style::default(),
         )),
         Line::from(Span::styled(
-            truncate_display("Q 退出 · ? 帮助 · 1-6 切页", cols),
+            truncate_display("Q 退出 · ? 帮助 · 1-5 切页", cols),
             th::accent(),
         )),
     ]
@@ -92,7 +92,7 @@ mod tests {
         assert!(text.contains("50x15"), "{text}");
         assert!(text.contains("60x18"), "{text}");
         assert!(text.contains("Q 退出"), "{text}");
-        assert!(text.contains("1-6"), "{text}");
+        assert!(text.contains("1-5"), "{text}");
     }
 
     #[test]

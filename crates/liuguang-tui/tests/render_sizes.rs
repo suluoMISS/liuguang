@@ -113,17 +113,11 @@ fn current_page_is_persistently_highlighted_in_nav_or_tabs() {
             app.on_action(Action::Goto(page));
             draw(&mut term, &mut app);
             let text = buffer_text(&term);
-            if h >= 28 && w >= 120 {
-                // 宽档：左导航用 ▸ 标记当前页
+            if h >= 24 && w >= 80 {
+                // 宽/中档：顶部一体化 Tab 用 ▸ 标记当前页
                 assert!(
                     text.contains(&format!("▸ {} {}", page.hotkey(), page.title())),
-                    "{w}x{h} 宽档导航未高亮 {page:?}：\n{text}"
-                );
-            } else {
-                // 中档：Tab 用 title* 标记当前页
-                assert!(
-                    text.contains(&format!("{}:{}*", page.hotkey(), page.title())),
-                    "{w}x{h} 中档 Tab 未高亮 {page:?}：\n{text}"
+                    "{w}x{h} 顶部 Tab 未高亮 {page:?}：\n{text}"
                 );
             }
         }
@@ -151,35 +145,27 @@ fn wide_layout_has_three_columns_two_row_bars_and_unsaved_marker() {
     app.state.dirty = true;
     draw(&mut term, &mut app);
     let lines = buffer_lines(&term);
-    let top_two = lines[..2].join("\n");
+    let top_row = &lines[0];
     assert!(
-        top_two.contains('*'),
-        "未保存标记 `*` 必须出现在顶栏 2 行内：\n{top_two}"
+        top_row.contains('*'),
+        "未保存标记 `*` 必须出现在顶部 Tab 栏内：\n{top_row}"
     );
-    assert!(top_two.contains("媒体库"), "顶栏应显示当前页：\n{top_two}");
+    assert!(top_row.contains("媒体库"), "顶栏应显示当前页：\n{top_row}");
 
-    // 三栏证据：**同一行**上同时能看到 左导航（高亮项）+ 中栏内容 + 右栏内容
-    let triple = lines
+    // 两栏证据：**同一行**上同时能看到 左列表条目 + 1列呼吸间隙 + 右栏详情路径
+    let dual = lines
         .iter()
-        .find(|l| l.contains("▸ 2 媒体库"))
-        .expect("找不到被高亮的导航行");
+        .find(|l| l.contains("/srv/wallpapers") && (l.contains("图片") || l.contains("视频")))
+        .unwrap_or_else(|| panic!("找不到左右两栏同时有内容的一行：\n{}", lines.join("\n")));
     assert!(
-        triple.contains("筛选 全部"),
-        "同一行应有中栏列表内容：{triple}"
+        unicode_width::UnicodeWidthStr::width(dual.as_str()) > 80,
+        "右栏内容应落在左栏之外：{dual}"
     );
-    assert!(
-        triple.contains("图片") || triple.contains("视频"),
-        "同一行应有右栏详情内容：{triple}"
-    );
-    // 左导航必须**持久**列出全部 6 页
-    let all_nav = lines.join("\n");
+    // 顶部 Tab 必须列出全部 5 页
     for page in Page::ALL {
-        if page == Page::Library {
-            continue; // 当前页已在上面按 ▸ 标记验证
-        }
         assert!(
-            all_nav.contains(page.title()),
-            "左导航应包含 {}：\n{all_nav}",
+            top_row.contains(page.title()),
+            "顶部 Tab 应包含 {}：\n{top_row}",
             page.title()
         );
     }
@@ -196,7 +182,7 @@ fn bottom_bar_keys_change_with_page_and_focus() {
     app.state.focus = Focus::List;
     draw(&mut term, &mut app);
     let lib = buffer_text(&term);
-    assert!(lib.contains("输入路径"), "媒体库应提示 I 输入路径：\n{lib}");
+    assert!(lib.contains("[I] 路径"), "媒体库应提示 [I] 路径：\n{lib}");
     assert!(lib.contains("来源管理"), "媒体库应提示 S 来源管理：\n{lib}");
 
     // 媒体库 + 详情焦点：提示应改变
@@ -209,15 +195,15 @@ fn bottom_bar_keys_change_with_page_and_focus() {
     );
     assert_ne!(lib, detail, "焦点变化必须改变底栏提示");
 
-    // 系统页：只有"保存配置"，没有"立即应用"
-    app.on_action(Action::Goto(Page::System));
+    // 总览页：只有"保存配置"，没有"立即应用"
+    app.on_action(Action::Goto(Page::Overview));
     draw(&mut term, &mut app);
     let sys = buffer_text(&term);
-    assert!(sys.contains("保存配置"), "系统页应提示 S 保存配置：\n{sys}");
+    assert!(sys.contains("保存配置"), "总览页应提示 S 保存配置：\n{sys}");
     for line in sys.lines() {
         assert!(
             !line.contains("立即应用"),
-            "系统页不应出现立即应用（语义分离），该行：{line}"
+            "总览页不应出现立即应用（语义分离），该行：{line}"
         );
     }
 }
@@ -232,8 +218,16 @@ fn medium_layout_has_tabs_and_two_columns() {
     app.state.page = Page::Library;
     draw(&mut term, &mut app);
     let lines = buffer_lines(&term);
-    assert!(lines[0].contains("1:总览"), "首行应为 Tab：{}", lines[0]);
-    assert!(lines[0].contains("2:媒体库*"), "当前页应带 *：{}", lines[0]);
+    assert!(
+        lines[0].contains("▸ 1 媒体库"),
+        "首行应为 Tab 且高亮媒体库：{}",
+        lines[0]
+    );
+    assert!(
+        lines[0].contains("5 总览"),
+        "首行应包含 5 总览：{}",
+        lines[0]
+    );
     // 两栏证据：存在一行，其左列是媒体条目、右列是详情里的完整路径
     let two = lines
         .iter()
@@ -243,10 +237,16 @@ fn medium_layout_has_tabs_and_two_columns() {
         unicode_width::UnicodeWidthStr::width(two.as_str()) > 55,
         "右列内容必须越过列表列宽（55 列）：{two}"
     );
-    // 列表表头（筛选/页码）必须可见
+    // 筛选条与列表区标题/页脚必须可见
     let text = lines.join("\n");
-    assert!(text.contains("筛选 全部"), "缺少列表表头：\n{text}");
-    assert!(text.contains("媒体库 · 全部"), "缺少列表区标题：\n{text}");
+    assert!(
+        text.contains("全部") && text.contains("排序:名称"),
+        "缺少筛选排序条：\n{text}"
+    );
+    assert!(
+        text.contains("媒体库") && text.contains("共 10 项"),
+        "缺少列表区标题或总数：\n{text}"
+    );
 }
 
 // ───────────────────────── 4. 小档：单栏 + 左右键切子页 ─────────────────────────
@@ -297,7 +297,7 @@ fn tiny_layout_shows_only_minimum_information() {
     assert!(text.contains("50x15"), "应显示当前尺寸：\n{text}");
     assert!(text.contains("60x18"), "应显示最小要求：\n{text}");
     assert!(text.contains("Q 退出"), "应有最小快捷键：\n{text}");
-    assert!(text.contains("1-6"), "应有切页提示：\n{text}");
+    assert!(text.contains("1-5"), "应有切页提示：\n{text}");
     // 极小档不应尝试渲染三栏内容
     assert!(!text.contains("筛选"), "极小档不应挤列表：\n{text}");
 }
@@ -367,8 +367,14 @@ fn selected_row_stays_within_view_at_page_end() {
     app.state.media_cursor = MEDIA_PAGE_SIZE - 1; // 本页最后一项
     draw(&mut term, &mut app);
     let text = buffer_text(&term);
-    assert!(text.contains("▍"), "应能看到选中标记：\n{text}");
-    assert!(text.contains("第 1–50 项"), "页内范围提示应在：\n{text}");
+    assert!(
+        text.contains("▍50"),
+        "应能看到本页最后一项的选中标记：\n{text}"
+    );
+    assert!(
+        text.contains("1/2 · 共 100 项 · PgUp/PgDn"),
+        "翻页范围提示应在卡片底栏：\n{text}"
+    );
 }
 
 // ───────────────────────── 7. 焦点正确性 ─────────────────────────
@@ -557,7 +563,7 @@ fn headless_disconnected_paused_and_playing_are_visible() {
     for (scenario, expect) in cases {
         let mut term = terminal(140, 40);
         let mut app = app(scenario);
-        app.state.page = Page::Dashboard;
+        app.state.page = Page::Overview;
         draw(&mut term, &mut app);
         let text = buffer_text(&term);
         assert!(text.contains(expect), "场景缺少 `{expect}`：\n{text}");
@@ -654,7 +660,7 @@ fn needs_render_is_event_driven() {
         assert!(!app.needs_render());
     }
     // 有事件时重绘
-    app.on_action(Action::Goto(Page::System));
+    app.on_action(Action::Goto(Page::Overview));
     assert!(app.needs_render(), "状态变化后必须重绘");
 }
 
@@ -669,7 +675,7 @@ fn abandoning_edits_never_writes_config_in_ui_flow() {
     app.on_action(Action::InputPath);
     app.state.editor.set_text("/srv/壁纸/x.png");
     app.on_action(Action::Cancel);
-    app.on_action(Action::Goto(Page::Effects));
+    app.on_action(Action::Goto(Page::Settings));
     app.on_action(Action::CycleEffect(true));
     app.on_action(Action::Cancel);
     assert!(
@@ -720,29 +726,19 @@ fn layout_regions_are_used_consistently_with_tier() {
             assert!(r.y.saturating_add(r.height) <= h);
         }
         if t == Tier::Wide {
-            assert!(regions.nav.width > 0 && regions.detail.width > 0);
-            assert_eq!(regions.top.height, 2);
-            assert_eq!(regions.bottom.height, 2);
+            assert_eq!(regions.nav.width, 0);
+            assert_eq!(regions.tabs.height, 1);
+            assert!(regions.detail.width > 0);
+            assert_eq!(regions.bottom.height, 1);
         }
     }
 }
 
 #[test]
 fn app_state_page_titles_match_spec() {
-    assert_eq!(Page::ALL.len(), 7);
+    assert_eq!(Page::ALL.len(), 5);
     let titles: Vec<&str> = Page::ALL.iter().map(|p| p.title()).collect();
-    assert_eq!(
-        titles,
-        vec![
-            "总览",
-            "媒体库",
-            "播放列表",
-            "显示器",
-            "转场",
-            "系统",
-            "静态壁纸"
-        ]
-    );
+    assert_eq!(titles, vec!["媒体库", "播放列表", "显示器", "设置", "总览"]);
     let _ = AppState::new();
 }
 
@@ -756,27 +752,31 @@ fn shorter_frame_does_not_leave_residue_from_previous_frame() {
     let mut term = terminal(140, 40);
     let mut app = app(MockScenario::default().with_media(10));
 
-    // 第一帧：媒体库（底栏含 "输入路径/来源管理"，正文含媒体行）
-    app.on_action(Action::Goto(Page::Library));
+    // 第一帧：媒体库（底栏含 "[I] 路径"，正文含媒体行）
+    app.state.page = Page::Library;
+    app.state.focus = Focus::List;
     draw(&mut term, &mut app);
     let long = buffer_text(&term);
     assert!(
-        long.contains("输入路径"),
-        "媒体库底栏应有 I 输入路径：\n{long}"
+        long.contains("[I] 路径"),
+        "媒体库底栏应有 [I] 路径：\n{long}"
     );
-    assert!(long.contains("城市夜景"), "媒体库应列出媒体：\n{long}");
+    assert!(
+        long.contains("00001_城市夜景"),
+        "媒体库应列出第 2 条媒体：\n{long}"
+    );
 
-    // 第二帧：系统页（正文/底栏都更短，且不含这些词）
-    app.on_action(Action::Goto(Page::System));
+    // 第二帧：总览页（正文/底栏都更短，且不含列表第 2 行或库专属提示）
+    app.on_action(Action::Goto(Page::Overview));
     draw(&mut term, &mut app);
     let short = buffer_text(&term);
-    assert!(short.contains("系统"), "应已切到系统页：\n{short}");
+    assert!(short.contains("总览"), "应已切到总览页：\n{short}");
     assert!(
-        !short.contains("输入路径"),
+        !short.contains("[I] 路径"),
         "短帧残留了上一帧的字符（Clear 被移除？）：\n{short}"
     );
     assert!(
-        !short.contains("城市夜景"),
+        !short.contains("00001_城市夜景"),
         "短帧残留了上一帧的媒体行：\n{short}"
     );
 
@@ -794,4 +794,52 @@ fn shorter_frame_does_not_leave_residue_from_previous_frame() {
         !small_text.contains("焦点 导航"),
         "小档残留了宽档底栏文字：\n{small_text}"
     );
+}
+
+#[test]
+fn bento_dashboard_and_small_keybar_render_cleanly_at_78x42_100x30_140x40() {
+    for (w, h) in [(78u16, 42u16), (100, 30), (140, 40)] {
+        let mut term = terminal(w, h);
+        let mut app = app(MockScenario::playing());
+        // 写入 5 帧遥测采样以激活 Sparkline 走势图
+        for sample in [3.2f32, 4.8, 6.0, 5.1, 4.3] {
+            let mut m = app.state.metrics.clone();
+            m.fps = 60.0;
+            m.cpu_percent = sample;
+            m.mem_bytes = 287 * 1024 * 1024;
+            app.state.record_metrics(m);
+        }
+        app.state.page = Page::Overview;
+        app.state.focus = Focus::List;
+        draw(&mut term, &mut app);
+        let lines = buffer_lines(&term);
+        assert_eq!(lines.len(), h as usize);
+        for line in &lines {
+            assert!(
+                unicode_width::UnicodeWidthStr::width(line.as_str()) <= w as usize,
+                "{w}x{h} 行超宽：{line}"
+            );
+        }
+        let text = lines.join("\n");
+        assert!(
+            text.contains("播放中"),
+            "{w}x{h} 应有播放状态徽章：\n{text}"
+        );
+        assert!(
+            text.contains("资源占用") || text.contains("实时遥测"),
+            "{w}x{h} 应有遥测仪表卡：\n{text}"
+        );
+        assert!(
+            text.contains("负载走势"),
+            "{w}x{h} 应有 CPU Sparkline：\n{text}"
+        );
+        assert!(
+            text.contains("暂停/继续"),
+            "{w}x{h} 底栏应展示可用快捷键：\n{text}"
+        );
+        assert!(
+            text.contains("✦ 总览"),
+            "{w}x{h} 列表焦点边框应展示 `✦` 强调标题：\n{text}"
+        );
+    }
 }

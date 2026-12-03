@@ -7,27 +7,30 @@
 //! 媒体数据、路径校验、状态判定全部来自 daemon。
 
 use crate::event::{Action, Effect, PatchKind, action_for, apply};
-use crate::ipc_client::{
-    IpcControl, MediaQuery, MockControl, Session, SetWallpaperAck, StaticCallError,
-};
+use crate::ipc_client::{IpcControl, MediaQuery, MockControl, Session, SetWallpaperAck};
 use crate::model::{
-    AppState, ApplyPhase, Connection, MEDIA_PAGE_SIZE, METRICS_INTERVAL, NotificationKind,
-    POLL_TIMEOUT, Page, PendingState,
+    AppState, ApplyPhase, Connection, Focus, MEDIA_PAGE_SIZE, METRICS_INTERVAL, MediaFilter,
+    NotificationKind, POLL_TIMEOUT, Page, PendingApply, PendingState,
 };
 use crate::ui;
 use crate::{TuiError, TuiOptions};
-use crossterm::event::{self, Event};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, MouseButton, MouseEvent, MouseEventKind,
+};
 use crossterm::execute;
 use crossterm::terminal::{
     EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
 };
-use liuguang_ipc::protocol::{EventKind, EventMessage, SetWallpaperParams};
+use liuguang_ipc::protocol::{
+    EventKind, EventMessage, PrepareMediaResult, PrepareState, SetWallpaperParams,
+};
 use ratatui::Frame;
 use ratatui::Terminal;
 use ratatui::backend::Backend;
-use std::collections::BTreeMap;
+use ratatui::layout::Rect;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 /// 应用外壳。
@@ -114,17 +117,40 @@ impl<C: Session> App<C> {
         }
     }
 
+    /// 处理鼠标滚轮与左键点击（侧栏导航 / 顶部页签 / 子页徽章 / 面板焦点切换）。
+    pub fn on_mouse(&mut self, mouse: MouseEvent) {
+        let area = Rect::new(0, 0, self.state.size.0, self.state.size.1);
+        match mouse_effect(&self.state, mouse, area) {
+            Some(MouseEffect::Action(action)) => self.on_action(action),
+            Some(MouseEffect::Focus(focus)) if self.state.focus != focus => {
+                self.state.focus = focus;
+                self.needs_render = true;
+            }
+            _ => {}
+        }
+    }
+
     /// 终端尺寸变化（**保留**选中项/页码/编辑框内容）。
     pub fn on_resize(&mut self, width: u16, height: u16) {
         self.state.size = (width, height);
         self.needs_render = true;
     }
 
-    /// 时间推进：指标 ≤2 Hz（在线时）、搜索防抖、仅在有待确认应用时检查超时。
+    /// 时间推进：指标 ≤2 Hz（在线时）、转码进度轮询、搜索防抖、仅在有待确认应用时检查超时。
     pub fn tick(&mut self, now: Instant) {
         if self.state.connection.is_online() && self.metrics_due(now) {
             self.last_metrics = Some(now);
             self.on_action(Action::MetricsTick);
+            let active_prepares: Vec<String> = self
+                .state
+                .prepare
+                .iter()
+                .filter(|(_, r)| matches!(r.state, PrepareState::Queued | PrepareState::Running))
+                .map(|(p, _)| p.clone())
+                .collect();
+            for path in active_prepares {
+                self.execute_one(Effect::PrepareMedia { path, force: false });
+            }
         }
         if self.state.search_debounce_due(now) {
             self.state.search_dirty_at = None;
@@ -287,9 +313,15 @@ impl<C: Session> App<C> {
                     .message
                     .clone()
                     .unwrap_or_else(|| "daemon 报错".to_string());
-                // 在途的壁纸请求收到 ERROR ⇒ **明确的终态失败**，
-                // 不能让界面停在"已受理…等待"（t34 的 daemon 侧会额外推 Error 兜底）。
-                if !self.pending_wallpaper_by_id.is_empty() {
+                // daemon 在素材需要转码时回 NEEDS_PREPARATION 同时也会推一条"完成后会自动播放"的 Error 事件，
+                // 与 GUI 一致：这是预期内的正常等待，不能按故障报错。
+                if msg.contains("完成后会自动播放") {
+                    self.pending_wallpaper_by_id.clear();
+                    self.state.notify(
+                        NotificationKind::Info,
+                        format!("素材正在后台转码准备中：{msg}"),
+                    );
+                } else if !self.pending_wallpaper_by_id.is_empty() {
                     let who = ev.output.clone().unwrap_or_else(|| "默认输出".to_string());
                     self.pending_wallpaper_by_id.clear();
                     self.state.apply_phase = Some(ApplyPhase::Failed(format!("{who}：{msg}")));
@@ -302,15 +334,24 @@ impl<C: Session> App<C> {
                         .notify(NotificationKind::Error, format!("{code}: {msg}"));
                 }
             }
-            // t15：自动转码完成（daemon 把"硬件解不动"的素材转成 8bit HEVC 缓存）。
-            // TUI 不展示转码队列——进度条与角标归 GUI；这里只做一件事：告诉用户
-            // 可以重新应用了，否则"点了没反应"会被当成故障。
+            // t15：自动转码完成（daemon 把"硬件解不动"的素材转成可硬解缓存）。
             EventKind::MediaPrepared => {
-                let source = ev.media.clone().unwrap_or_default();
-                self.state.notify(
-                    NotificationKind::Info,
-                    format!("自动转码完成，现在可以应用了：{source}"),
-                );
+                if let Some(source) = ev.media.clone() {
+                    if let Ok(status) = self.client.status() {
+                        self.state.status = status;
+                    }
+                    self.execute_one(Effect::PrepareMedia {
+                        path: source.clone(),
+                        force: false,
+                    });
+                    if let Some(sel) = self.state.selected_media()
+                        && (sel.id == source || sel.path == source)
+                    {
+                        let id = sel.id.clone();
+                        self.execute_one(Effect::LoadDetail(id));
+                    }
+                    self.handle_prepare_ready(&source, ev.cache_path.as_deref());
+                }
             }
             EventKind::StateChanged | EventKind::MediaChanged => {
                 // 用 daemon 的权威状态刷新（不猜）
@@ -323,6 +364,8 @@ impl<C: Session> App<C> {
 
     /// 渲染一帧。
     pub fn draw(&mut self, f: &mut Frame) {
+        let area = f.area();
+        self.state.size = (area.width, area.height);
         ui::draw(f, &self.state);
         self.needs_render = false;
     }
@@ -428,7 +471,15 @@ impl<C: Session> App<C> {
                     source_id: None,
                 };
                 match self.client.list_media(&query) {
-                    Ok(m) => {
+                    Ok(mut m) => {
+                        if self.state.filter.needs_client_filter() {
+                            let favs = &self.state.favorites;
+                            m.items.retain(|it| self.state.filter.matches(it, favs));
+                            m.total = m.items.len();
+                        }
+                        if self.state.sort.needs_client_sort() {
+                            self.state.sort.sort_items(&mut m.items);
+                        }
                         self.state.media = m;
                         self.state.media_cursor = self
                             .state
@@ -462,7 +513,7 @@ impl<C: Session> App<C> {
                 }
             },
             Effect::LoadMetrics => match self.client.metrics() {
-                Ok(m) => self.state.metrics = m,
+                Ok(m) => self.state.record_metrics(m),
                 Err(e) => {
                     if self.state.connection.is_online() {
                         self.state
@@ -486,14 +537,34 @@ impl<C: Session> App<C> {
                         .notify(NotificationKind::Error, format!("扫描失败：{e}"));
                 }
             },
-            Effect::SetWallpaper { path, outputs } => {
+            Effect::RescanLibrary => match self.client.rescan_library() {
+                Ok(()) => {
+                    self.state
+                        .notify(NotificationKind::Info, "已开始重扫整个媒体库");
+                    self.execute_one(Effect::LoadMedia);
+                }
+                Err(e) => {
+                    self.state.scan = crate::model::ScanState::Failed(e.clone());
+                    self.state
+                        .notify(NotificationKind::Error, format!("重扫失败：{e}"));
+                }
+            },
+            Effect::SetWallpaper {
+                path,
+                outputs,
+                pin,
+                record_history,
+            } => {
+                if record_history {
+                    self.state.record_history(&path);
+                }
                 self.state.apply_phase = Some(ApplyPhase::Sending);
                 self.state.apply_started_at = Some(Instant::now());
                 self.state.begin_op("set_wallpaper", format!("应用 {path}"));
                 self.pending_wallpaper_by_id.clear();
                 let total = outputs.len().max(1);
                 let mut accepted = 0;
-                for output in outputs {
+                for output in &outputs {
                     let params = SetWallpaperParams {
                         path: path.clone(),
                         output: output.clone(),
@@ -503,16 +574,66 @@ impl<C: Session> App<C> {
                         offset_y: Some(f64::from(self.state.transform.offset_y)),
                         rotation: Some(self.state.transform.rotation),
                         brightness: Some(f64::from(self.state.transform.brightness)),
-                        pin: None,
+                        pin: Some(pin),
                     };
                     match self.client.set_wallpaper(params) {
                         Ok(SetWallpaperAck {
+                            needs_preparation: Some(msg),
+                            ..
+                        }) => {
+                            let already_tried = self
+                                .state
+                                .auto_apply
+                                .as_ref()
+                                .is_some_and(|p| p.path == path && p.tried);
+                            if already_tried {
+                                self.state.auto_apply = None;
+                                self.state.apply_phase = Some(ApplyPhase::Failed(msg.clone()));
+                                self.state.set_op_state(
+                                    "set_wallpaper",
+                                    PendingState::Failed(msg.clone()),
+                                );
+                                self.state.notify(
+                                    NotificationKind::Error,
+                                    format!("自动重试仍要求转码：{msg}"),
+                                );
+                            } else {
+                                self.state.auto_apply = Some(PendingApply {
+                                    path: path.clone(),
+                                    outputs: outputs.clone(),
+                                    pin,
+                                    tried: false,
+                                });
+                                self.state.prepare.entry(path.clone()).or_insert_with(|| {
+                                    PrepareMediaResult {
+                                        state: PrepareState::Queued,
+                                        cache_path: None,
+                                        progress_permille: 0,
+                                        message: None,
+                                    }
+                                });
+                                self.state.apply_phase = Some(ApplyPhase::Accepted);
+                                self.state
+                                    .set_op_state("set_wallpaper", PendingState::Accepted);
+                                self.state.notify(
+                                    NotificationKind::Info,
+                                    format!("这个素材需要先转码，已自动开始准备：{msg}"),
+                                );
+                                self.execute_one(Effect::PrepareMedia {
+                                    path: path.clone(),
+                                    force: false,
+                                });
+                            }
+                            return;
+                        }
+                        Ok(SetWallpaperAck {
                             accepted: true,
                             request_id,
+                            needs_preparation: None,
                         }) => {
                             accepted += 1;
                             if let Some(rid) = request_id {
-                                self.pending_wallpaper_by_id.insert(rid, output);
+                                self.pending_wallpaper_by_id.insert(rid, output.clone());
                             }
                         }
                         Ok(SetWallpaperAck {
@@ -548,6 +669,93 @@ impl<C: Session> App<C> {
                             ),
                         );
                     }
+                    if let Ok(status) = self.client.status() {
+                        self.state.status = status;
+                    }
+                }
+            }
+            Effect::SetPinned { pinned, output } => {
+                match self.client.set_pinned(pinned, output.clone()) {
+                    Ok(()) => {
+                        self.state.notify(
+                            NotificationKind::Info,
+                            if pinned {
+                                "已开启「只放这一项」（不跟随轮换）"
+                            } else {
+                                "已取消「只放这一项」（恢复列表轮换）"
+                            },
+                        );
+                        if let Ok(status) = self.client.status() {
+                            self.state.status = status;
+                        }
+                    }
+                    Err(e) => self
+                        .state
+                        .notify(NotificationKind::Error, format!("切换只放这一项失败：{e}")),
+                }
+            }
+            Effect::PrepareMedia { path, force } => match self.client.prepare_media(&path, force) {
+                Ok(res) => {
+                    let state = res.state;
+                    let cache_path = res.cache_path.clone();
+                    let msg = res.message.clone().unwrap_or_default();
+                    self.state.prepare.insert(path.clone(), res);
+                    match state {
+                        PrepareState::Ready => {
+                            if let Some(sel) = self.state.selected_media()
+                                && (sel.id == path || sel.path == path)
+                            {
+                                let id = sel.id.clone();
+                                self.execute_one(Effect::LoadDetail(id));
+                            }
+                            self.handle_prepare_ready(&path, cache_path.as_deref());
+                        }
+                        PrepareState::Failed => {
+                            if self
+                                .state
+                                .auto_apply
+                                .as_ref()
+                                .is_some_and(|p| p.path == path)
+                            {
+                                self.state.auto_apply = None;
+                            }
+                            self.state
+                                .notify(NotificationKind::Error, format!("准备失败：{msg}"));
+                        }
+                        PrepareState::Queued | PrepareState::Running => {}
+                    }
+                }
+                Err(e) => {
+                    if self
+                        .state
+                        .auto_apply
+                        .as_ref()
+                        .is_some_and(|p| p.path == path)
+                    {
+                        self.state.auto_apply = None;
+                    }
+                    self.state
+                        .notify(NotificationKind::Error, format!("准备查询失败：{e}"));
+                }
+            },
+            Effect::ToggleFavorite(id) => {
+                let on = self.state.toggle_favorite_local(&id);
+                if let Some(path) = self.state.prefs_path.clone()
+                    && let Err(e) = save_gui_favorites(&path, &self.state.favorites)
+                {
+                    self.state
+                        .notify(NotificationKind::Warn, format!("收藏保存失败：{e}"));
+                }
+                self.state.notify(
+                    NotificationKind::Info,
+                    if on {
+                        "已加入收藏"
+                    } else {
+                        "已取消收藏"
+                    },
+                );
+                if self.state.filter == MediaFilter::Favorite {
+                    self.execute_one(Effect::LoadMedia);
                 }
             }
             Effect::NextMedia(output) => {
@@ -605,16 +813,29 @@ impl<C: Session> App<C> {
                 let r = self.client.set_transition(params);
                 self.report("转场", r);
             }
-            Effect::ApplyTransform(output) => {
-                let params = self.state.transform.to_params(Some(output.clone()));
-                match self.client.set_output_transform(&params) {
-                    Ok(()) => self.state.notify(
+            Effect::ApplyTransform { outputs } => {
+                let mut ok_count = 0usize;
+                let mut last_err = None;
+                let targets = if outputs.is_empty() {
+                    vec![self.state.selected_output.clone()]
+                } else {
+                    outputs
+                };
+                for output in targets {
+                    let params = self.state.transform.to_params(output);
+                    match self.client.set_output_transform(&params) {
+                        Ok(()) => ok_count += 1,
+                        Err(e) => last_err = Some(e),
+                    }
+                }
+                if let Some(e) = last_err {
+                    self.state
+                        .notify(NotificationKind::Error, format!("实时适配失败：{e}"));
+                } else if ok_count > 0 {
+                    self.state.notify(
                         NotificationKind::Info,
-                        format!("已立即应用（{output}，运行时；`S` 才写配置）"),
-                    ),
-                    Err(e) => self
-                        .state
-                        .notify(NotificationKind::Error, format!("应用失败：{e}")),
+                        "已实时推送适配与亮度（运行时；`S` 才写配置）".to_string(),
+                    );
                 }
             }
             Effect::UpdatePlaylist(params) => {
@@ -660,64 +881,29 @@ impl<C: Session> App<C> {
                     .state
                     .notify(NotificationKind::Error, format!("更新播放列表失败：{e}")),
             },
-            // 静态壁纸（t70）：真实 IPC。daemon 未实现 ⇒ `UNSUPPORTED_METHOD`
-            // ⇒ 转成**可操作**提示；绝不静默、绝不假装成功。
-            Effect::SetStaticWallpaper { path } => match self.client.set_static_wallpaper(&path) {
-                Ok(v) => {
-                    self.state.static_supported = Some(true);
-                    self.state.static_wallpaper = Some(path.clone());
-                    // 刚做完这件事，TUI 是当事人 ⇒ 播放源直接记 "static"。
-                    // TODO：daemon 的 `status` 提供 `playback_source` 后，以它为准（当前按通道暂停状态推断）。
-                    self.state.playback_source = Some("static".to_string());
-                    self.state.notify(
-                        NotificationKind::Info,
-                        format!("已设为静态壁纸：{path}（暂停播放，静止显示）"),
-                    );
-                    self.execute_one(Effect::RefreshAll);
-                    let _ = v;
+            Effect::DeletePlaylist(id) => match self.client.delete_playlist(&id) {
+                Ok(removed) => {
+                    if removed {
+                        self.state.playlist_edit = None;
+                        self.state.dirty = true;
+                        self.state.notify(
+                            NotificationKind::Info,
+                            "播放列表已删除（媒体文件保留；按 `S` 保存配置）".to_string(),
+                        );
+                        self.execute_one(Effect::RefreshAll);
+                        self.state.playlists_cursor = self
+                            .state
+                            .playlists_cursor
+                            .min(self.state.playlists.len().saturating_sub(1));
+                    } else {
+                        self.state.notify(
+                            NotificationKind::Warn,
+                            "该播放列表已不存在（列表已刷新）".to_string(),
+                        );
+                        self.execute_one(Effect::RefreshAll);
+                    }
                 }
-                Err(StaticCallError::Unsupported(msg)) => {
-                    self.state.static_supported = Some(false);
-                    // 通知栏只有一行：短句 + **可操作动作**放最前；完整报文进"最近错误"
-                    self.state.notify(
-                        NotificationKind::Error,
-                        "daemon 拒绝（不是你的操作问题，旧版本未实现该接口）；临时：媒体库选图片后按 W",
-                    );
-                    self.state.record_error(format!(
-                        "set_static_wallpaper 不被本版 liuguang 支持：{msg}"
-                    ));
-                }
-                Err(StaticCallError::Failed(e)) => self
-                    .state
-                    .notify(NotificationKind::Error, format!("设为静态壁纸失败：{e}")),
-            },
-            Effect::ClearStaticWallpaper => match self.client.clear_static_wallpaper() {
-                Ok(v) => {
-                    self.state.static_supported = Some(true);
-                    self.state.static_wallpaper = None;
-                    // 恢复到哪个源由 daemon 说了算（未来的 `status.playback_source`）；
-                    // 现在没有该字段 ⇒ 清空，让页面按 status/播放列表**标注推断**。
-                    self.state.playback_source = None;
-                    self.state.notify(
-                        NotificationKind::Info,
-                        "已清除静态壁纸：恢复播放列表（从上次位置继续）".to_string(),
-                    );
-                    self.execute_one(Effect::RefreshAll);
-                    let _ = v;
-                }
-                Err(StaticCallError::Unsupported(msg)) => {
-                    self.state.static_supported = Some(false);
-                    self.state.notify(
-                        NotificationKind::Error,
-                        "daemon 拒绝（不是你的操作问题，旧版本未实现该接口）；临时：到【播放列表】按 Enter",
-                    );
-                    self.state.record_error(format!(
-                        "clear_static_wallpaper 不被本版 liuguang 支持：{msg}"
-                    ));
-                }
-                Err(StaticCallError::Failed(e)) => self
-                    .state
-                    .notify(NotificationKind::Error, format!("清除静态壁纸失败：{e}")),
+                Err(e) => self.state.push_error(format!("删除播放列表失败：{e}")),
             },
             // T25-F1 的 UI 侧残留：`saved` 只代表"字节写出去了"，
             // **`verified` 才代表"改动真的进了配置"** ⇒ 提示必须依据 `verified`。
@@ -877,6 +1063,106 @@ impl<C: Session> App<C> {
                 .notify(NotificationKind::Error, format!("{what} 失败：{e}")),
         }
     }
+
+    fn already_playing(&self, source: &str, cache: Option<&str>) -> bool {
+        self.state.status.channels.iter().any(|ch| {
+            let media_matches = ch.media.as_deref() == Some(source)
+                || cache.is_some_and(|c| ch.media.as_deref() == Some(c));
+            media_matches && ch.video.as_ref().is_some_and(|v| v.presented > 0)
+        })
+    }
+
+    fn handle_prepare_ready(&mut self, path: &str, cache_path: Option<&str>) {
+        if self.already_playing(path, cache_path) {
+            self.state.auto_apply = None;
+            self.state.apply_phase = Some(ApplyPhase::Applied);
+            self.state.notify(
+                NotificationKind::Info,
+                "转码完成，daemon 已自动播放缓存副本",
+            );
+            return;
+        }
+        let matches = self
+            .state
+            .auto_apply
+            .as_ref()
+            .is_some_and(|p| p.path == path);
+        if !matches {
+            self.state.notify(
+                NotificationKind::Info,
+                format!("后台转码已完成，现在可以应用：{path}"),
+            );
+            return;
+        }
+        let Some(mut pending) = self.state.auto_apply.take() else {
+            return;
+        };
+        if pending.tried {
+            self.state.notify(
+                NotificationKind::Warn,
+                "自动重试已执行过一次；请手动按 Enter 重试",
+            );
+            return;
+        }
+        pending.tried = true;
+        self.state.auto_apply = Some(pending.clone());
+        self.state.notify(
+            NotificationKind::Info,
+            "转码完成，正在自动应用兼容缓存副本…",
+        );
+        self.execute_one(Effect::SetWallpaper {
+            path: pending.path,
+            outputs: pending.outputs,
+            pin: pending.pin,
+            record_history: false,
+        });
+    }
+}
+
+fn gui_prefs_path() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("XDG_CONFIG_HOME")
+        && !dir.is_empty()
+    {
+        return Some(PathBuf::from(dir).join("liuguang/gui.json"));
+    }
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config/liuguang/gui.json"))
+}
+
+fn load_gui_favorites(path: &Path) -> BTreeSet<String> {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return BTreeSet::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return BTreeSet::new();
+    };
+    val.get("favorites")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(str::to_string))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn save_gui_favorites(path: &Path, favorites: &BTreeSet<String>) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut obj = std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Map<String, serde_json::Value>>(&s).ok())
+        .unwrap_or_default();
+    let list: Vec<serde_json::Value> = favorites
+        .iter()
+        .map(|id| serde_json::Value::String(id.clone()))
+        .collect();
+    obj.insert("favorites".to_string(), serde_json::Value::Array(list));
+    let text = serde_json::to_string_pretty(&obj).unwrap_or_else(|_| "{}".to_string());
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, text)?;
+    std::fs::rename(&tmp, path)?;
+    Ok(())
 }
 
 /// 从服务器绝对路径取文件名（**纯字符串**，不访问文件系统）。
@@ -922,13 +1208,137 @@ pub fn base64_encode(input: &[u8]) -> String {
     out
 }
 
+#[derive(Debug, Clone, PartialEq)]
+enum MouseEffect {
+    Action(Action),
+    Focus(Focus),
+}
+
+fn rect_contains(rect: Rect, col: u16, row: u16) -> bool {
+    rect.width > 0
+        && rect.height > 0
+        && col >= rect.x
+        && col < rect.x.saturating_add(rect.width)
+        && row >= rect.y
+        && row < rect.y.saturating_add(rect.height)
+}
+
+/// 纯函数解析鼠标点击/滚轮目标（无 I/O，便于单测）。
+fn mouse_effect(st: &AppState, mouse: MouseEvent, area: Rect) -> Option<MouseEffect> {
+    if area.width == 0 || area.height == 0 {
+        return None;
+    }
+    match mouse.kind {
+        MouseEventKind::ScrollUp => return Some(MouseEffect::Action(Action::Move(-1))),
+        MouseEventKind::ScrollDown => return Some(MouseEffect::Action(Action::Move(1))),
+        MouseEventKind::Down(MouseButton::Left) => {}
+        _ => return None,
+    }
+    if st.modal_open() {
+        return None;
+    }
+    let tier = ui::tier(area);
+    let regions = ui::compute(area, tier);
+    let (col, row) = (mouse.column, mouse.row);
+
+    if matches!(tier, ui::Tier::Wide | ui::Tier::Medium) && rect_contains(regions.tabs, col, row) {
+        for (page, x0, x1) in ui::widgets::nav::tab_hit_ranges(st, area.width as usize) {
+            if col >= x0 && col < x1 {
+                return Some(MouseEffect::Action(Action::Goto(page)));
+            }
+        }
+        return None;
+    }
+
+    if tier == ui::Tier::Small
+        && rect_contains(regions.top, col, row)
+        && col
+            >= regions
+                .top
+                .x
+                .saturating_add(regions.top.width.saturating_sub(14))
+    {
+        return Some(MouseEffect::Action(Action::SubPageMove(true)));
+    }
+
+    if rect_contains(regions.main, col, row) {
+        if row > regions.main.y && row + 1 < regions.main.y.saturating_add(regions.main.height) {
+            let inner_y = (row - regions.main.y - 1) as usize;
+            let pad_x = u16::from(regions.main.width >= 6);
+            let inner_x = col.saturating_sub(regions.main.x + 1 + pad_x) as usize;
+            let cols = ui::widgets::section_inner_cols(regions.main);
+            match st.page {
+                Page::Library => {
+                    let show_pills =
+                        !st.search_focus && st.apply_phase.is_none() && regions.main.height >= 12;
+                    if show_pills && inner_y == 0 {
+                        let mut x = 1usize;
+                        for (i, filter) in ui::pages::library::visible_filters(st, cols)
+                            .into_iter()
+                            .enumerate()
+                        {
+                            if i > 0 {
+                                x += 1;
+                            }
+                            let label = format!(" {} ", filter.label());
+                            let w = ui::widgets::text::display_width(&label);
+                            if inner_x >= x && inner_x < x + w {
+                                return Some(MouseEffect::Action(Action::SetFilter(filter)));
+                            }
+                            x += w;
+                        }
+                    }
+                    let header_lines = ui::pages::library::list_header_rows(st, show_pills);
+                    let show_hdr = ui::widgets::list::show_list_header(st, show_pills);
+                    let body_rows = regions
+                        .main
+                        .height
+                        .saturating_sub(2 + u16::from(show_pills) * 2)
+                        as usize;
+                    let item_rows = body_rows.saturating_sub(
+                        usize::from(show_hdr) + usize::from(!st.connection.is_online()),
+                    );
+                    let start = st.media_cursor.saturating_sub(item_rows.saturating_sub(1));
+                    if inner_y >= header_lines {
+                        let rel = inner_y - header_lines;
+                        let idx = start + rel;
+                        if rel < item_rows.max(1) && idx < st.media.items.len() {
+                            return Some(MouseEffect::Action(Action::SelectMediaRow(idx)));
+                        }
+                    }
+                }
+                Page::Playlists => {
+                    // 第 0 行模式选择器，第 1 行空行，从第 2 行起为播放列表项
+                    if inner_y >= 2 {
+                        let idx = inner_y - 2;
+                        if idx < st.playlists.len() {
+                            return Some(MouseEffect::Action(Action::SelectPlaylistRow(idx)));
+                        }
+                    }
+                }
+                Page::Outputs => {
+                    if inner_y < st.outputs.outputs.len() {
+                        return Some(MouseEffect::Action(Action::SelectOutputRow(inner_y)));
+                    }
+                }
+                Page::Settings | Page::Overview => {}
+            }
+        }
+        return Some(MouseEffect::Focus(Focus::List));
+    }
+    if rect_contains(regions.detail, col, row) {
+        return Some(MouseEffect::Focus(Focus::Detail));
+    }
+    None
+}
+
 /// 终端恢复守卫：离开作用域时恢复 raw mode 与主屏。
 pub struct TerminalGuard {
     restored: bool,
 }
 
 impl TerminalGuard {
-    /// 进入备用屏 + raw mode。
+    /// 进入备用屏 + raw mode + 鼠标捕获。
     ///
     /// # Errors
     ///
@@ -936,7 +1346,7 @@ impl TerminalGuard {
     pub fn enter() -> Result<Self, TuiError> {
         enable_raw_mode()?;
         let mut stdout = std::io::stdout();
-        if let Err(err) = execute!(stdout, EnterAlternateScreen) {
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, EnableMouseCapture) {
             let _ = disable_raw_mode();
             return Err(err.into());
         }
@@ -951,7 +1361,12 @@ impl TerminalGuard {
         self.restored = true;
         let _ = disable_raw_mode();
         let mut stdout = std::io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = execute!(
+            stdout,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
         let _ = stdout.flush();
     }
 }
@@ -962,13 +1377,18 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// 安装 panic 钩子：**尽力**恢复终端（退出 raw mode、恢复主屏与光标）。
+/// 安装 panic 钩子：**尽力**恢复终端（关闭鼠标捕获、退出 raw mode、恢复主屏与光标）。
 pub fn install_panic_hook() {
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
         let _ = disable_raw_mode();
         let mut stdout = std::io::stdout();
-        let _ = execute!(stdout, LeaveAlternateScreen, crossterm::cursor::Show);
+        let _ = execute!(
+            stdout,
+            DisableMouseCapture,
+            LeaveAlternateScreen,
+            crossterm::cursor::Show
+        );
         let _ = stdout.flush();
         previous(info);
     }));
@@ -980,9 +1400,10 @@ pub fn install_panic_hook() {
 ///
 /// 终端初始化/事件循环失败返回 [`TuiError`]。
 pub fn run(options: TuiOptions) -> Result<(), TuiError> {
-    run_with_client(
+    run_with_prefs(
         IpcControl::connect(&options.socket_path),
         &options.media_dir,
+        gui_prefs_path(),
     )
 }
 
@@ -992,12 +1413,27 @@ pub fn run(options: TuiOptions) -> Result<(), TuiError> {
 ///
 /// 终端初始化或 I/O 失败返回 [`TuiError`]。
 pub fn run_with_client<C: Session>(client: C, media_dir: &Path) -> Result<(), TuiError> {
+    run_with_prefs(client, media_dir, None)
+}
+
+fn run_with_prefs<C: Session>(
+    client: C,
+    media_dir: &Path,
+    prefs_path: Option<PathBuf>,
+) -> Result<(), TuiError> {
     install_panic_hook();
     let mut guard = TerminalGuard::enter()?;
     let backend = ratatui::backend::CrosstermBackend::new(std::io::stdout());
     let mut terminal = Terminal::new(backend)?;
     let mut app = App::new(client);
+    if let Ok(sz) = terminal.size() {
+        app.state.size = (sz.width, sz.height);
+    }
     app.state.media_dir_hint = media_dir.display().to_string();
+    if let Some(path) = prefs_path {
+        app.state.favorites = load_gui_favorites(&path);
+        app.state.prefs_path = Some(path);
+    }
     app.refresh_all();
     let result = event_loop(&mut terminal, &mut app);
     guard.restore();
@@ -1021,6 +1457,7 @@ fn event_loop<B: Backend, C: Session>(
         if event::poll(timeout)? {
             match event::read()? {
                 Event::Key(k) => app.on_key(k),
+                Event::Mouse(m) => app.on_mouse(m),
                 Event::Resize(w, h) => app.on_resize(w, h),
                 _ => {}
             }
@@ -1053,6 +1490,7 @@ impl<C: Session> App<C> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::MockScenario;
 
     #[test]
     fn idle_tick_offline_does_not_mark_dirty() {
@@ -1065,5 +1503,78 @@ mod tests {
             !app.needs_render(),
             "离线且无 pending apply 时空闲 tick 不得触发每 250ms 重绘"
         );
+    }
+
+    #[test]
+    fn mouse_click_and_scroll_dispatch_nav_tabs_and_focus() {
+        let mut app = App::new(MockControl::from_scenario(MockScenario::default()));
+        app.refresh_all();
+        app.state.size = (140, 40);
+
+        // 宽档顶部一体化 Tab 点击第 2 项（播放列表）与第 1 项（媒体库）
+        let tabs = ui::widgets::nav::tab_hit_ranges(&app.state, 140);
+        let (_, x2, _) = tabs[1];
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x2 + 1,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(app.state.page, Page::Playlists);
+
+        let tabs = ui::widgets::nav::tab_hit_ranges(&app.state, 140);
+        let (_, x1, _) = tabs[0];
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: x1 + 1,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(app.state.page, Page::Library);
+
+        // 点击右栏详情切换焦点
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 120,
+            row: 10,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(app.state.focus, Focus::Detail);
+
+        // 点击主区切回列表焦点、选中对应行并测试滚轮
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 40,
+            row: 7,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(app.state.focus, Focus::List);
+        let cursor_before = app.state.media_cursor;
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 40,
+            row: 7,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert!(app.state.media_cursor >= cursor_before);
+
+        // 中档点击顶部页签切换与回媒体库
+        app.state.size = (100, 30);
+        let med_tabs = ui::widgets::nav::tab_hit_ranges(&app.state, 100);
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: med_tabs[2].1 + 1,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(app.state.page, Page::Outputs);
+        let med_tabs = ui::widgets::nav::tab_hit_ranges(&app.state, 100);
+        app.on_mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: med_tabs[0].1 + 1,
+            row: 0,
+            modifiers: crossterm::event::KeyModifiers::NONE,
+        });
+        assert_eq!(app.state.page, Page::Library);
     }
 }

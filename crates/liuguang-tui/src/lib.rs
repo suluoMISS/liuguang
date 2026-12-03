@@ -24,7 +24,7 @@ pub use app::{App, TerminalGuard, install_panic_hook, run, run_mock, run_with_cl
 pub use event::{Action, EditOp, Effect, action_for, apply};
 pub use ipc_client::{
     ControlClient, EventSource, IpcControl, MediaQuery, MockCall, MockControl, MockEventSource,
-    MockScenario, RealEventSource, Session, SessionInfo, SetWallpaperAck, StaticCallError,
+    MockScenario, RealEventSource, Session, SessionInfo, SetWallpaperAck,
 };
 pub use model::{
     APPLY_CONFIRM_TIMEOUT, AppState, ApplyPhase, ApplyTarget, CommitKind, Connection, Focus,

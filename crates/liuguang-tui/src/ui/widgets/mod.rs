@@ -8,17 +8,31 @@ pub mod status;
 pub mod text;
 
 use crate::ui::theme as th;
-use crate::ui::widgets::text::{pad_display, truncate_display};
+use crate::ui::widgets::text::{display_width, pad_display, truncate_display};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{
+    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 
 /// `键: 值` 行的默认键列宽（显示列）。
 pub const KEY_COLS: usize = 9;
 
 /// 画一个带标题的分区（所有页面共用，保证边框/标题一致）。
 pub fn section(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'static>>) {
+    section_focused(f, area, title, None, false, lines);
+}
+
+/// 画一个支持聚焦高亮与右下角页脚的圆角分区卡片（仿 lazygit / btop++ 聚焦边界）。
+pub fn section_focused(
+    f: &mut Frame,
+    area: Rect,
+    title: &str,
+    footer: Option<&str>,
+    focused: bool,
+    lines: Vec<Line<'static>>,
+) {
     if area.width < 2 || area.height < 2 {
         // 太小就退化：不画边框，直接画内容（绝不越界）
         let take = lines.len().min(area.height as usize);
@@ -27,22 +41,66 @@ pub fn section(f: &mut Frame, area: Rect, title: &str, lines: Vec<Line<'static>>
         }
         return;
     }
+    let title_line = if focused {
+        Line::from(Span::styled(
+            format!(" ✦ {title} "),
+            th::title_focused(true),
+        ))
+    } else {
+        Line::from(Span::styled(format!(" {title} "), th::title_focused(false)))
+    };
+    let mut block = Block::default()
+        .borders(Borders::ALL)
+        .border_type(ratatui::widgets::BorderType::Rounded)
+        .border_style(th::border_focused(focused))
+        .style(th::panel_bg())
+        .title(title_line);
+    if area.width >= 6 {
+        block = block.padding(ratatui::widgets::Padding::horizontal(1));
+    }
+    if let Some(foot) = footer.filter(|s| !s.is_empty()) {
+        block = block.title_bottom(
+            Line::from(Span::styled(format!(" {foot} "), th::muted())).right_aligned(),
+        );
+    }
     f.render_widget(
-        Paragraph::new(lines).style(th::panel_bg()).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .border_type(ratatui::widgets::BorderType::Rounded)
-                .border_style(th::border())
-                .style(th::panel_bg())
-                .title(format!(" {title} ")),
-        ),
+        Paragraph::new(lines).style(th::panel_bg()).block(block),
         area,
     );
 }
 
-/// 分区内的内容行宽度（边框占 2 列）。
+/// 在卡片右侧边框渲染滚动指示条（总条目超过可视区域时显示）。
+pub fn render_scrollbar(f: &mut Frame, area: Rect, total: usize, position: usize, viewport: usize) {
+    if total <= viewport.max(1) || area.width < 3 || area.height < 4 {
+        return;
+    }
+    let max_pos = total.saturating_sub(1);
+    let mut state = ScrollbarState::new(total)
+        .position(position.min(max_pos))
+        .viewport_content_length(viewport.max(1));
+    let sb = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(Some("│"))
+        .track_style(th::border())
+        .thumb_symbol("┃")
+        .thumb_style(th::accent());
+    let track_area = Rect {
+        x: area.x,
+        y: area.y.saturating_add(1),
+        width: area.width,
+        height: area.height.saturating_sub(2),
+    };
+    f.render_stateful_widget(sb, track_area, &mut state);
+}
+
+/// 分区内的内容行宽度（左右边框占 2 列；当宽度 ≥ 6 时另加左右各 1 列呼吸内边距）。
 pub fn section_inner_cols(area: Rect) -> usize {
-    area.width.saturating_sub(2).max(1) as usize
+    if area.width >= 6 {
+        area.width.saturating_sub(4) as usize
+    } else {
+        area.width.saturating_sub(2).max(1) as usize
+    }
 }
 
 /// `键: 值` 一行（宽度安全；键按**显示宽度**补齐，中文键不再错位）。
@@ -53,16 +111,42 @@ pub fn kv(key: &str, value: &str, cols: usize) -> Line<'static> {
     kv_w(key, value, cols, KEY_COLS)
 }
 
-/// 指定键列宽的 `键: 值` 行（键较长的页面用同一宽度即可纵向对齐）。
-///
-/// 键先**截断**到 `key_cols`（带省略号）再补齐：键只是短标签，
-/// 对齐比完整键更重要；完整语义放在值或详情区，不会被丢掉。
+/// 指定键列宽的 `键: 值` 行（键较长的页面用同一宽度即可纵向对齐，末尾恒留 2 列呼吸间距）。
 pub fn kv_w(key: &str, value: &str, cols: usize, key_cols: usize) -> Line<'static> {
     let key = pad_display(&truncate_display(key, key_cols), key_cols);
     Line::from(vec![
-        Span::styled(format!(" {key}"), th::muted()),
-        Span::raw(truncate_display(value, cols.saturating_sub(key_cols + 2))),
+        Span::styled(format!(" {key}  "), th::muted()),
+        Span::raw(truncate_display(value, cols.saturating_sub(key_cols + 3))),
     ])
+}
+
+/// 带自定义富文本值 `Span` 的键值对行，保持纵列严格对齐。
+pub fn kv_spans(
+    key: &str,
+    mut value: Vec<Span<'static>>,
+    cols: usize,
+    key_cols: usize,
+) -> Line<'static> {
+    let key = pad_display(&truncate_display(key, key_cols), key_cols);
+    let mut spans = vec![Span::styled(format!(" {key}  "), th::muted())];
+    let mut avail = cols.saturating_sub(key_cols + 3);
+    for span in value.drain(..) {
+        if avail == 0 {
+            break;
+        }
+        let w = display_width(&span.content);
+        if w <= avail {
+            avail -= w;
+            spans.push(span);
+        } else {
+            spans.push(Span::styled(
+                truncate_display(&span.content, avail),
+                span.style,
+            ));
+            break;
+        }
+    }
+    Line::from(spans)
 }
 
 /// 说明/禁用标记行（用于"本阶段未实现"的诚实标注）。

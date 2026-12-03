@@ -48,7 +48,7 @@ fn app() -> App<MockControl> {
 #[test]
 fn system_page_shows_decoder_from_daemon() {
     let mut app = app();
-    app.state.page = Page::System;
+    app.state.page = Page::Overview;
     // daemon 说的话就是唯一来源。
     if let Some(ch) = app.state.status.channels.first_mut() {
         ch.decoder = "vaapi:vah264dec(nv12)".to_string();
@@ -265,7 +265,7 @@ fn source_manage_modal_renders_keys_recursive_and_last_scan() {
 fn effects_page_marks_unimplemented_as_disabled_in_render() {
     for (w, h) in [(140u16, 40u16), (100, 30), (70, 22)] {
         let mut app = app_with(MockScenario::default());
-        app.on_action(Action::Goto(Page::Effects));
+        app.on_action(Action::Goto(Page::Settings));
         if (w, h) == (70, 22) {
             // 小档是单栏：`←→` 切到"详情"子页才看得到可用性列表（真实用户路径）
             app.on_action(Action::SubPageMove(true));
@@ -309,7 +309,7 @@ fn system_page_shows_session_protocol_and_recent_errors() {
     let mut app = app_with(MockScenario::playing());
     app.state.push_error("提交失败：Permission denied");
     app.state.push_error("媒体列表：DEVICE_UNAVAILABLE");
-    app.on_action(Action::Goto(Page::System));
+    app.on_action(Action::Goto(Page::Overview));
     let shown = render(&app, 140, 40);
     assert!(shown.contains("会话 mock"), "应显示会话种类：\n{shown}");
     assert!(shown.contains("协议 v"), "应显示协议版本：\n{shown}");

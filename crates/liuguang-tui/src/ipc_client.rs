@@ -10,15 +10,16 @@
 //! 等）才是权威判定。
 
 use liuguang_ipc::protocol::{
-    AddSourceParams, CompatInfo, ErrorKind, EventKind, EventMessage, GetMediaParams,
-    GetMediaResult, ListMediaParams, ListMediaResult, ListSourcesResult, MediaItem,
-    MediaOptionsInfo, MediaSource, Method, MetricsResult, OutputsResult, Playlist,
-    RemoveSourceParams, Request, Response, ScanSourceParams, ScanSourceResult,
-    SetMediaOptionsParams, SetOutputTransformParams, SetWallpaperParams, StatusResult,
-    TransitionParams, UpdatePlaylistParams,
+    AddSourceParams, CompatInfo, CompatState, DeletePlaylistParams, DeletePlaylistResult,
+    ErrorKind, EventKind, EventMessage, GetMediaParams, GetMediaResult, ListMediaParams,
+    ListMediaResult, ListSourcesResult, MediaItem, MediaOptionsInfo, MediaSource, Method,
+    MetricsResult, OutputsResult, Playlist, PrepareMediaResult, PrepareState, RemoveSourceParams,
+    Request, Response, ScanSourceParams, ScanSourceResult, SetMediaOptionsParams,
+    SetOutputTransformParams, SetPinnedParams, SetWallpaperParams, StatusResult, TransitionParams,
+    UpdatePlaylistParams,
 };
 use liuguang_ipc::{NdjsonDecoder, decode_message, encode_message};
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -63,6 +64,8 @@ pub struct SetWallpaperAck {
     pub accepted: bool,
     /// 对账用的请求 ID（`WALLPAPER_APPLIED` 事件里回传同一个值）。
     pub request_id: Option<String>,
+    /// 若 daemon 返回 `NEEDS_PREPARATION`，携带其可读说明（触发后台转码而非报错）。
+    pub needs_preparation: Option<String>,
 }
 
 /// 订阅事件流的读取端（非阻塞）。
@@ -75,17 +78,6 @@ pub trait EventSource {
     fn try_next(&mut self) -> Result<Vec<EventMessage>, String>;
 }
 
-/// 静态壁纸调用失败的两类（t70）—— 区分它们是为了**不把“未实现”说成“失败”**。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StaticCallError {
-    /// daemon 明确回 `UNSUPPORTED_METHOD`：接口还没落地（t69）。
-    ///
-    /// 调用方必须给出**可操作**提示（升级 daemon / 等版本），不得静默失败。
-    Unsupported(String),
-    /// 其它失败（路径非法、IO、协议错误）。
-    Failed(String),
-}
-
 /// TUI 需要的数据/命令接口。
 pub trait ControlClient {
     /// 查询 daemon 与输出状态。
@@ -94,6 +86,10 @@ pub trait ControlClient {
     fn outputs(&mut self) -> Result<OutputsResult, String>;
     /// 设置壁纸（**服务器绝对路径**）；返回受理结果与 `request_id`。
     fn set_wallpaper(&mut self, params: SetWallpaperParams) -> Result<SetWallpaperAck, String>;
+    /// 只放这一项（`pinned = true` = 不跟随轮换；`false` = 恢复轮换）。
+    fn set_pinned(&mut self, pinned: bool, output: Option<String>) -> Result<(), String>;
+    /// 准备（后台转码）一个需要转换的素材（`force = false` 为幂等查询/入队）。
+    fn prepare_media(&mut self, path: &str, force: bool) -> Result<PrepareMediaResult, String>;
     /// 切换到下一个媒体项（`output` 为空 = daemon 默认输出）。
     fn next_media(&mut self, output: Option<String>) -> Result<(), String>;
     /// 暂停播放。
@@ -112,6 +108,8 @@ pub trait ControlClient {
         source_id: Option<String>,
         full: bool,
     ) -> Result<ScanSourceResult, String>;
+    /// 重扫整个媒体库（清理已删除文件，后台执行）。
+    fn rescan_library(&mut self) -> Result<(), String>;
     /// 分页列出媒体（服务端过滤/排序；**不得一次拉全量**）。
     fn list_media(&mut self, query: &MediaQuery) -> Result<ListMediaResult, String>;
     /// 按 id 取单条（仅选中项才取，规范 §8）。
@@ -149,96 +147,12 @@ pub trait ControlClient {
     ///
     /// daemon 校验失败（`mode`/`on_video_end`/`interval_seconds`/条目越界）时返回可读错误。
     fn update_playlist(&mut self, params: UpdatePlaylistParams) -> Result<Playlist, String>;
+    /// 删除一个播放列表定义（**只删定义，不删磁盘媒体文件**）。
+    fn delete_playlist(&mut self, playlist_id: &str) -> Result<bool, String>;
     /// 删除来源（**只改运行时**；持久化走 [`ControlClient::save_config`]）。
     fn remove_source(&mut self, source_id: &str) -> Result<(), String>;
-    /// **设为静态壁纸**（t70；daemon 侧由 t69 落地）。
-    ///
-    /// 成功时返回 daemon 的原始结果（字段由 daemon 定）；
-    /// 未实现时返回 [`StaticCallError::Unsupported`]（**不是**静默失败）。
-    ///
-    /// # Errors
-    ///
-    /// 见 [`StaticCallError`]：`Unsupported` = 接口未落地，`Failed` = 其它。
-    fn set_static_wallpaper(&mut self, path: &str) -> Result<serde_json::Value, StaticCallError>;
-    /// **清除静态壁纸**（恢复播放列表，从暂停处继续）。
-    ///
-    /// # Errors
-    ///
-    /// 见 [`StaticCallError`]。
-    fn clear_static_wallpaper(&mut self) -> Result<serde_json::Value, StaticCallError>;
     /// 订阅事件流。
     fn subscribe(&mut self) -> Result<Box<dyn EventSource>, String>;
-}
-
-/// **前向兼容的裸请求**（t70 的静态壁纸 shim）。
-///
-/// 为什么不用类型化调用：`liuguang_ipc::Method` 里还没有 `set_static_wallpaper` /
-/// `clear_static_wallpaper`（`crates/liuguang-ipc` 不在 t70 的 inScope），而 daemon 侧
-/// 由 t69 落地。这里按**同一 NDJSON 协议**发一条原始请求：
-///
-/// - daemon 已实现 ⇒ 正常返回 `result`；
-/// - daemon 未实现 ⇒ 服务端回 `ERROR{code: UNSUPPORTED_METHOD}`（**可操作提示的来源**）；
-/// - 连不上/超时 ⇒ `Failed`。
-///
-/// 响应仍用 [`liuguang_ipc::Response`] 解析（不自己造协议类型）。
-///
-/// TODO(t69)：`Method` 增加变体后改回类型化调用，删掉本函数。
-fn raw_request(
-    socket: &Path,
-    method: &str,
-    params: serde_json::Value,
-) -> Result<serde_json::Value, StaticCallError> {
-    use std::io::{Read, Write};
-    let fail =
-        |what: &str, e: &dyn std::fmt::Display| StaticCallError::Failed(format!("{what}：{e}"));
-    let mut stream =
-        UnixStream::connect(socket).map_err(|e| fail("IPC 连接失败（daemon 未运行？）", &e))?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
-    let request = serde_json::json!({
-        "v": liuguang_ipc::PROTOCOL_VERSION,
-        "id": format!("tui-{method}-1"),
-        "method": method,
-        "params": params,
-    });
-    let bytes = encode_message(&request).map_err(|e| fail("请求编码失败", &e))?;
-    stream.write_all(&bytes).map_err(|e| fail("发送失败", &e))?;
-    let mut line: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = stream
-            .read(&mut chunk)
-            .map_err(|e| fail("读取响应失败", &e))?;
-        if n == 0 {
-            break;
-        }
-        line.extend_from_slice(&chunk[..n]);
-        if line.contains(&b'\n') {
-            break;
-        }
-        if line.len() > liuguang_ipc::MAX_MESSAGE_BYTES {
-            return Err(StaticCallError::Failed(
-                "响应超过协议上限（MAX_MESSAGE_BYTES）".to_string(),
-            ));
-        }
-    }
-    let response: Response = decode_message(&line).map_err(|e| fail("响应解码失败", &e))?;
-    if response.ok {
-        return Ok(response.result.unwrap_or(serde_json::Value::Null));
-    }
-    match response.error {
-        Some(e) if e.code == ErrorKind::UnsupportedMethod => {
-            Err(StaticCallError::Unsupported(e.message))
-        }
-        Some(e) => Err(StaticCallError::Failed(format!(
-            "{}: {}",
-            e.code.as_str(),
-            e.message
-        ))),
-        None => Err(StaticCallError::Failed(
-            "daemon 返回失败但没有错误详情".to_string(),
-        )),
-    }
 }
 
 /// 把 [`ErrorKind`] 转为线上稳定错误码（SCREAMING_SNAKE_CASE）。
@@ -336,23 +250,30 @@ impl IpcControl {
         &self.socket
     }
 
-    fn request(
+    fn request_raw(
         &mut self,
         method: Method,
         params: serde_json::Value,
-    ) -> Result<serde_json::Value, String> {
+    ) -> Result<Response, String> {
         let client = self.ensure_client()?;
         let response = client.request(method, params);
         // 传输层失败 ⇒ 连接已不可用，丢弃以免后续请求复用坏连接
         if response.is_err() {
             self.client = None;
         }
-        match response {
-            Ok(Response {
-                ok: true, result, ..
-            }) => Ok(result.unwrap_or(serde_json::Value::Null)),
-            Ok(resp) => Err(error_response_to_string(resp.error)),
-            Err(e) => Err(format!("IPC: {e}")),
+        response.map_err(|e| format!("IPC: {e}"))
+    }
+
+    fn request(
+        &mut self,
+        method: Method,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let resp = self.request_raw(method, params)?;
+        if resp.ok {
+            Ok(resp.result.unwrap_or(serde_json::Value::Null))
+        } else {
+            Err(error_response_to_string(resp.error))
         }
     }
 }
@@ -369,16 +290,50 @@ impl ControlClient for IpcControl {
     }
 
     fn set_wallpaper(&mut self, params: SetWallpaperParams) -> Result<SetWallpaperAck, String> {
-        let value = self.request(
+        let resp = self.request_raw(
             Method::SetWallpaper,
             serde_json::to_value(params).map_err(|e| e.to_string())?,
         )?;
+        if !resp.ok {
+            if resp
+                .error
+                .as_ref()
+                .is_some_and(|e| e.code == ErrorKind::NeedsPreparation)
+            {
+                return Ok(SetWallpaperAck {
+                    accepted: false,
+                    request_id: None,
+                    needs_preparation: Some(error_response_to_string(resp.error)),
+                });
+            }
+            return Err(error_response_to_string(resp.error));
+        }
+        let value = resp.result.unwrap_or(serde_json::Value::Null);
         let accepted: liuguang_ipc::AcceptedResult = serde_json::from_value(value)
             .map_err(|e| format!("INTERNAL: set_wallpaper 结果解析失败: {e}"))?;
         Ok(SetWallpaperAck {
             accepted: accepted.accepted,
             request_id: accepted.request_id,
+            needs_preparation: None,
         })
+    }
+
+    fn set_pinned(&mut self, pinned: bool, output: Option<String>) -> Result<(), String> {
+        let params = SetPinnedParams { pinned, output };
+        self.request(
+            Method::SetPinned,
+            serde_json::to_value(params).map_err(|e| e.to_string())?,
+        )
+        .map(|_| ())
+    }
+
+    fn prepare_media(&mut self, path: &str, force: bool) -> Result<PrepareMediaResult, String> {
+        let value = self.request(
+            Method::PrepareMedia,
+            serde_json::json!({ "path": path, "force": force }),
+        )?;
+        serde_json::from_value(value)
+            .map_err(|e| format!("INTERNAL: prepare_media 结果解析失败: {e}"))
     }
 
     fn next_media(&mut self, output: Option<String>) -> Result<(), String> {
@@ -427,6 +382,11 @@ impl ControlClient for IpcControl {
         )?;
         serde_json::from_value(value)
             .map_err(|e| format!("INTERNAL: scan_source 结果解析失败: {e}"))
+    }
+
+    fn rescan_library(&mut self) -> Result<(), String> {
+        self.request(Method::RescanLibrary, serde_json::json!({}))
+            .map(|_| ())
     }
 
     fn list_media(&mut self, query: &MediaQuery) -> Result<ListMediaResult, String> {
@@ -531,28 +491,23 @@ impl ControlClient for IpcControl {
             .map_err(|e| format!("INTERNAL: update_playlist 结果解析失败: {e}"))
     }
 
+    fn delete_playlist(&mut self, playlist_id: &str) -> Result<bool, String> {
+        let params = DeletePlaylistParams {
+            playlist_id: playlist_id.to_string(),
+        };
+        let value = serde_json::to_value(params).map_err(|e| e.to_string())?;
+        let reply = self.request(Method::DeletePlaylist, value)?;
+        let res: DeletePlaylistResult = serde_json::from_value(reply)
+            .map_err(|e| format!("INTERNAL: delete_playlist 结果解析失败: {e}"))?;
+        Ok(res.removed)
+    }
+
     fn remove_source(&mut self, source_id: &str) -> Result<(), String> {
         let params = RemoveSourceParams {
             source_id: source_id.to_string(),
         };
         let value = serde_json::to_value(params).map_err(|e| e.to_string())?;
         self.request(Method::RemoveSource, value).map(|_| ())
-    }
-
-    fn set_static_wallpaper(&mut self, path: &str) -> Result<serde_json::Value, StaticCallError> {
-        raw_request(
-            self.socket_path(),
-            "set_static_wallpaper",
-            serde_json::json!({ "path": path }),
-        )
-    }
-
-    fn clear_static_wallpaper(&mut self) -> Result<serde_json::Value, StaticCallError> {
-        raw_request(
-            self.socket_path(),
-            "clear_static_wallpaper",
-            serde_json::json!({}),
-        )
     }
 
     fn subscribe(&mut self) -> Result<Box<dyn EventSource>, String> {
@@ -725,12 +680,12 @@ pub enum MockCall {
     Outputs,
     /// `set_wallpaper`，携带**实际下发的参数**（含目标输出）。
     SetWallpaper(SetWallpaperParams),
+    /// `set_pinned`（`pinned`, `output`）。
+    SetPinned(bool, Option<String>),
+    /// `prepare_media`（`path`, `force`）。
+    PrepareMedia(String, bool),
     /// `next_media`。
     NextMedia(Option<String>),
-    /// `set_static_wallpaper`（**只允许图片**；携带实际下发的路径）。
-    SetStaticWallpaper(String),
-    /// `clear_static_wallpaper`。
-    ClearStaticWallpaper,
     /// `pause`。
     Pause(Option<String>),
     /// `resume`。
@@ -743,6 +698,8 @@ pub enum MockCall {
     ListSources,
     /// `scan_source`（id, full）。
     ScanSource(Option<String>, bool),
+    /// `rescan_library`。
+    RescanLibrary,
     /// `list_media`，携带**完整查询参数**（用于断言下推，而不是本地过滤）。
     ListMedia {
         /// 0 基页码。
@@ -772,6 +729,8 @@ pub enum MockCall {
     ListPlaylists,
     /// `update_playlist`，携带**实际下发的参数**（含新建/更新与条目）。
     UpdatePlaylist(UpdatePlaylistParams),
+    /// `delete_playlist`。
+    DeletePlaylist(String),
     /// `remove_source`。
     RemoveSource(String),
     /// `subscribe`。
@@ -797,6 +756,10 @@ pub struct MockScenario {
     pub long_names: bool,
     /// `Some(code)`：`set_wallpaper` 返回该错误（模拟 daemon 拒绝）。
     pub set_error: Option<String>,
+    /// `set_wallpaper` 是否首次回 `NEEDS_PREPARATION`（准备完成后可应用）。
+    pub needs_preparation: bool,
+    /// 覆盖 `get_media_compat` 返回的兼容性结论（`None` = 不附带）。
+    pub compat_state: Option<CompatState>,
     /// `set_wallpaper` 是否**受理但随后失败**（`WALLPAPER_APPLIED{ok=false}`）。
     pub apply_fails: bool,
     /// `set_wallpaper` 是否**受理但不发事件**（模拟事件丢失/未接入）。
@@ -811,11 +774,6 @@ pub struct MockScenario {
     pub save_saved: bool,
     /// `save_config` 的 **`verified`**（默认 `true`；`false` = 回读校验未通过）。
     pub save_verified: bool,
-    /// daemon 是否**已支持静态壁纸接口**（t69）。
-    ///
-    /// 默认 `false` —— 与"本版真实 daemon 还没有这个方法"保持一致；
-    /// 测试要验证成功路径时显式置 `true`。
-    pub static_supported: bool,
     /// `save_config` 的 `merged_sources`（默认 0）。
     pub save_merged_sources: usize,
     /// `save_config` 回传的配置路径（默认规范路径；测试可改成别的以证明 UI 用的是响应值）。
@@ -836,6 +794,8 @@ impl Default for MockScenario {
             offline: None,
             long_names: true,
             set_error: None,
+            needs_preparation: false,
+            compat_state: None,
             apply_fails: false,
             swallow_applied_event: false,
             scanning_first: false,
@@ -843,7 +803,6 @@ impl Default for MockScenario {
             reconnect_fails: false,
             save_saved: true,
             save_verified: true,
-            static_supported: false,
             save_merged_sources: 0,
             save_path: "/etc/liuguang/config.toml".to_string(),
             root_derived: false,
@@ -941,8 +900,8 @@ pub struct MockControl {
     pub subscriptions: usize,
     /// 假播放列表（`list_playlists` / `update_playlist` 的**同一份**状态）。
     pub playlists: Vec<Playlist>,
-    /// 假静态壁纸（`set_static_wallpaper` 成功后记住；`clear` 清掉）。
-    pub static_wallpaper: Option<String>,
+    /// 已完成后台转码准备的素材路径集合（测试用）。
+    pub prepared_paths: BTreeSet<String>,
 }
 
 impl Default for MockControl {
@@ -1045,7 +1004,7 @@ impl MockControl {
                 }]
             },
             calls: Vec::new(),
-            static_wallpaper: None,
+            prepared_paths: BTreeSet::new(),
             events: Arc::new(Mutex::new(VecDeque::new())),
             subscriptions: 0,
         }
@@ -1173,17 +1132,6 @@ impl MockControl {
         self.push_event(ev);
     }
 
-    /// 静态壁纸调用的记录 + 断线模拟（错误类型是 [`StaticCallError`]）。
-    fn step_static(&mut self, call: MockCall) -> Result<(), StaticCallError> {
-        self.calls.push(call);
-        match &self.scenario.offline {
-            Some(reason) => Err(StaticCallError::Failed(format!(
-                "DEVICE_UNAVAILABLE: {reason}"
-            ))),
-            None => Ok(()),
-        }
-    }
-
     fn step(&mut self, call: MockCall) -> Result<(), String> {
         self.calls.push(call);
         match &self.scenario.offline {
@@ -1199,19 +1147,18 @@ impl MockControl {
         let mut items: Vec<MediaItem> = self
             .library
             .iter()
-            .filter(|m| match q.filter {
-                MediaFilter::All => true,
-                MediaFilter::Image => m.kind == "image",
-                MediaFilter::Video => m.kind == "video",
+            .filter(|m| match q.filter.wire() {
+                None => true,
+                Some(kind) => m.kind == kind,
             })
             .filter(|m| needle.is_empty() || m.name.to_lowercase().contains(&needle))
             .filter(|m| q.source_id.as_deref().is_none_or(|sid| m.source_id == sid))
             .cloned()
             .collect();
-        match q.sort {
-            MediaSort::Name => items.sort_by(|a, b| a.name.cmp(&b.name)),
-            MediaSort::Size => items.sort_by_key(|m| std::cmp::Reverse(m.size_bytes)),
-            MediaSort::Modified => items.sort_by_key(|m| std::cmp::Reverse(m.modified_unix)),
+        match q.sort.wire() {
+            "size" => items.sort_by_key(|m| std::cmp::Reverse(m.size_bytes)),
+            "modified" => items.sort_by_key(|m| std::cmp::Reverse(m.modified_unix)),
+            _ => items.sort_by(|a, b| a.name.cmp(&b.name)),
         }
         let total = items.len();
         let page = crate::model::clamp_page(q.page, total, size);
@@ -1249,15 +1196,70 @@ impl ControlClient for MockControl {
         if let Some(code) = &self.scenario.set_error {
             return Err(code.clone());
         }
+        if self.scenario.needs_preparation && !self.prepared_paths.contains(&params.path) {
+            return Ok(SetWallpaperAck {
+                accepted: false,
+                request_id: None,
+                needs_preparation: Some(
+                    "NEEDS_PREPARATION: 该视频需要后台转码为可硬解格式，完成后会自动播放"
+                        .to_string(),
+                ),
+            });
+        }
         let request_id = format!("set-{}", self.calls.len());
         if !self.scenario.swallow_applied_event {
             let ok = !self.scenario.apply_fails;
             self.push_wallpaper_applied(&request_id, params.output.as_deref(), ok);
         }
-        self.status.media = Some(params.path);
+        self.status.media = Some(params.path.clone());
+        if let Some(out) = params.output.as_deref() {
+            if let Some(ch) = self.status.channels.iter_mut().find(|c| c.output == out) {
+                ch.media = Some(params.path.clone());
+                if let Some(pin) = params.pin {
+                    ch.pinned = pin;
+                }
+            }
+        } else if let Some(ch) = self.status.channels.first_mut() {
+            ch.media = Some(params.path.clone());
+            if let Some(pin) = params.pin {
+                ch.pinned = pin;
+            }
+        }
         Ok(SetWallpaperAck {
             accepted: true,
             request_id: Some(request_id),
+            needs_preparation: None,
+        })
+    }
+
+    fn set_pinned(&mut self, pinned: bool, output: Option<String>) -> Result<(), String> {
+        self.step(MockCall::SetPinned(pinned, output.clone()))?;
+        match output.as_deref() {
+            Some(name) => {
+                if let Some(ch) = self.status.channels.iter_mut().find(|c| c.output == name) {
+                    ch.pinned = pinned;
+                }
+            }
+            None => {
+                if let Some(ch) = self.status.channels.first_mut() {
+                    ch.pinned = pinned;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_media(&mut self, path: &str, force: bool) -> Result<PrepareMediaResult, String> {
+        self.step(MockCall::PrepareMedia(path.to_string(), force))?;
+        self.prepared_paths.insert(path.to_string());
+        let mut ev = EventMessage::new(EventKind::MediaPrepared);
+        ev.media = Some(path.to_string());
+        self.push_event(ev);
+        Ok(PrepareMediaResult {
+            state: PrepareState::Ready,
+            cache_path: Some(format!("/var/cache/liuguang/transcode/{path}.mp4")),
+            progress_permille: 1000,
+            message: Some("已完成转码准备".to_string()),
         })
     }
 
@@ -1310,6 +1312,18 @@ impl ControlClient for MockControl {
         })
     }
 
+    fn rescan_library(&mut self) -> Result<(), String> {
+        self.step(MockCall::RescanLibrary)?;
+        if let Some(err) = &self.scenario.scan_rejected {
+            return Err(err.clone());
+        }
+        let mut ev = EventMessage::new(EventKind::ScanFinished);
+        ev.scan_id = Some(3);
+        ev.found = Some(self.library.len() as u64);
+        self.push_event(ev);
+        Ok(())
+    }
+
     fn list_media(&mut self, query: &MediaQuery) -> Result<ListMediaResult, String> {
         self.step(MockCall::ListMedia {
             page: query.page,
@@ -1329,6 +1343,23 @@ impl ControlClient for MockControl {
             .find(|m| m.id == id)
             .cloned()
             .ok_or_else(|| format!("NOT_FOUND/detail_missing: 找不到 {id}"))
+    }
+
+    fn get_media_compat(&mut self, id: &str) -> Result<(MediaItem, Option<CompatInfo>), String> {
+        let item = self.get_media(id)?;
+        let compat = self.scenario.compat_state.map(|state| CompatInfo {
+            state,
+            reason: match state {
+                CompatState::Playable => None,
+                CompatState::NeedsConversion => Some("硬件解不动 10bit/8K，需后台转码".to_string()),
+                CompatState::Unsupported => Some("当前设备不支持该视频编码格式".to_string()),
+            },
+            target: match state {
+                CompatState::NeedsConversion => Some("hevc 8bit ≤4096".to_string()),
+                _ => None,
+            },
+        });
+        Ok((item, compat))
     }
 
     fn add_source(&mut self, kind: &str, path: &str, recursive: bool) -> Result<(), String> {
@@ -1427,6 +1458,13 @@ impl ControlClient for MockControl {
         Ok(pl)
     }
 
+    fn delete_playlist(&mut self, playlist_id: &str) -> Result<bool, String> {
+        self.step(MockCall::DeletePlaylist(playlist_id.to_string()))?;
+        let before = self.playlists.len();
+        self.playlists.retain(|p| p.id != playlist_id);
+        Ok(self.playlists.len() < before)
+    }
+
     fn remove_source(&mut self, source_id: &str) -> Result<(), String> {
         self.step(MockCall::RemoveSource(source_id.to_string()))?;
         // 被其它**配置容器**覆盖的来源：daemon 记下了运行时删除，但它仍被覆盖 ⇒ 列表里还在
@@ -1435,30 +1473,6 @@ impl ControlClient for MockControl {
         }
         self.sources.sources.retain(|s| s.id != source_id);
         Ok(())
-    }
-
-    fn set_static_wallpaper(&mut self, path: &str) -> Result<serde_json::Value, StaticCallError> {
-        self.step_static(MockCall::SetStaticWallpaper(path.to_string()))?;
-        if !self.scenario.static_supported {
-            return Err(StaticCallError::Unsupported(format!(
-                "未知方法 `set_static_wallpaper`（服务端 mock 未实现该接口）：{path}"
-            )));
-        }
-        self.static_wallpaper = Some(path.to_string());
-        Ok(serde_json::json!({ "path": path }))
-    }
-
-    fn clear_static_wallpaper(&mut self) -> Result<serde_json::Value, StaticCallError> {
-        self.step_static(MockCall::ClearStaticWallpaper)?;
-        if !self.scenario.static_supported {
-            return Err(StaticCallError::Unsupported(
-                "未知方法 `clear_static_wallpaper`（服务端 mock 未实现该接口）".to_string(),
-            ));
-        }
-        self.static_wallpaper = None;
-        Ok(serde_json::json!({
-            "restored_playlist": self.playlists.first().map(|p| p.id.clone()),
-        }))
     }
 
     fn subscribe(&mut self) -> Result<Box<dyn EventSource>, String> {

@@ -6,7 +6,7 @@
 
 use crate::model::{AppState, Focus, NotificationKind, Page};
 use crate::ui::theme as th;
-use crate::ui::widgets::text::{display_width, pad_display, truncate_display};
+use crate::ui::widgets::text::{display_width, truncate_display};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -40,39 +40,28 @@ impl Hint {
 /// **随页面与焦点变化的快捷键**（底栏内容；单测断言其差异）。
 pub fn shortcuts(st: &AppState) -> Vec<Hint> {
     let mut out = Vec::new();
-    // 全局（任何页面）
     match st.page {
-        Page::Dashboard => {
-            out.push(Hint::new("Space", "暂停/继续"));
-            out.push(Hint::new("N", "下一张"));
-            out.push(Hint::new("R", "重载配置"));
-        }
-        Page::Library => {
-            match st.focus {
-                Focus::Detail => {
-                    out.push(Hint::new("Esc", "返回列表"));
-                    out.push(Hint::new("a", "加入播放列表"));
-                    out.push(Hint::new("Y", "复制路径"));
-                }
-                _ => {
-                    out.push(Hint::new("Enter", "详情"));
-                    out.push(Hint::new("a", "加入播放列表"));
-                    out.push(Hint::new("I", "输入路径"));
-                    out.push(Hint::new("/", "搜索"));
-                    out.push(Hint::new("F", "筛选"));
-                    out.push(Hint::new("PgUp/PgDn", "翻页"));
-                    out.push(Hint::new("S", "来源管理"));
-                }
+        Page::Library => match st.focus {
+            Focus::Detail => {
+                out.push(Hint::new("Esc", "返回列表"));
+                out.push(Hint::new("Enter", "应用壁纸"));
+                out.push(Hint::new("P", "只放"));
+                out.push(Hint::new("*", "收藏"));
+                out.push(Hint::new("a", "入列"));
+                out.push(Hint::new("Y", "复制路径"));
             }
-            // ⚠️ t58：这里原来有一条 `Hint::new("P", "加入播放列表")`，而**大写 P 全仓
-            // 没有绑定**（该页 `p` 是小写的"暂停"）——用户按了没反应。不变量测试
-            // `every_advertised_hint_key_is_actually_handled` 直接把它抓了出来。
-            // 功能（把媒体库选中项加进播放列表）尚未实现，所以**不宣传**它。
-        }
+            _ => {
+                out.push(Hint::new("Enter", "应用"));
+                out.push(Hint::new("P", "只放"));
+                out.push(Hint::new("*", "收藏"));
+                out.push(Hint::new("a", "入列"));
+                out.push(Hint::new("/", "搜索"));
+                out.push(Hint::new("F", "筛选"));
+                out.push(Hint::new("I", "路径"));
+                out.push(Hint::new("S", "来源管理"));
+            }
+        },
         Page::Playlists => {
-            // **t67：主界面只留核心操作**（用户原话："这些有点反人类"——一屏 15 个键
-            // 等于没有重点）。曾经的 `m`/`v` 两键组合被页顶的模式选择器取代；
-            // 其余旧键仍在 keymap 里可用，但只由 `?` 的高级面板（`page_help`）列出。
             out.push(Hint::new("↑↓", "选择"));
             out.push(Hint::new("←→", "切模式"));
             out.push(Hint::new("Enter", "播放"));
@@ -80,50 +69,47 @@ pub fn shortcuts(st: &AppState) -> Vec<Hint> {
             if st.playlist_edit.is_some() {
                 out.push(Hint::new("d", "移除条目"));
                 out.push(Hint::new("k/j", "移动"));
+                out.push(Hint::new("c", "清空"));
                 out.push(Hint::new("Esc", "放弃编辑"));
             } else {
                 out.push(Hint::new("n", "新建"));
                 out.push(Hint::new("e", "编辑"));
+                out.push(Hint::new("D", "删除"));
             }
         }
         Page::Outputs => {
             out.push(Hint::new("↑↓", "选择输出"));
+            out.push(Hint::new("Enter", "应用当前壁纸"));
+            out.push(Hint::new("N", "下一张"));
+            out.push(Hint::new("P", "只放/取消"));
             out.push(Hint::new("b/B", "亮度"));
             out.push(Hint::new("0", "重置"));
             out.push(Hint::new("X", "旋转"));
-        }
-        Page::Effects => {
-            out.push(Hint::new("[ ]", "效果"));
-            out.push(Hint::new("{ }", "缓动"));
-            out.push(Hint::new("< >", "时长"));
-        }
-        Page::System => {
-            out.push(Hint::new("↑↓", "滚动"));
-        }
-        // t70：第 7 页只做两件事，两个键都必须真的绑定（不变量测试会核对）。
-        Page::Static => {
-            out.push(Hint::new("a", "设为静态壁纸"));
-            out.push(Hint::new("c", "清除并恢复播放列表"));
-        }
-    }
-    // 上下文敏感的应用/保存（**语义分离**，只在本页可用时显示）
-    match st.page {
-        Page::Outputs | Page::Effects => {
-            out.push(Hint::new("A", "立即应用"));
+            out.push(Hint::new("A", "推流"));
             out.push(Hint::new("S", "保存配置"));
         }
-        // 媒体库页的 `S` 是**来源管理**（已在上面列出）：这里不能再写"保存配置"，
-        // 否则又是一条"提示与键位不符"（t58 不变量测试的同类问题）。
-        Page::Library => out.push(Hint::new("A", "立即应用")),
-        // 播放列表页的 `A`/`S` 属**高级操作**（t67）：主界面不宣传，`?` 里列出。
-        // 主界面靠"编辑中…（按 ? 查看高级操作：A 应用 / S 保存）"这一行指路。
-
-        // 播放列表页：编辑态 `A` = 下发 update_playlist，`S` = 保存配置（两者都真的绑定）。
-        // 保存对 System 页同样有意义（`S` 在该页 = 保存配置），但那里没有"立即应用"
-        Page::System => out.push(Hint::new("S", "保存配置")),
-        _ => {}
+        Page::Settings => {
+            out.push(Hint::new("↑↓", "选来源"));
+            out.push(Hint::new("a", "新增"));
+            out.push(Hint::new("d", "删除"));
+            out.push(Hint::new("t", "HDR曲线"));
+            out.push(Hint::new("e", "编码器"));
+            out.push(Hint::new("[ ]", "转场"));
+            out.push(Hint::new("< >", "时长"));
+            out.push(Hint::new("A", "试用转场"));
+            out.push(Hint::new("S", "保存配置"));
+            out.push(Hint::new("L", "重载"));
+        }
+        Page::Overview => {
+            out.push(Hint::new("Space", "暂停/继续"));
+            out.push(Hint::new("Backspace", "上一张"));
+            out.push(Hint::new("N", "下一张"));
+            out.push(Hint::new("R", "重载配置"));
+            out.push(Hint::new("e", "重连"));
+            out.push(Hint::new("S", "保存配置"));
+        }
     }
-    out.push(Hint::new("1-7", "切页"));
+    out.push(Hint::new("1-5", "切页"));
     out.push(Hint::new("Tab", "焦点"));
     out.push(Hint::new("?", "帮助"));
     out.push(Hint::new("Q", "退出"));
@@ -135,7 +121,7 @@ pub fn shortcuts_line(st: &AppState, cols: usize) -> String {
     let joined = shortcuts(st)
         .into_iter()
         .map(|h| {
-            if h.key == "1-7" || h.key == "Tab" || h.key == "?" || h.key == "Q" {
+            if h.key == "1-5" || h.key == "Tab" || h.key == "?" || h.key == "Q" {
                 format!("{} {}", h.key, h.label)
             } else {
                 format!("[{}] {}", h.key, h.label)
@@ -146,129 +132,207 @@ pub fn shortcuts_line(st: &AppState, cols: usize) -> String {
     truncate_display(&joined, cols)
 }
 
-/// 宽档顶栏（2 行）：第 1 行标题+连接+实时遥测+暂停胶囊+未保存 `*`；第 2 行输出/状态/解码/模式/运行时长。
+/// 宽档顶栏（2 行）：第 1 行品牌+页名+连接胶囊+暂停胶囊+右对齐实时遥测；第 2 行分段管道摘要。
 pub fn render_top_wide(f: &mut Frame, area: Rect, st: &AppState) {
-    if area.height == 0 {
+    if area.height == 0 || area.width == 0 {
         return;
     }
+    let cols = area.width as usize;
     let unsaved = if st.dirty { " *" } else { "" };
     let mem_mib = st.metrics.mem_bytes as f64 / (1024.0 * 1024.0);
-    let telemetry = format!(
-        "{} · CPU {:.1}% · {:.0} MiB",
-        crate::model::format_fps_int(f64::from(st.metrics.fps)),
-        st.metrics.cpu_percent,
-        mem_mib
-    );
-    let mut spans1 = vec![
+    let telemetry = if st.connection.is_online() {
+        format!(
+            " {} · CPU {:.1}% · {:.0} MiB ",
+            crate::model::format_fps_int(f64::from(st.metrics.fps)),
+            st.metrics.cpu_percent,
+            mem_mib
+        )
+    } else {
+        String::new()
+    };
+
+    let mut left1 = vec![
         Span::styled(" ✦ 流光 ", th::accent_bold()),
         Span::styled(
-            format!("— {}{unsaved} ", st.page.title()),
+            format!(" {}{unsaved} ", st.page.title()),
             Style::default().add_modifier(Modifier::BOLD),
         ),
-        Span::styled("│ ", th::muted()),
-        Span::styled(st.connection.label(), th::connection_style(&st.connection)),
-        Span::styled(" │ ", th::muted()),
-        Span::styled(telemetry, th::muted()),
+        Span::raw(" "),
+        if st.connection.is_online() {
+            Span::styled(format!("● {}", st.connection.label()), th::chip_live())
+        } else {
+            Span::styled(format!("✖ {}", st.connection.label()), th::chip_error())
+        },
     ];
     if let Some(reason) = st.active_pause_reason() {
-        spans1.push(Span::raw(" "));
-        spans1.push(Span::styled(format!(" ⏸ {reason} "), th::chip_warn()));
+        left1.push(Span::raw("  "));
+        left1.push(Span::styled(format!("⏸ {reason}"), th::chip_warn()));
     }
-    let line1 = Line::from(spans1);
-    let agent = st
-        .pending_ops
-        .values()
-        .next_back()
-        .map(|op| format!("│ {}: {}", op.what, op.state.label()))
-        .unwrap_or_default();
-    let line2 = Line::from(vec![
-        Span::raw(format!(
-            " 输出 {} │ 状态 {} │ 解码 {} │ 模式 {} │ 亮度 {}% │ 运行 {}s ",
-            st.selected_output.as_deref().unwrap_or("(未选)"),
-            st.status.state,
-            st.status.decoder,
-            st.status.mode.as_deref().unwrap_or("-"),
-            st.transform.brightness_percent(),
-            st.status.uptime_seconds,
-        )),
-        Span::styled(agent, th::warn()),
-    ]);
-    f.render_widget(Paragraph::new(vec![line1, line2]).style(th::bar_bg()), area);
+    if st.any_pinned() {
+        left1.push(Span::raw("  "));
+        left1.push(Span::styled("📌 只放", th::chip_info()));
+    }
+    let left_w: usize = left1.iter().map(|s| display_width(&s.content)).sum();
+    let right_w = display_width(&telemetry);
+    if !telemetry.is_empty() && cols > left_w + right_w {
+        left1.push(Span::raw(" ".repeat(cols - left_w - right_w)));
+        left1.push(Span::styled(telemetry, th::muted()));
+    }
+    let line1 = Line::from(left1);
+
+    let current_name = st
+        .current_media()
+        .map(|p| crate::model::split_media_path(&p).0.to_string())
+        .unwrap_or_else(|| "（未选择壁纸）".to_string());
+    let output_label = st.selected_output.as_deref().unwrap_or("(未选输出)");
+    let ui_label = st.ui_status().label();
+    let mut line2_spans = vec![
+        Span::styled(" 当前 ", th::muted()),
+        Span::styled(
+            truncate_display(&current_name, cols.saturating_sub(36).max(12)),
+            th::text(),
+        ),
+        Span::styled(format!("  ·  {output_label}"), th::accent()),
+        Span::styled(format!("  ·  {ui_label}"), th::muted()),
+    ];
+    if let Some(op) = st.pending_ops.values().next_back() {
+        line2_spans.push(Span::styled("  ·  ", th::muted()));
+        line2_spans.push(Span::styled(
+            format!("{}: {}", op.what, op.state.label()),
+            th::warn(),
+        ));
+    }
+    let line2 = Line::from(line2_spans);
+    let bg = if st.connection.is_online() {
+        th::bar_bg()
+    } else {
+        th::offline_bar_bg()
+    };
+    f.render_widget(Paragraph::new(vec![line1, line2]).style(bg), area);
 }
 
-/// 窄档紧凑顶栏（1 行）。
+/// 窄档紧凑顶栏（1 行）：胶囊页签 + 紧凑页码 + 连接状态 + `[子页] ←→`。
 ///
 /// `show_subpage`：小档（单栏）需要显示当前子页与 `←→` 提示。
 pub fn render_top_compact(f: &mut Frame, area: Rect, st: &AppState, show_subpage: bool) {
     if area.height == 0 || area.width == 0 {
         return;
     }
+    let cols = area.width as usize;
     let unsaved = if st.dirty { " *" } else { "" };
-    let sub = if show_subpage {
-        format!(" ▸ [{}] ←→", st.subpage.label())
+    let online_bg = st.connection.is_online();
+    let bar_style = if online_bg {
+        th::bar_bg()
+    } else {
+        th::offline_bar_bg()
+    };
+
+    let active_pill = format!(" {} {}{} ", st.page.hotkey(), st.page.title(), unsaved);
+    let conn_badge = if online_bg {
+        format!(" ● {}", st.connection.label())
+    } else {
+        format!(" ✖ {}", st.connection.label())
+    };
+    let out_badge = st
+        .selected_output
+        .as_deref()
+        .map(|o| format!(" · {o}"))
+        .unwrap_or_default();
+    let sub_text = if show_subpage {
+        format!(" [{}] ←→ ", st.subpage.label())
     } else {
         String::new()
     };
-    let text = format!(
-        " {} {}{} │ {} │ {}{}{}",
-        st.page.hotkey(),
-        st.page.title(),
-        unsaved,
-        st.connection.label(),
-        st.selected_output.as_deref().unwrap_or("-"),
-        match st.status.decoder.as_str() {
-            "none" => "".to_string(),
-            d => format!(" │ {d}"),
-        },
-        sub
-    );
-    f.render_widget(
-        Paragraph::new(truncate_display(&text, area.width as usize)).style(
-            if st.connection.is_online() {
-                th::bar_bg()
+
+    let mut spans = vec![
+        Span::styled(" ✦ ", th::accent_bold()),
+        Span::styled(active_pill.clone(), th::chip_tab_active()),
+        Span::styled(
+            conn_badge.clone(),
+            if online_bg {
+                th::ok_bold()
             } else {
-                th::offline_bar_bg()
+                th::error_bold()
             },
         ),
-        area,
-    );
+        Span::styled(out_badge.clone(), th::muted()),
+    ];
+    let mut used =
+        3 + display_width(&active_pill) + display_width(&conn_badge) + display_width(&out_badge);
+
+    // 窄终端若宽度允许，显示未激活页码 `2 3 ...` 方便发现全部 7 页
+    let right_w = display_width(&sub_text);
+    let pages_str: String = Page::ALL
+        .iter()
+        .filter(|p| **p != st.page)
+        .map(|p| p.hotkey().to_string())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let pages_pill = format!(" │ {pages_str}");
+    if cols >= 68 && used + display_width(&pages_pill) + right_w < cols {
+        spans.push(Span::styled(pages_pill.clone(), th::muted()));
+        used += display_width(&pages_pill);
+    }
+
+    if !sub_text.is_empty() {
+        let gap = cols.saturating_sub(used + right_w);
+        if gap > 0 {
+            spans.push(Span::raw(" ".repeat(gap)));
+            spans.push(Span::styled(sub_text, th::accent()));
+        } else {
+            let rem = cols.saturating_sub(used);
+            if rem > 0 {
+                spans.push(Span::styled(truncate_display(&sub_text, rem), th::accent()));
+            }
+        }
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(bar_style), area);
 }
 
-/// 底栏第 1 行：通知 / 进行中请求 / 断线提示。
+/// 底栏第 1 行：通知 / 进行中请求 / 断线提示（左侧） + 焦点胶囊（右侧）。
 pub fn render_bottom_status(f: &mut Frame, area: Rect, st: &AppState) {
     if area.height == 0 || area.width == 0 {
         return;
     }
     let cols = area.width as usize;
-    let text = match st.last_notification() {
+    let focus_badge = format!("焦点 {} ", st.focus.label());
+    let focus_w = display_width(&focus_badge);
+    let left_budget = cols.saturating_sub(focus_w + 1);
+
+    let (text, style) = match st.last_notification() {
         Some(n) => {
             let prefix = match n.kind {
                 NotificationKind::Info => "ℹ ",
                 NotificationKind::Warn => "⚠ ",
                 NotificationKind::Error => "✖ ",
             };
-            format!(" {prefix}{}", n.text)
-        }
-        None if !st.connection.is_online() => {
-            format!(
-                " ✖ {}：数据可能不是最新（页面显示最近一次已知状态）",
-                st.connection.label()
+            (
+                truncate_display(&format!(" {prefix}{}", n.text), left_budget),
+                th::notification_style(Some(n.kind)),
             )
         }
-        None => {
-            let online = st.media.total;
-            format!(
-                " 媒体 {online} 项 │ {} │ 焦点 {}",
-                st.page_label(),
-                st.focus.label()
-            )
-        }
+        None if !st.connection.is_online() => (
+            truncate_display(
+                &format!(
+                    " ✖ {}：数据可能不是最新（页面显示最近一次已知状态）",
+                    st.connection.label()
+                ),
+                left_budget,
+            ),
+            th::error(),
+        ),
+        None => (String::new(), th::muted()),
     };
-    let style = th::notification_style(st.last_notification().map(|n| n.kind));
-    f.render_widget(
-        Paragraph::new(truncate_display(&text, cols)).style(style),
-        area,
-    );
+    let left_w = display_width(&text);
+    let gap = cols.saturating_sub(left_w + focus_w);
+    let mut spans = vec![Span::styled(text, style)];
+    if gap > 0 {
+        spans.push(Span::raw(" ".repeat(gap)));
+    }
+    if left_w + focus_w <= cols {
+        spans.push(Span::styled(focus_badge, th::muted()));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(th::bar_bg()), area);
 }
 
 /// 底栏第 2 行：快捷键（随页面与焦点变化）。
@@ -277,18 +341,18 @@ pub fn render_bottom_keys(f: &mut Frame, area: Rect, st: &AppState) {
         return;
     }
     let cols = area.width as usize;
-    f.render_widget(Paragraph::new(shortcuts_styled_line(st, cols)), area);
+    f.render_widget(
+        Paragraph::new(shortcuts_styled_line(st, cols)).style(th::bar_bg()),
+        area,
+    );
 }
 
-/// 底栏快捷键的**着色**形式：键位用强调色、说明用默认色。
-///
-/// `shortcuts_line`（纯文本）保留给测试与紧凑底栏；这里负责视觉层级，
-/// 让"能按的键"在底栏里一眼可辨。
+/// 底栏快捷键的**高对比着色**形式：键位亮青加粗、说明跟随终端前景高对比。
 pub fn shortcuts_styled_line(st: &AppState, cols: usize) -> Line<'static> {
-    let mut spans: Vec<Span> = Vec::new();
-    let mut used = 0usize;
+    let mut spans: Vec<Span> = vec![Span::raw(" ")];
+    let mut used = 1usize;
     for h in shortcuts(st) {
-        let global = matches!(h.key.as_str(), "1-7" | "Tab" | "?" | "Q");
+        let global = matches!(h.key.as_str(), "1-5" | "Tab" | "?" | "Q");
         let key_text = if global {
             h.key.clone()
         } else {
@@ -297,39 +361,135 @@ pub fn shortcuts_styled_line(st: &AppState, cols: usize) -> Line<'static> {
         let need = display_width(&key_text) + 1 + display_width(&h.label) + 2;
         if used + need > cols {
             let remain = cols.saturating_sub(used);
-            if remain > 4 {
+            if remain > display_width(&key_text) + 2 {
                 let label_cols = remain.saturating_sub(display_width(&key_text) + 1);
                 let label = truncate_display(&h.label, label_cols);
                 if !label.is_empty() {
-                    spans.push(Span::styled(format!("{key_text} "), th::accent()));
-                    spans.push(Span::raw(label));
+                    spans.push(Span::styled(key_text, th::keycap()));
+                    spans.push(Span::styled(format!(" {label}"), th::text()));
                 }
             }
             break;
         }
-        spans.push(Span::styled(format!("{key_text} "), th::accent()));
-        spans.push(Span::raw(format!("{}  ", h.label)));
+        spans.push(Span::styled(key_text, th::keycap()));
+        spans.push(Span::styled(format!(" {}  ", h.label), th::text()));
         used += need;
     }
     Line::from(spans)
 }
 
-/// 紧凑底栏（1 行）：状态 + 关键快捷键。
+/// 宽/中档统一单行底栏：有通知或断线时在左侧高亮反馈，日常展示高清快捷键，右侧对齐当前焦点。
+pub fn render_bottom_bar(f: &mut Frame, area: Rect, st: &AppState) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    let cols = area.width as usize;
+    let right_text = if st.pending_ops.is_empty() {
+        format!(" 焦点 {} ", st.focus.label())
+    } else if let Some(op) = st.pending_ops.values().next_back() {
+        format!(
+            " {}:{} · 焦点 {} ",
+            op.what,
+            op.state.label(),
+            st.focus.label()
+        )
+    } else {
+        format!(" 焦点 {} ", st.focus.label())
+    };
+    let right_w = display_width(&right_text);
+    let left_budget = cols.saturating_sub(right_w + 1);
+
+    let mut spans = match st.last_notification() {
+        Some(n) => {
+            let prefix = match n.kind {
+                NotificationKind::Info => "ℹ ",
+                NotificationKind::Warn => "⚠ ",
+                NotificationKind::Error => "✖ ",
+            };
+            vec![Span::styled(
+                truncate_display(&format!(" {prefix}{}", n.text), left_budget),
+                th::notification_style(Some(n.kind)),
+            )]
+        }
+        None if !st.connection.is_online() => vec![Span::styled(
+            truncate_display(
+                &format!(
+                    " ✖ {}：数据可能不是最新（按 e 重连）",
+                    st.connection.label()
+                ),
+                left_budget,
+            ),
+            th::error_bold(),
+        )],
+        None => shortcuts_styled_line(st, left_budget).spans,
+    };
+
+    let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
+    if used + right_w <= cols {
+        spans.push(Span::raw(" ".repeat(cols - used - right_w)));
+        spans.push(Span::styled(right_text, th::muted()));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(th::bar_bg()), area);
+}
+
+/// 小档紧凑底栏（1 行）：错误/警告通知优先；平时展示键帽快捷键 + 焦点徽章，彻底消灭小终端"盲操作"。
+pub fn render_bottom_small(f: &mut Frame, area: Rect, st: &AppState) {
+    if area.height == 0 || area.width == 0 {
+        return;
+    }
+    if st
+        .last_notification()
+        .is_some_and(|n| n.kind != NotificationKind::Info)
+    {
+        render_bottom_status(f, area, st);
+        return;
+    }
+    let cols = area.width as usize;
+    let right = if let Some(n) = st.last_notification() {
+        format!(" ℹ {} ", truncate_display(&n.text, cols / 3))
+    } else {
+        format!(" 焦点:{} ", st.focus.label())
+    };
+    let right_w = display_width(&right);
+    let key_budget = cols.saturating_sub(right_w + 1);
+    let mut spans = shortcuts_styled_line(st, key_budget).spans;
+    let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
+    if used + right_w <= cols {
+        spans.push(Span::raw(" ".repeat(cols - used - right_w)));
+        spans.push(Span::styled(
+            right,
+            if st.last_notification().is_some() {
+                th::chip_info()
+            } else {
+                th::muted()
+            },
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(th::bar_bg()), area);
+}
+
+/// 紧凑底栏（中档 1 行）：键帽快捷键 + 右侧状态/通知。
 pub fn render_bottom_compact(f: &mut Frame, area: Rect, st: &AppState) {
     if area.height == 0 || area.width == 0 {
         return;
     }
     let cols = area.width as usize;
     let status = match st.last_notification() {
-        Some(n) => n.text.clone(),
-        None => format!("{} │ 焦点 {}", st.page_label(), st.focus.label()),
+        Some(n) => format!(" {} ", truncate_display(&n.text, cols / 3)),
+        None => format!(" {} │ 焦点 {} ", st.page_label(), st.focus.label()),
     };
-    let keys = shortcuts_line(st, cols.saturating_sub(display_width(&status) + 3));
-    let line = format!(" {} │ {keys}", truncate_display(&status, cols / 2));
-    f.render_widget(
-        Paragraph::new(pad_display(&truncate_display(&line, cols), cols)).style(th::accent()),
-        area,
-    );
+    let status_w = display_width(&status);
+    let key_budget = cols.saturating_sub(status_w + 1);
+    let mut spans = shortcuts_styled_line(st, key_budget).spans;
+    let used: usize = spans.iter().map(|s| display_width(&s.content)).sum();
+    if used + status_w <= cols {
+        spans.push(Span::raw(" ".repeat(cols - used - status_w)));
+        spans.push(Span::styled(
+            status,
+            th::notification_style(st.last_notification().map(|n| n.kind)),
+        ));
+    }
+    f.render_widget(Paragraph::new(Line::from(spans)).style(th::bar_bg()), area);
 }
 
 #[cfg(test)]
@@ -342,23 +502,21 @@ mod tests {
     #[test]
     fn shortcuts_change_with_page() {
         let mut st = AppState::new();
-        st.page = Page::Dashboard;
-        let dash = shortcuts_line(&st, 200);
-        assert!(dash.contains("暂停"));
-        assert!(!dash.contains("输入路径"));
+        st.page = Page::Overview;
+        let ov = shortcuts_line(&st, 200);
+        assert!(ov.contains("暂停"));
+        assert!(!ov.contains("来源管理"));
 
         st.page = Page::Library;
         st.focus = Focus::List;
         let lib = shortcuts_line(&st, 200);
-        assert!(lib.contains("输入路径"));
         assert!(lib.contains("来源管理"));
-        assert!(lib.contains("立即应用"), "媒体库有上下文相关的 A/S");
+        assert!(lib.contains("应用"));
 
-        st.page = Page::System;
+        st.page = Page::Settings;
         let sys = shortcuts_line(&st, 200);
         assert!(sys.contains("保存配置"));
-        assert!(!sys.contains("立即应用"), "System 页不显示即时应用");
-        assert!(!sys.contains("输入路径"));
+        assert!(!sys.contains("只放"));
     }
 
     #[test]
@@ -390,9 +548,6 @@ mod tests {
     }
 
     /// **t67**：播放列表页主提示栏 = **核心操作**（入口 + 新选择器 + 加入/播放）。
-    ///
-    /// t58 的教训仍然适用：提示栏必须**如实反映 keymap**（假提示 `P` 不得回来）；
-    /// t67 又把它收窄成"一屏只看得到重点"——旧键进 `?` 的高级面板。
     #[test]
     fn playlists_page_advertises_the_real_entry_points() {
         let mut st = AppState::new();
@@ -400,33 +555,28 @@ mod tests {
         st.playlist_edit = None;
         let idle = shortcuts(&st);
         let keys: Vec<&str> = idle.iter().map(|h| h.key.as_str()).collect();
-        for want in ["n", "e", "←→", "a", "Enter", "↑↓"] {
+        for want in ["n", "e", "D", "←→", "a", "Enter", "↑↓"] {
             assert!(
                 keys.contains(&want),
                 "主提示栏必须显示 `{want}`（核心操作），实际 {keys:?}"
             );
         }
-        assert!(
-            !keys.contains(&"P"),
-            "不得再宣传未绑定的 `P`（用户按了没反应），实际 {keys:?}"
-        );
 
-        // 编辑态：核心编辑键（`d`/`k/j`/`Esc`），其余进高级面板。
+        // 编辑态：核心编辑键（`d`/`k/j`/`c`/`Esc`），其余进高级面板。
         st.playlist_edit = Some(crate::model::PlaylistEdit::new_default());
         let editing = shortcuts(&st);
         let ekeys: Vec<&str> = editing.iter().map(|h| h.key.as_str()).collect();
-        for want in ["a", "d", "k/j", "Esc", "←→", "Enter"] {
+        for want in ["a", "d", "k/j", "c", "Esc", "←→", "Enter"] {
             assert!(
                 ekeys.contains(&want),
                 "编辑态主提示栏必须显示 `{want}`，实际 {ekeys:?}"
             );
         }
-        assert!(!ekeys.contains(&"P"), "编辑态同样不得出现 `P`");
     }
 
-    /// **t67**：媒体库页必须提示 `a` 加入播放列表（真的绑定），且不出现假提示 `P`。
+    /// **t67**：媒体库页必须提示 `a` 加入播放列表，且提示真实绑定的 `P`（只放这一项）。
     #[test]
-    fn library_page_advertises_a_to_join_playlist() {
+    fn library_page_advertises_a_to_join_playlist_and_pin() {
         let mut st = AppState::new();
         st.page = Page::Library;
         st.focus = Focus::List;
@@ -435,22 +585,9 @@ mod tests {
             keys.iter().any(|k| k == "a"),
             "媒体库页必须提示 `a` 加入播放列表，实际 {keys:?}"
         );
-        assert!(!keys.iter().any(|k| k == "P"), "不得出现未绑定的 `P`");
-    }
-
-    /// **t58 同类问题**：媒体库页的 `P`（"加入播放列表"）**同样从未绑定**
-    /// （全仓无 `Char('P')` 绑定；该页小写 `p` 是"暂停"）。
-    ///
-    /// 这条与播放列表页的假提示是**同一个 bug 的两个实例**——不变量测试一次抓出两个。
-    #[test]
-    fn library_page_does_not_advertise_unbound_uppercase_p() {
-        let mut st = AppState::new();
-        st.page = Page::Library;
-        st.focus = Focus::List;
-        let keys: Vec<String> = shortcuts(&st).iter().map(|h| h.key.clone()).collect();
         assert!(
-            !keys.iter().any(|k| k == "P"),
-            "媒体库不得宣传未绑定的 `P`，实际 {keys:?}"
+            keys.iter().any(|k| k == "P"),
+            "媒体库页 `P` 已统一绑定为只放这一项，实际 {keys:?}"
         );
     }
 

@@ -114,8 +114,8 @@ fn main() {
         dump(
             w,
             h,
-            &format!("{tier} · 总览 Dashboard"),
-            Page::Dashboard,
+            &format!("{tier} · 总览 Overview"),
+            Page::Overview,
             None,
         );
         dump(

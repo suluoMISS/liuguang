@@ -6,9 +6,10 @@
 pub use liuguang_ipc::protocol::MediaItem;
 use liuguang_ipc::protocol::{
     CompatInfo, ListMediaResult, ListSourcesResult, MetricsResult, OutputsResult,
-    SetOutputTransformParams, StatusResult,
+    PrepareMediaResult, SetOutputTransformParams, StatusResult,
 };
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// 媒体列表分页大小（服务端上限 [`MAX_MEDIA_PAGE_SIZE`]）。
@@ -27,6 +28,64 @@ pub const POLL_TIMEOUT: Duration = Duration::from_millis(250);
 pub const MAX_NOTIFICATIONS: usize = 20;
 /// 系统页最多展示的最近错误条数。
 pub const MAX_RECENT_ERRORS: usize = 5;
+/// 遥测历史采样窗口（Sparkline 走势用，最多保留 60 点）。
+pub const MAX_TELEMETRY_SAMPLES: usize = 60;
+
+/// 实时遥测历史环形队列（用于总览/系统页走势与 Sparkline）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TelemetryHistory {
+    /// 整数 FPS 采样。
+    pub fps: VecDeque<u64>,
+    /// CPU 百分比 × 10（如 `6.5%` 存为 `65`，避免全 0 整数折线）。
+    pub cpu_tenths: VecDeque<u64>,
+    /// 内存占用（MiB）。
+    pub mem_mib: VecDeque<u64>,
+}
+
+impl TelemetryHistory {
+    /// 推入一帧新采样，超出 [`MAX_TELEMETRY_SAMPLES`] 时从头部淘汰最旧值。
+    pub fn push(&mut self, m: &MetricsResult) {
+        let fps = if m.fps.is_finite() && m.fps > 0.0 {
+            m.fps.round() as u64
+        } else {
+            0
+        };
+        let cpu = if m.cpu_percent.is_finite() && m.cpu_percent > 0.0 {
+            (m.cpu_percent * 10.0).round() as u64
+        } else {
+            0
+        };
+        let mem = ((m.mem_bytes as f64) / (1024.0 * 1024.0)).round() as u64;
+        Self::push_capped(&mut self.fps, fps);
+        Self::push_capped(&mut self.cpu_tenths, cpu);
+        Self::push_capped(&mut self.mem_mib, mem);
+    }
+
+    fn push_capped(q: &mut VecDeque<u64>, value: u64) {
+        if q.len() >= MAX_TELEMETRY_SAMPLES {
+            q.pop_front();
+        }
+        q.push_back(value);
+    }
+
+    /// 帧率历史序列（旧→新）。
+    #[must_use]
+    pub fn fps_series(&self) -> Vec<u64> {
+        self.fps.iter().copied().collect()
+    }
+
+    /// CPU（0.1% 精度）历史序列（旧→新）。
+    #[must_use]
+    pub fn cpu_series(&self) -> Vec<u64> {
+        self.cpu_tenths.iter().copied().collect()
+    }
+
+    /// 内存 MiB 历史序列（旧→新）。
+    #[must_use]
+    pub fn mem_series(&self) -> Vec<u64> {
+        self.mem_mib.iter().copied().collect()
+    }
+}
 
 /// 六个页面。
 /// 播放列表编辑缓冲（t24）。
@@ -209,59 +268,66 @@ fn playlist_params(
     }
 }
 
+/// 一次因 `NEEDS_PREPARATION` 被拦下的应用请求（转码就绪后自动重试一次）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingApply {
+    /// 媒体服务器路径。
+    pub path: String,
+    /// 目标输出集合。
+    pub outputs: Vec<Option<String>>,
+    /// 是否锁定「只放这一项」。
+    pub pin: bool,
+    /// 是否已经自动重试过一次（避免死循环）。
+    pub tried: bool,
+}
+
+/// 历史应用记录上限（与 GUI 一致）。
+pub const MAX_HISTORY: usize = 64;
+
+/// 五个统一页面（与 GUI 一致的导航模型）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum Page {
-    /// 总览 Dashboard。
-    Dashboard,
-    /// 媒体库 Library。
+    /// 媒体库 Library（默认首页，与 GUI 一致）。
     Library,
     /// 播放列表 Playlists。
     Playlists,
     /// 显示器 Outputs。
     Outputs,
-    /// 转场 Effects。
-    Effects,
-    /// 系统 System。
-    System,
-    /// **静态壁纸**（t70，第 7 页）：单独设置静态图并显示当前播放源。
-    Static,
+    /// 设置 Settings（来源、转场、解码与 HDR、保存/重载）。
+    Settings,
+    /// 总览 Overview（运行状态、实时遥测、系统诊断与关于）。
+    Overview,
 }
 
 impl Page {
-    /// 全部页面（顺序 = `1`–`7` 热键顺序）。
-    pub const ALL: [Self; 7] = [
-        Self::Dashboard,
+    /// 全部页面（顺序 = `1`–`5` 热键顺序，与 GUI 侧栏一致）。
+    pub const ALL: [Self; 5] = [
         Self::Library,
         Self::Playlists,
         Self::Outputs,
-        Self::Effects,
-        Self::System,
-        Self::Static,
+        Self::Settings,
+        Self::Overview,
     ];
 
     /// 页面标题。
     pub const fn title(self) -> &'static str {
         match self {
-            Self::Dashboard => "总览",
             Self::Library => "媒体库",
             Self::Playlists => "播放列表",
             Self::Outputs => "显示器",
-            Self::Effects => "转场",
-            Self::System => "系统",
-            Self::Static => "静态壁纸",
+            Self::Settings => "设置",
+            Self::Overview => "总览",
         }
     }
 
     /// 热键字符。
     pub const fn hotkey(self) -> char {
         match self {
-            Self::Dashboard => '1',
-            Self::Library => '2',
-            Self::Playlists => '3',
-            Self::Outputs => '4',
-            Self::Effects => '5',
-            Self::System => '6',
-            Self::Static => '7',
+            Self::Library => '1',
+            Self::Playlists => '2',
+            Self::Outputs => '3',
+            Self::Settings => '4',
+            Self::Overview => '5',
         }
     }
 
@@ -373,7 +439,26 @@ impl Connection {
     }
 }
 
-/// 媒体筛选（**下推给 daemon**）。
+/// 长边像素（无探测结果时返回 `None`）。
+#[must_use]
+pub fn media_long_edge(item: &MediaItem) -> Option<u32> {
+    item.details
+        .as_ref()
+        .map(|d| d.width.max(d.height))
+        .filter(|px| *px > 0)
+}
+
+/// 帧率（毫赫兹 → 浮点 fps）。
+#[must_use]
+pub fn media_fps(item: &MediaItem) -> Option<f64> {
+    item.details
+        .as_ref()
+        .and_then(|d| d.fps_millihz)
+        .map(|m| f64::from(m) / 1000.0)
+        .filter(|f| *f > 0.0)
+}
+
+/// 媒体筛选（与 GUI 8 档一致；`All/Image/Video` 下推给 daemon，其余在客户端精确筛选）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MediaFilter {
     /// 全部。
@@ -383,19 +468,66 @@ pub enum MediaFilter {
     Image,
     /// 仅视频。
     Video,
+    /// 1080p 及以上（长边 ≥ 1920）。
+    Hd1080,
+    /// 1440p 及以上（长边 ≥ 2560）。
+    Hd1440,
+    /// 2160p 及以上（长边 ≥ 3840）。
+    Uhd2160,
+    /// 4320p 及以上（长边 ≥ 7680）。
+    Uhd4320,
+    /// 收藏。
+    Favorite,
 }
 
 impl MediaFilter {
-    /// 线上值：**「全部」必须是 `None`（不筛选）**。
-    ///
-    /// T39-F1：这里曾返回 `Some("all")`，而 daemon 对 `kind` 做精确比较 ⇒
-    /// "all" 匹配不到任何条目 ⇒ 默认筛选下 `total=0`（`ok=true`，静默空结果）。
-    /// 不发无效参数，是"一个无效值被当成合法空结果"这类缺陷的根治办法。
+    /// 全部筛选项（顺序与 GUI 下拉框一致）。
+    pub const ALL: [Self; 8] = [
+        Self::All,
+        Self::Image,
+        Self::Video,
+        Self::Hd1080,
+        Self::Hd1440,
+        Self::Uhd2160,
+        Self::Uhd4320,
+        Self::Favorite,
+    ];
+
+    /// 线上值：**「全部」与分辨率/收藏筛选必须是 `None`**，避免旧/严校验 daemon 报错或返回空。
     pub const fn wire(self) -> Option<&'static str> {
         match self {
-            Self::All => None,
             Self::Image => Some("image"),
             Self::Video => Some("video"),
+            Self::All
+            | Self::Hd1080
+            | Self::Hd1440
+            | Self::Uhd2160
+            | Self::Uhd4320
+            | Self::Favorite => None,
+        }
+    }
+
+    /// 是否需要在 TUI 客户端侧做二次筛选（分辨率 / 收藏）。
+    #[must_use]
+    pub const fn needs_client_filter(self) -> bool {
+        matches!(
+            self,
+            Self::Hd1080 | Self::Hd1440 | Self::Uhd2160 | Self::Uhd4320 | Self::Favorite
+        )
+    }
+
+    /// 判断媒体项是否命中该筛选条件（分辨率按长边计算，竖屏同样命中）。
+    #[must_use]
+    pub fn matches(self, item: &MediaItem, favorites: &BTreeSet<String>) -> bool {
+        match self {
+            Self::All => true,
+            Self::Image => item.kind == "image",
+            Self::Video => item.kind == "video",
+            Self::Favorite => favorites.contains(&item.id) || favorites.contains(&item.path),
+            Self::Hd1080 => media_long_edge(item).is_some_and(|px| px >= 1920),
+            Self::Hd1440 => media_long_edge(item).is_some_and(|px| px >= 2560),
+            Self::Uhd2160 => media_long_edge(item).is_some_and(|px| px >= 3840),
+            Self::Uhd4320 => media_long_edge(item).is_some_and(|px| px >= 7680),
         }
     }
 
@@ -404,7 +536,12 @@ impl MediaFilter {
         match self {
             Self::All => Self::Image,
             Self::Image => Self::Video,
-            Self::Video => Self::All,
+            Self::Video => Self::Hd1080,
+            Self::Hd1080 => Self::Hd1440,
+            Self::Hd1440 => Self::Uhd2160,
+            Self::Uhd2160 => Self::Uhd4320,
+            Self::Uhd4320 => Self::Favorite,
+            Self::Favorite => Self::All,
         }
     }
 
@@ -414,11 +551,16 @@ impl MediaFilter {
             Self::All => "全部",
             Self::Image => "图片",
             Self::Video => "视频",
+            Self::Hd1080 => "1080p+",
+            Self::Hd1440 => "1440p+",
+            Self::Uhd2160 => "2160p+",
+            Self::Uhd4320 => "4320p+",
+            Self::Favorite => "收藏",
         }
     }
 }
 
-/// 媒体排序（**下推给 daemon**）。
+/// 媒体排序（与 GUI 5 档一致）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MediaSort {
     /// 按名称。
@@ -428,15 +570,58 @@ pub enum MediaSort {
     Size,
     /// 按修改时间。
     Modified,
+    /// 按分辨率（长边降序）。
+    Resolution,
+    /// 按帧率（降序）。
+    Fps,
 }
 
 impl MediaSort {
-    /// 线上值。
+    /// 全部排序项（顺序与 GUI 一致）。
+    pub const ALL: [Self; 5] = [
+        Self::Name,
+        Self::Size,
+        Self::Modified,
+        Self::Resolution,
+        Self::Fps,
+    ];
+
+    /// 线上值（分辨率/帧率由客户端二次排序，`name` 作为稳妥基础）。
     pub const fn wire(self) -> &'static str {
         match self {
-            Self::Name => "name",
             Self::Size => "size",
             Self::Modified => "modified",
+            Self::Name | Self::Resolution | Self::Fps => "name",
+        }
+    }
+
+    /// 是否需要客户端二次排序。
+    #[must_use]
+    pub const fn needs_client_sort(self) -> bool {
+        matches!(self, Self::Resolution | Self::Fps)
+    }
+
+    /// 按客户端排序比较两项。
+    pub fn sort_items(self, items: &mut [MediaItem]) {
+        match self {
+            Self::Name => items.sort_by(|a, b| {
+                a.name
+                    .to_lowercase()
+                    .cmp(&b.name.to_lowercase())
+                    .then_with(|| a.path.cmp(&b.path))
+            }),
+            Self::Size => items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes)),
+            Self::Modified => items.sort_by_key(|a| std::cmp::Reverse(a.modified_unix)),
+            Self::Resolution => items.sort_by(|a, b| {
+                media_long_edge(b)
+                    .unwrap_or(0)
+                    .cmp(&media_long_edge(a).unwrap_or(0))
+            }),
+            Self::Fps => items.sort_by(|a, b| {
+                media_fps(b)
+                    .unwrap_or(0.0)
+                    .total_cmp(&media_fps(a).unwrap_or(0.0))
+            }),
         }
     }
 
@@ -445,7 +630,9 @@ impl MediaSort {
         match self {
             Self::Name => Self::Size,
             Self::Size => Self::Modified,
-            Self::Modified => Self::Name,
+            Self::Modified => Self::Resolution,
+            Self::Resolution => Self::Fps,
+            Self::Fps => Self::Name,
         }
     }
 
@@ -455,6 +642,8 @@ impl MediaSort {
             Self::Name => "名称",
             Self::Size => "大小",
             Self::Modified => "修改时间",
+            Self::Resolution => "分辨率",
+            Self::Fps => "帧率",
         }
     }
 }
@@ -485,6 +674,36 @@ pub fn format_fps_int(fps: f64) -> String {
         "—".to_string()
     } else {
         format!("{} fps", fps.round() as u32)
+    }
+}
+
+/// 人类可读运行时长（如 `4605` → `1h 16m`，`95` → `1m 35s`，`42` → `42s`）。
+#[must_use]
+pub fn format_uptime(secs: u64) -> String {
+    if secs < 60 {
+        return format!("{secs}s");
+    }
+    let days = secs / 86_400;
+    let hours = (secs % 86_400) / 3_600;
+    let mins = (secs % 3_600) / 60;
+    let rem_secs = secs % 60;
+    if days > 0 {
+        format!("{days}d {hours}h")
+    } else if hours > 0 {
+        format!("{hours}h {mins}m")
+    } else {
+        format!("{mins}m {rem_secs}s")
+    }
+}
+
+/// 将完整媒体路径拆为 `(文件名, 父目录)`，便于主卡片区分视觉层级。
+#[must_use]
+pub fn split_media_path(path: &str) -> (&str, &str) {
+    let trimmed = path.trim_end_matches('/');
+    match trimmed.rsplit_once('/') {
+        Some(("", name)) => (name, "/"),
+        Some((parent, name)) if !name.is_empty() => (name, parent),
+        _ => (path, ""),
     }
 }
 
@@ -957,25 +1176,30 @@ pub struct AppState {
     pub detail_error: Option<String>,
     /// 指标（System 页，≤2 Hz）。
     pub metrics: MetricsResult,
+    /// 实时遥测历史（用于 Sparkline 走势图）。
+    pub telemetry: TelemetryHistory,
     /// 输出变换草稿。
     pub transform: OutputTransform,
     /// 草稿是否有未保存改动（顶栏 `*`）。
     pub dirty: bool,
     /// 播放列表编辑缓冲（t24）：`Some` = 正在编辑（顶栏显示 `*`）。
     pub playlist_edit: Option<PlaylistEdit>,
-    /// **当前静态壁纸路径**（t70）：daemon 报告的值，或本轮设置成功后的值。
-    pub static_wallpaper: Option<String>,
-    /// daemon 报告的**播放源**（`static` / `playlist:<id>` / `directory`）。
-    ///
-    /// `None` = 这台 daemon 还没报告（旧版本）⇒ 页面会显示**推断值**并标注「推断」，
-    /// 绝不假装知道。
-    pub playback_source: Option<String>,
-    /// daemon 是否支持静态壁纸接口：`None` = 未知，`Some(false)` = 明确回 `UNSUPPORTED_METHOD`。
-    pub static_supported: Option<bool>,
     /// 播放列表（t22 `list_playlists` 的真实数据）。
     pub playlists: Vec<liuguang_ipc::protocol::Playlist>,
     /// 播放列表光标。
     pub playlists_cursor: usize,
+    /// 收藏列表（与 GUI `~/.config/liuguang/gui.json` 同步或独立内存态）。
+    pub favorites: BTreeSet<String>,
+    /// GUI 偏好文件路径（真实 TUI 模式同步 `favorites`；测试保持 `None` 不碰磁盘）。
+    pub prefs_path: Option<PathBuf>,
+    /// 应用历史栈（最多 64 条，`Backspace` / `←` 回退到上一张壁纸）。
+    pub history: Vec<String>,
+    /// 各素材后台转码准备状态（`prepare_media` 轮询/事件同步）。
+    pub prepare: BTreeMap<String, PrepareMediaResult>,
+    /// 因 `NEEDS_PREPARATION` 挂起的自动重试应用请求。
+    pub auto_apply: Option<PendingApply>,
+    /// 最近一次鼠标点击（`(页, 行, 时刻)`，用于双击/再点即应用）。
+    pub last_click: Option<(Page, usize, Instant)>,
     /// `[S]` 来源管理：新来源类型（`image` / `video` / `all`）。
     pub source_kind: String,
     /// `[S]` 来源管理：新增来源是否递归（下推给 daemon）。
@@ -1216,8 +1440,8 @@ impl TransitionDraft {
 impl Default for AppState {
     fn default() -> Self {
         Self {
-            page: Page::Dashboard,
-            focus: Focus::Nav,
+            page: Page::Library,
+            focus: Focus::List,
             subpage: SubPage::List,
             connection: Connection::Online,
             config_path: None,
@@ -1298,12 +1522,16 @@ impl Default for AppState {
                 preload_cache_items: 0,
                 cpu_pressure: None,
             },
+            telemetry: TelemetryHistory::default(),
             playlist_edit: None,
-            static_wallpaper: None,
-            playback_source: None,
-            static_supported: None,
             playlists: Vec::new(),
             playlists_cursor: 0,
+            favorites: BTreeSet::new(),
+            prefs_path: None,
+            history: Vec::new(),
+            prepare: BTreeMap::new(),
+            auto_apply: None,
+            last_click: None,
             source_kind: "image".to_string(),
             source_recursive: false,
             sources_dirty: false,
@@ -1326,6 +1554,12 @@ impl Default for AppState {
 }
 
 impl AppState {
+    /// 记录最新指标并推入遥测历史曲线。
+    pub fn record_metrics(&mut self, metrics: MetricsResult) {
+        self.telemetry.push(&metrics);
+        self.metrics = metrics;
+    }
+
     /// 新建状态。
     pub fn new() -> Self {
         Self::default()
@@ -1607,56 +1841,111 @@ impl AppState {
         Ok((p.name.clone(), n, params))
     }
 
-    // ---- t70：静态壁纸页 ----
-
-    /// **当前播放源**的人类可读文案 + 「是否推断」。
-    ///
-    /// 优先用 daemon 报告（`status.playback_source`，t69 落地后才有）；
-    /// 没有报告时**按现有事实推断**并标注推断 —— 不假装知道：
-    /// 1. 任一通道 `decoder == "static"` ⇒ 画面就是静态图（daemon 现有字段）；
-    /// 2. 否则有播放列表 ⇒ 播放列表（取当前选中/第一条的 id）；
-    /// 3. 否则 ⇒ 目录轮换。
+    /// 当前正在播放的媒体（优先主输出通道，其次 top-level `status.media`）。
     #[must_use]
-    pub fn playback_source_label(&self) -> (String, bool) {
-        if let Some(src) = self.playback_source.as_deref() {
-            let label = if src == "static" {
-                "静态壁纸".to_string()
-            } else if let Some(id) = src.strip_prefix("playlist:") {
-                format!("播放列表 {id}")
-            } else if src == "directory" {
-                "目录轮换".to_string()
-            } else {
-                src.to_string()
-            };
-            return (label, false);
-        }
-        if self.status.channels.iter().any(|c| c.decoder == "static") {
-            return ("静态壁纸".to_string(), true);
-        }
-        if let Some(p) = self
-            .playlists
-            .get(self.playlists_cursor)
-            .or_else(|| self.playlists.first())
-        {
-            return (format!("播放列表 {}", p.id), true);
-        }
-        ("目录轮换".to_string(), true)
+    pub fn current_media(&self) -> Option<String> {
+        self.status
+            .channels
+            .first()
+            .and_then(|c| c.media.clone())
+            .or_else(|| self.status.media.clone())
     }
 
-    /// `a`（设为静态壁纸）的前置校验：媒体库选中项必须是**图片**（用户选定）。
-    ///
-    /// 返回媒体 id（= 规范化绝对路径）；拒绝时给**可操作**原因。
-    pub fn static_set_guard(&self) -> Result<String, String> {
-        let Some(m) = self.selected_media() else {
-            return Err("媒体库还没有选中条目：先到【媒体库】页用 ↑↓ 选中一张图片".to_string());
-        };
-        if m.kind != "image" {
-            return Err(format!(
-                "只能把**图片**设为静态壁纸：当前选中的是「{}」（{}）。请改用图片，或按 `W` 把它应用到输出",
-                m.name, m.kind
-            ));
+    /// 指定输出（`None` = 主输出）是否开启了「只放这一项」。
+    #[must_use]
+    pub fn is_output_pinned(&self, output: Option<&str>) -> bool {
+        match output {
+            Some(name) => self
+                .status
+                .channels
+                .iter()
+                .find(|c| c.output == name)
+                .is_some_and(|c| c.pinned),
+            None => self.status.channels.first().is_some_and(|c| c.pinned),
         }
-        Ok(m.id.clone())
+    }
+
+    /// 是否有任意输出通道开启了「只放这一项」。
+    #[must_use]
+    pub fn any_pinned(&self) -> bool {
+        self.status.channels.iter().any(|c| c.pinned)
+    }
+
+    /// 把当前正在播放的壁纸压入历史栈（`next_path` 相同时不重复压入）。
+    pub fn record_history(&mut self, next_path: &str) {
+        if let Some(current) = self.current_media() {
+            if current == next_path {
+                return;
+            }
+            if self.history.last() != Some(&current) {
+                self.history.push(current);
+            }
+            while self.history.len() > MAX_HISTORY {
+                self.history.remove(0);
+            }
+        }
+    }
+
+    /// 弹出上一张壁纸。
+    pub fn pop_history(&mut self) -> Option<String> {
+        self.history.pop()
+    }
+
+    /// 媒体是否已收藏。
+    #[must_use]
+    pub fn is_favorite(&self, id: &str) -> bool {
+        self.favorites.contains(id)
+    }
+
+    /// 在内存中切换收藏状态；返回切换后的状态。
+    pub fn toggle_favorite_local(&mut self, id: &str) -> bool {
+        if !self.favorites.remove(id) {
+            self.favorites.insert(id.to_string());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 调整 HDR 母版峰值亮度（100..=10000 nits）。
+    pub fn adjust_hdr_peak_nits(&mut self, delta: i32) {
+        let next = i64::from(self.hdr_peak_nits) + i64::from(delta);
+        self.hdr_peak_nits = next.clamp(100, 10_000) as u32;
+    }
+
+    /// 清空播放列表编辑缓冲里的所有条目。
+    pub fn playlist_clear_entries(&mut self) {
+        if let Some(e) = self.playlist_edit.as_mut()
+            && !e.entries.is_empty()
+        {
+            e.entries.clear();
+            e.cursor = 0;
+            self.dirty = true;
+        }
+    }
+
+    /// 播放列表来源摘要（供总览页显示）。
+    #[must_use]
+    pub fn playlist_source_label(&self) -> String {
+        if let Some(src) = self.status.playback_source.as_deref() {
+            if let Some(id) = src.strip_prefix("playlist:") {
+                return format!("播放列表 {id}");
+            }
+            if src == "directory" {
+                return "目录轮换".to_string();
+            }
+            if src == "static" {
+                return "固定壁纸（只放这一项）".to_string();
+            }
+            return src.to_string();
+        }
+        if self.any_pinned() {
+            "只放这一项（不轮换）".to_string()
+        } else if self.playlists.is_empty() {
+            "目录轮换（未配置播放列表）".to_string()
+        } else {
+            format!("{} 个播放列表（按 2 查看）", self.playlists.len())
+        }
     }
 
     /// 从编辑缓冲移除光标处条目（`d`）。
@@ -1788,11 +2077,8 @@ impl AppState {
     pub fn goto(&mut self, page: Page) {
         self.page = page;
         self.focus = match page {
-            Page::Playlists | Page::Outputs => Focus::List,
-            Page::Library => Focus::List,
-            Page::Dashboard | Page::Effects | Page::System => Focus::Actions,
-            // 静态壁纸页：没有列表可选，动作即全部（a/c）
-            Page::Static => Focus::Actions,
+            Page::Library | Page::Playlists | Page::Outputs => Focus::List,
+            Page::Settings | Page::Overview => Focus::Actions,
         };
     }
 
@@ -1835,24 +2121,17 @@ mod tests {
 
     #[test]
     fn pages_have_stable_hotkeys_and_titles() {
-        assert_eq!(Page::ALL.len(), 7);
+        assert_eq!(Page::ALL.len(), 5);
         assert_eq!(
             Page::ALL.iter().map(|p| p.title()).collect::<Vec<_>>(),
-            vec![
-                "总览",
-                "媒体库",
-                "播放列表",
-                "显示器",
-                "转场",
-                "系统",
-                "静态壁纸"
-            ]
+            vec!["媒体库", "播放列表", "显示器", "设置", "总览"]
         );
+        assert_eq!(AppState::new().page, Page::Library);
         for (i, p) in Page::ALL.into_iter().enumerate() {
             assert_eq!(p.index(), i);
             assert_eq!(Page::from_hotkey(p.hotkey()), Some(p));
         }
-        assert_eq!(Page::from_hotkey('8'), None);
+        assert_eq!(Page::from_hotkey('6'), None);
     }
 
     #[test]
@@ -1895,11 +2174,17 @@ mod tests {
         );
         assert_eq!(MediaFilter::Image.wire(), Some("image"));
         assert_eq!(MediaFilter::Video.wire(), Some("video"));
+        assert_eq!(MediaFilter::Hd1080.wire(), None);
+        assert_eq!(MediaFilter::Favorite.wire(), None);
         assert_eq!(MediaSort::Name.wire(), "name");
         assert_eq!(MediaSort::Size.wire(), "size");
         assert_eq!(MediaSort::Modified.wire(), "modified");
+        assert_eq!(MediaSort::Resolution.wire(), "name");
+        assert_eq!(MediaSort::Fps.wire(), "name");
         assert_eq!(MediaFilter::All.next(), MediaFilter::Image);
-        assert_eq!(MediaSort::Modified.next(), MediaSort::Name);
+        assert_eq!(MediaFilter::Favorite.next(), MediaFilter::All);
+        assert_eq!(MediaSort::Modified.next(), MediaSort::Resolution);
+        assert_eq!(MediaSort::Fps.next(), MediaSort::Name);
     }
 
     #[test]
@@ -2196,5 +2481,40 @@ mod tests {
             .contains("12")
         );
         assert!(ScanState::Failed("超时".into()).label().contains("超时"));
+    }
+
+    #[test]
+    fn telemetry_history_caps_samples_and_tracks_latest() {
+        let mut hist = TelemetryHistory::default();
+        let mut m = AppState::new().metrics;
+        for i in 1..=(MAX_TELEMETRY_SAMPLES + 10) {
+            m.fps = i as f32;
+            m.cpu_percent = i as f32 * 0.5;
+            m.mem_bytes = (i as u64) * 1024 * 1024;
+            hist.push(&m);
+        }
+        assert_eq!(hist.fps_series().len(), MAX_TELEMETRY_SAMPLES);
+        assert_eq!(hist.cpu_series().len(), MAX_TELEMETRY_SAMPLES);
+        assert_eq!(hist.mem_series().len(), MAX_TELEMETRY_SAMPLES);
+        assert_eq!(hist.fps_series().first().copied(), Some(11));
+        assert_eq!(
+            hist.fps_series().last().copied(),
+            Some((MAX_TELEMETRY_SAMPLES + 10) as u64)
+        );
+    }
+
+    #[test]
+    fn format_uptime_and_split_media_path_behave_cleanly() {
+        assert_eq!(format_uptime(0), "0s");
+        assert_eq!(format_uptime(42), "42s");
+        assert_eq!(format_uptime(95), "1m 35s");
+        assert_eq!(format_uptime(4605), "1h 16m");
+        assert_eq!(format_uptime(90_000), "1d 1h");
+        assert_eq!(
+            split_media_path("/srv/wallpapers/nature/sunset.mp4"),
+            ("sunset.mp4", "/srv/wallpapers/nature")
+        );
+        assert_eq!(split_media_path("/clip.mp4"), ("clip.mp4", "/"));
+        assert_eq!(split_media_path("plain.png"), ("plain.png", ""));
     }
 }

@@ -94,8 +94,8 @@ fn verified_false_is_shown_as_failure_never_as_success() {
         "应进入最近错误（系统页可见）"
     );
 
-    // 系统页（只读诊断）也能看到这条失败
-    app.on_action(Action::Goto(Page::System));
+    // 总览页（只读诊断）也能看到这条失败
+    app.on_action(Action::Goto(Page::Overview));
     let shown = render(&app, 140, 40);
     assert!(
         shown.contains("回读校验未通过") || shown.contains("回读校验"),
@@ -277,9 +277,9 @@ fn root_derived_source_delete_is_explained_and_never_reported_as_saved() {
         "校验失败不得清除来源未保存标记（改动仍只在运行时）"
     );
 
-    // ④ 屏幕上（系统页只读诊断）也要看得到失败
+    // ④ 屏幕上（总览页只读诊断）也要看得到失败
     app.on_action(Action::Cancel);
-    app.on_action(Action::Goto(Page::System));
+    app.on_action(Action::Goto(Page::Overview));
     let shown = render(&app, 140, 40);
     assert!(
         shown.contains("回读校验未通过"),

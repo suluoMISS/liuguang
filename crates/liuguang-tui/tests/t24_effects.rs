@@ -11,7 +11,7 @@ use liuguang_tui::{Action, App, Effect, MockCall, MockControl, MockScenario, Pag
 
 fn app() -> App<MockControl> {
     let mut app = App::new(MockControl::from_scenario(MockScenario::default()));
-    app.state.page = Page::Effects;
+    app.state.page = Page::Settings;
     app
 }
 

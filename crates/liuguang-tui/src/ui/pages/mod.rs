@@ -1,12 +1,10 @@
-//! 七个页面的渲染（只读状态；不做任何 I/O）。
+//! 五个统一页面的渲染（只读状态；不做任何 I/O）。
 
-pub mod dashboard;
-pub mod effects;
 pub mod library;
 pub mod outputs;
+pub mod overview;
 pub mod playlists;
-pub mod static_wallpaper;
-pub mod system;
+pub mod settings;
 
 use crate::model::{AppState, Page, SubPage};
 use crate::ui::Regions;
@@ -18,13 +16,19 @@ use ratatui::Frame;
 pub fn render(f: &mut Frame, regions: Regions, st: &AppState, single_column: bool) {
     if single_column {
         match st.subpage {
-            SubPage::List => render_main(f, regions.main, st),
+            SubPage::List => match st.page {
+                Page::Overview => overview::render_with_mode(f, regions.main, st, true),
+                _ => render_main(f, regions.main, st),
+            },
             SubPage::Detail => render_detail(f, regions.main, st),
             SubPage::Actions => render_actions(f, regions.main, st),
         }
         return;
     }
-    render_main(f, regions.main, st);
+    match st.page {
+        Page::Overview => overview::render_with_mode(f, regions.main, st, false),
+        _ => render_main(f, regions.main, st),
+    }
     if regions.detail.width > 0 {
         render_detail(f, regions.detail, st);
     }
@@ -33,26 +37,22 @@ pub fn render(f: &mut Frame, regions: Regions, st: &AppState, single_column: boo
 /// 页面主体。
 pub fn render_main(f: &mut Frame, area: ratatui::layout::Rect, st: &AppState) {
     match st.page {
-        Page::Dashboard => dashboard::render(f, area, st),
         Page::Library => library::render(f, area, st),
         Page::Playlists => playlists::render(f, area, st),
         Page::Outputs => outputs::render(f, area, st),
-        Page::Effects => effects::render(f, area, st),
-        Page::System => system::render(f, area, st),
-        Page::Static => static_wallpaper::render(f, area, st),
+        Page::Settings => settings::render(f, area, st),
+        Page::Overview => overview::render(f, area, st),
     }
 }
 
 /// 页面详情栏。
 pub fn render_detail(f: &mut Frame, area: ratatui::layout::Rect, st: &AppState) {
     match st.page {
-        Page::Library => crate::ui::widgets::list::render_media_detail(f, area, st),
-        Page::Outputs => crate::ui::widgets::list::render_output_detail(f, area, st),
-        Page::Effects => effects::render_detail(f, area, st),
+        Page::Library => library::render_detail(f, area, st),
         Page::Playlists => playlists::render_detail(f, area, st),
-        Page::System => system::render_detail(f, area, st),
-        Page::Dashboard => dashboard::render_detail(f, area, st),
-        Page::Static => static_wallpaper::render_detail(f, area, st),
+        Page::Outputs => crate::ui::widgets::list::render_output_detail(f, area, st),
+        Page::Settings => settings::render_detail(f, area, st),
+        Page::Overview => overview::render_detail(f, area, st),
     }
 }
 
@@ -71,7 +71,7 @@ pub fn render_actions(f: &mut Frame, area: ratatui::layout::Rect, st: &AppState)
     }
     lines.push(crate::ui::widgets::text_line("", cols));
     lines.push(crate::ui::widgets::text_line(
-        "  ↑↓ 移动 · Enter 执行/打开 · Esc 返回",
+        "  ↑↓ 移动 · Enter 执行/应用 · Esc 返回",
         cols,
     ));
     crate::ui::widgets::section(f, area, "操作", lines);

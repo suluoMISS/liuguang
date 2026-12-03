@@ -31,38 +31,31 @@ pub fn tier(area: Rect) -> Tier {
     }
 }
 
-/// 三栏宽度的下界/上界（设计文档 §4：左 18–22 列、右 28–36 列、中 55–65%）。
-/// 当终端极宽、三者无法同时满足时，**优先保证中栏 ≤65%**（把余量给右栏）。
-fn columns(width: u16) -> (u16, u16, u16) {
+/// 主区与详情区宽度分配（62% / 38%，中间留 1 列呼吸缝）。
+fn columns(width: u16, main_pct: u32) -> (u16, u16) {
     let w = u32::from(width);
-    // 左导航：18–22 列（宽度不够时不得超出可用宽度）
-    let left = (w / 7).clamp(18, 22).min(w);
-    // 右详情：28–36 列（作为期望值；超宽终端上允许增长以保住中栏比例）
-    let right_pref = (w / 5).clamp(28, 36);
-    // 中栏上限 65%（下界 55% 由"右栏不小于 28"自然满足）
-    let cap = (w * 65 / 100).max(1);
-
-    let middle = w.saturating_sub(left + right_pref).min(cap);
-    // 三栏必须正好占满宽度：右栏吸收余量（超宽终端上会大于 36 列，
-    // 这是为了让中栏比例保持在 55–65%；在常用宽度上右栏仍在 28–36 列）
-    let right = w.saturating_sub(left + middle);
-    (left as u16, middle as u16, right as u16)
+    let gutter = u32::from(width >= 80);
+    let main = ((w * main_pct) / 100)
+        .min(w.saturating_sub(gutter))
+        .max(1.min(w));
+    let detail = w.saturating_sub(main + gutter);
+    (main as u16, detail as u16)
 }
 
 /// 各区域矩形（未使用的区域为零面积矩形，而不是负数）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Regions {
-    /// 顶栏（宽档 2 行；中/小档 1 行；极小档 0 行）。
+    /// 顶栏（仅小档非空）。
     pub top: Rect,
-    /// 左侧导航（仅宽档非空）。
+    /// 左侧导航（保留字段；宽/中档统一使用顶部页签栏，宽度为 0）。
     pub nav: Rect,
-    /// 顶部 Tab（仅中档非空）。
+    /// 顶部 Tab + 运行状态一体化导航栏（宽/中档 1 行）。
     pub tabs: Rect,
     /// 主工作区（列表）。
     pub main: Rect,
-    /// 详情区（宽/中档非空）。
+    /// 详情区（宽/中档非空，左侧与 `main` 隔开 1 列呼吸缝）。
     pub detail: Rect,
-    /// 底栏（宽档 2 行；其余 1 行；极小档 1 行）。
+    /// 底栏（1 行：快捷键 + 通知/焦点）。
     pub bottom: Rect,
 }
 
@@ -71,7 +64,7 @@ pub struct Regions {
 /// 不变量（由单测保证）：
 /// - 所有矩形都在 `area` 内；
 /// - 任何尺寸下都不 panic、不出现负宽度（`u16` 饱和运算）；
-/// - 宽档左边栏 ∈ [18,22]、右详情 ∈ [28,36]、中栏 ∈ [55%,65%]（在可能时）。
+/// - 宽/中档顶部 1 行一体化 Tab + 底部 1 行底栏，工作区两栏 62/38（宽）或 58/42（中）配 1 列间隙。
 pub fn compute(area: Rect, tier: Tier) -> Regions {
     let empty = Rect {
         x: area.x,
@@ -80,75 +73,33 @@ pub fn compute(area: Rect, tier: Tier) -> Regions {
         height: 0,
     };
     match tier {
-        Tier::Wide => {
-            let top_h = 2.min(area.height);
-            let bottom_h = 2.min(area.height.saturating_sub(top_h));
-            let body_y = area.y.saturating_add(top_h);
-            let body_h = area.height.saturating_sub(top_h).saturating_sub(bottom_h);
-            let (left, middle, right) = columns(area.width);
-            let body = Rect {
-                x: area.x,
-                y: body_y,
-                width: area.width,
-                height: body_h,
-            };
-            let nav = Rect {
-                width: left,
-                ..body
-            };
-            let main = Rect {
-                x: body.x.saturating_add(left),
-                width: middle,
-                ..body
-            };
-            let detail = Rect {
-                x: body.x.saturating_add(left).saturating_add(middle),
-                width: right,
-                ..body
-            };
-            Regions {
-                top: Rect {
-                    height: top_h,
-                    ..area
-                },
-                nav,
-                tabs: empty,
-                main,
-                detail,
-                bottom: Rect {
-                    y: body_y.saturating_add(body_h),
-                    height: bottom_h,
-                    ..area
-                },
-            }
-        }
-        Tier::Medium => {
-            let top_h = 1.min(area.height);
-            let bottom_h = 1.min(area.height.saturating_sub(top_h));
-            let body_y = area.y.saturating_add(top_h);
-            let body_h = area.height.saturating_sub(top_h).saturating_sub(bottom_h);
-            let body = Rect {
-                x: area.x,
-                y: body_y,
-                width: area.width,
-                height: body_h,
-            };
-            let list_w = (u32::from(area.width) * 55 / 100) as u16;
+        Tier::Wide | Tier::Medium => {
+            let tabs_h = 1.min(area.height);
+            let bottom_h = 1.min(area.height.saturating_sub(tabs_h));
+            let body_y = area.y.saturating_add(tabs_h);
+            let body_h = area.height.saturating_sub(tabs_h).saturating_sub(bottom_h);
+            let pct = if tier == Tier::Wide { 62 } else { 58 };
+            let (main_w, detail_w) = columns(area.width, pct);
+            let gutter = u16::from(area.width >= 80);
+            let detail_x = area.x.saturating_add(main_w).saturating_add(gutter);
             Regions {
                 top: empty,
                 nav: empty,
                 tabs: Rect {
-                    height: top_h,
+                    height: tabs_h,
                     ..area
                 },
                 main: Rect {
-                    width: list_w,
-                    ..body
+                    x: area.x,
+                    y: body_y,
+                    width: main_w,
+                    height: body_h,
                 },
                 detail: Rect {
-                    x: body.x.saturating_add(list_w),
-                    width: area.width.saturating_sub(list_w),
-                    ..body
+                    x: detail_x,
+                    y: body_y,
+                    width: detail_w,
+                    height: body_h,
                 },
                 bottom: Rect {
                     y: body_y.saturating_add(body_h),
@@ -194,9 +145,10 @@ pub fn compute(area: Rect, tier: Tier) -> Regions {
     }
 }
 
-/// 宽档三栏宽度（供测试断言与文档核对）。
+/// 宽档列宽（供测试断言与文档核对；返回 `(0, main_w, detail_w)`）。
 pub fn wide_columns(width: u16) -> (u16, u16, u16) {
-    columns(width)
+    let (m, d) = columns(width, 62);
+    (0, m, d)
 }
 
 #[cfg(test)]
@@ -278,37 +230,33 @@ mod tests {
 
     #[test]
     fn wide_columns_respect_design_ranges() {
-        // 设计范围在常用宽度上必须成立；极宽时优先保证中栏 ≤65%
         for w in [120u16, 128, 140, 160, 192, 256, 320] {
             let (left, middle, right) = wide_columns(w);
-            assert!((18..=22).contains(&left), "w={w} 左栏 {left} 应为 18–22");
-            assert!(
-                (28..=36).contains(&right) || w > 180,
-                "w={w} 右栏 {right} 应为 28–36（超宽时允许增长来保证中栏比例）"
-            );
+            assert_eq!(left, 0, "w={w} 宽档不再占用左边栏");
             let pct = f64::from(middle) / f64::from(w) * 100.0;
             assert!(
-                (54.9..=65.1).contains(&pct),
-                "w={w} 中栏 {middle} = {pct:.1}% 应在 55–65%"
+                (60.0..=63.0).contains(&pct),
+                "w={w} 主栏 {middle} = {pct:.1}% 应在 ~62%"
             );
-            assert_eq!(left + middle + right, w, "三栏必须占满宽度");
+            assert_eq!(middle + 1 + right, w, "主栏 + 1列间隙 + 右栏必须占满宽度");
         }
     }
 
     #[test]
     fn wide_layout_has_two_row_bars_and_three_columns() {
         let f = compute(area(140, 40), Tier::Wide);
-        assert_eq!(f.top.height, 2, "顶栏 2 行");
-        assert_eq!(f.bottom.height, 2, "底栏 2 行");
-        assert!(f.nav.width >= 18 && f.nav.width <= 22);
-        assert!(f.detail.width >= 28 && f.detail.width <= 36);
-        assert_eq!(f.nav.height, f.main.height);
+        assert_eq!(f.tabs.height, 1, "顶部一体化 Tab 栏 1 行");
+        assert_eq!(f.bottom.height, 1, "底栏 1 行");
+        assert_eq!(f.nav.width, 0, "宽档统一收进顶部 Tab");
         assert_eq!(f.main.height, f.detail.height);
-        assert_eq!(f.nav.y, f.main.y);
-        assert_eq!(f.main.x, f.nav.x + f.nav.width);
-        assert_eq!(f.detail.x, f.main.x + f.main.width);
-        // 三段 + 两个栏条 = 整高
-        assert_eq!(f.top.height + f.main.height + f.bottom.height, 40);
+        assert_eq!(f.main.y, f.detail.y);
+        assert_eq!(
+            f.detail.x,
+            f.main.x + f.main.width + 1,
+            "主区与右栏留 1 列间隙"
+        );
+        assert_eq!(f.main.width + 1 + f.detail.width, 140);
+        assert_eq!(f.tabs.height + f.main.height + f.bottom.height, 40);
     }
 
     #[test]
@@ -316,7 +264,7 @@ mod tests {
         let f = compute(area(100, 30), Tier::Medium);
         assert_eq!(f.tabs.height, 1);
         assert_eq!(f.bottom.height, 1);
-        assert_eq!(f.main.width + f.detail.width, 100);
+        assert_eq!(f.main.width + 1 + f.detail.width, 100);
         assert_eq!(f.tabs.height + f.main.height + f.bottom.height, 30);
         assert_eq!(f.nav.width, 0, "中档不显示左导航");
     }

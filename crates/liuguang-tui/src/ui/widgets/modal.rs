@@ -116,7 +116,10 @@ pub fn render_modal(f: &mut Frame, area: Rect, st: &AppState) {
         .border_type(ratatui::widgets::BorderType::Rounded)
         .border_style(th::accent())
         .style(th::panel_bg())
-        .title(format!(" {} ", modal.title()));
+        .title(Line::from(Span::styled(
+            format!(" ✦ {} ", modal.title()),
+            th::accent_bold(),
+        )));
     let inner_cols = rect.width.saturating_sub(2) as usize;
     let lines = modal_lines(&modal, st, inner_cols);
     f.render_widget(
@@ -186,16 +189,16 @@ pub fn modal_lines(modal: &Modal, st: &AppState, cols: usize) -> Vec<Line<'stati
                 th::muted(),
             ))];
             for (k, v) in crate::event::page_help(st) {
-                let keytext = truncate_display(&format!("  {}", pad(k, 16)), cols);
-                let used = display_width(&keytext);
-                let value = if used + 1 < cols {
-                    truncate_display(v, cols - used - 1)
+                let key_badge = truncate_display(&format!("  {}", pad(k, 16)), cols);
+                let used = display_width(&key_badge);
+                let value = if used + 2 < cols {
+                    format!("  {}", truncate_display(v, cols - used - 2))
                 } else {
                     String::new()
                 };
                 lines.push(Line::from(vec![
-                    Span::styled(keytext, th::accent_bold()),
-                    Span::raw(value),
+                    Span::styled(key_badge, th::keycap()),
+                    Span::styled(value, th::text()),
                 ]));
             }
             lines
@@ -474,14 +477,14 @@ mod tests {
         let library = help_for(crate::model::Page::Library);
         let playlists = help_for(crate::model::Page::Playlists);
         let outputs = help_for(crate::model::Page::Outputs);
-        let effects = help_for(crate::model::Page::Effects);
-        let system = help_for(crate::model::Page::System);
-        let dashboard = help_for(crate::model::Page::Dashboard);
+        let settings = help_for(crate::model::Page::Settings);
+        let overview = help_for(crate::model::Page::Overview);
 
         // 每页都声明自己
         assert!(library.contains("媒体库"), "{library}");
         assert!(playlists.contains("播放列表"), "{playlists}");
-        assert!(system.contains("系统"), "{system}");
+        assert!(settings.contains("设置"), "{settings}");
+        assert!(overview.contains("总览"), "{overview}");
 
         // 本页专属键位出现
         assert!(
@@ -497,11 +500,11 @@ mod tests {
             "{outputs}"
         );
         assert!(
-            effects.contains("试用") && effects.contains("时长"),
-            "{effects}"
+            settings.contains("试用转场") && settings.contains("HDR"),
+            "{settings}"
         );
-        assert!(system.contains("Re-connect"), "{system}");
-        assert!(dashboard.contains("下一张"), "{dashboard}");
+        assert!(overview.contains("Re-connect"), "{overview}");
+        assert!(overview.contains("下一张"), "{overview}");
 
         // 别页专属键位不得出现（各页不冲突）
         assert!(
@@ -513,24 +516,23 @@ mod tests {
             "播放列表帮助不应含媒体库键位：\n{playlists}"
         );
         assert!(
-            !system.contains("输入路径") && !system.contains("重命名"),
-            "{system}"
+            !overview.contains("输入路径") && !overview.contains("重命名"),
+            "{overview}"
         );
         assert!(
-            !effects.contains("fit"),
-            "转场帮助不应含显示器键位：\n{effects}"
+            !settings.contains("fit"),
+            "设置帮助不应含显示器键位：\n{settings}"
         );
 
         // 全局键每页都有，且写明退出不停 daemon
         for (name, page_help) in [
-            ("dashboard", &dashboard),
             ("library", &library),
             ("playlists", &playlists),
             ("outputs", &outputs),
-            ("effects", &effects),
-            ("system", &system),
+            ("settings", &settings),
+            ("overview", &overview),
         ] {
-            for needle in ["1-7", "Tab", "?", "Q"] {
+            for needle in ["1-5", "Tab", "?", "Q"] {
                 assert!(
                     page_help.contains(needle),
                     "{name} 缺少全局键 {needle}：\n{page_help}"

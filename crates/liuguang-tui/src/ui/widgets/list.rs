@@ -3,14 +3,15 @@
 //! 列表**只渲染当前页**（分页在 daemon 侧完成，10k 条也不会拖慢渲染）；
 //! 文件名按**显示宽度**截断，完整路径只在详情面板展示（换行不丢字符）。
 
-use crate::model::{AppState, is_video, size_label};
+use crate::model::{AppState, FIT_MODES, Focus, is_video, size_label};
 use crate::ui::theme as th;
-use crate::ui::widgets::text::{display_width, truncate_display, wrap_display};
+use crate::ui::widgets::text::{display_width, pad_display, truncate_display, wrap_display};
+use crate::ui::widgets::{kv_w, section_focused, section_inner_cols};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::Paragraph;
 
 /// 选中行标记。
 pub const SELECT_MARKER: &str = th::SELECT_ROW;
@@ -44,10 +45,29 @@ pub fn list_header(st: &AppState, cols: usize) -> String {
     )
 }
 
-/// 列表正文行。
+/// 是否显示列表次级表头（默认在顶部筛选条已展开、且无搜索/扫描/截断提示时隐藏以保持清爽）。
+#[must_use]
+pub fn show_list_header(st: &AppState, show_pills: bool) -> bool {
+    !show_pills || !st.search.is_empty() || st.media.scanning || st.media.truncated
+}
+
+/// 列表正文行（带表头与翻页脚，兼容默认测试调用）。
 pub fn media_lines(st: &AppState, rows: usize, cols: usize) -> Vec<Line<'static>> {
+    media_lines_with_options(st, rows, cols, true, true)
+}
+
+/// 列表正文行（可由页面控制是否显示次级表头与底部翻页脚）。
+pub fn media_lines_with_options(
+    st: &AppState,
+    rows: usize,
+    cols: usize,
+    show_header: bool,
+    show_footer: bool,
+) -> Vec<Line<'static>> {
     let mut out = Vec::new();
-    out.push(Line::from(Span::styled(list_header(st, cols), th::muted())));
+    if show_header {
+        out.push(Line::from(Span::styled(list_header(st, cols), th::muted())));
+    }
 
     if !st.connection.is_online() {
         out.push(Line::from(Span::styled(
@@ -74,17 +94,44 @@ pub fn media_lines(st: &AppState, rows: usize, cols: usize) -> Vec<Line<'static>
         return out;
     }
 
-    let footer_rows = usize::from(st.page_count() > 1);
-    let body_rows = rows.saturating_sub(1 + usize::from(!st.connection.is_online()) + footer_rows);
+    let footer_rows = usize::from(show_footer && st.page_count() > 1);
+    let body_rows = rows.saturating_sub(
+        usize::from(show_header) + usize::from(!st.connection.is_online()) + footer_rows,
+    );
     let start = st.media_cursor.saturating_sub(body_rows.saturating_sub(1));
     for idx in start..st.media.items.len().min(start + body_rows.max(1)) {
         let item = &st.media.items[idx];
         let selected = idx == st.media_cursor;
         let active = st.is_media_active(item);
+        let fav = st.is_favorite(&item.id) || st.is_favorite(&item.path);
+        let pinned_here = active && st.any_pinned();
+        let video = is_video(item);
         let marker = if selected { SELECT_MARKER } else { " " };
         let abs_idx = st.media.page * st.media.page_size + idx + 1;
         let idx_badge = format!("{abs_idx:02}");
-        let live_badge = if active { "● " } else { "" };
+        let mut status_badges = String::new();
+        if active {
+            status_badges.push_str("● ");
+        }
+        if fav {
+            status_badges.push_str("★ ");
+        }
+        if pinned_here {
+            status_badges.push_str("📌 ");
+        }
+        let prep_badge = st
+            .prepare
+            .get(&item.path)
+            .or_else(|| st.prepare.get(&item.id))
+            .map(|p| match p.state {
+                liuguang_ipc::protocol::PrepareState::Queued => " ⏳队列".to_string(),
+                liuguang_ipc::protocol::PrepareState::Running => {
+                    format!(" ⏳{}%", p.progress_permille / 10)
+                }
+                liuguang_ipc::protocol::PrepareState::Ready => " ✓已转换".to_string(),
+                liuguang_ipc::protocol::PrepareState::Failed => " ✘转码失败".to_string(),
+            })
+            .unwrap_or_default();
         let fps_badge = item
             .details
             .as_ref()
@@ -92,30 +139,77 @@ pub fn media_lines(st: &AppState, rows: usize, cols: usize) -> Vec<Line<'static>
             .filter(|&mhz| mhz > 0)
             .map(|mhz| format!(" ▶{}", (f64::from(mhz) / 1000.0).round() as u32))
             .unwrap_or_default();
-        let kind = if is_video(item) { "视频" } else { "图片" };
+        let kind = if video { "视频" } else { "图片" };
         let size = size_label(item.size_bytes);
-        let suffix = format!("{kind}{fps_badge} · {size}");
-        let prefix = format!("{marker}{idx_badge} {live_badge}");
-        let name_cols = cols.saturating_sub(display_width(&prefix) + display_width(&suffix) + 2);
-        let text = format!(
-            "{prefix}{} {suffix}",
-            truncate_display(&item.name, name_cols.max(4))
-        );
-        let style = if selected {
-            th::selected_row()
-        } else if active {
-            th::ok_bold()
-        } else if is_video(item) {
-            th::video()
+        let suffix = format!("{kind}{fps_badge}{prep_badge} · {size}");
+        let prefix = format!("{marker}{idx_badge} {status_badges}");
+        let suffix_w = display_width(&suffix);
+        let prefix_w = display_width(&prefix);
+
+        if selected {
+            let right_w = if cols > prefix_w + suffix_w + 5 {
+                suffix_w + 1
+            } else {
+                0
+            };
+            let line_text = if right_w > 0 {
+                let name_budget = cols.saturating_sub(prefix_w + right_w);
+                let shown_name = truncate_display(&item.name, name_budget);
+                let used = prefix_w + display_width(&shown_name);
+                let pad = cols.saturating_sub(used + suffix_w);
+                truncate_display(
+                    &format!("{prefix}{shown_name}{}{suffix}", " ".repeat(pad)),
+                    cols,
+                )
+            } else {
+                truncate_display(&format!("{prefix}{}", item.name), cols)
+            };
+            out.push(Line::from(Span::styled(
+                pad_display(&line_text, cols),
+                th::selected_row(),
+            )));
         } else {
-            Style::default()
-        };
-        out.push(Line::from(Span::styled(
-            truncate_display(&text, cols),
-            style,
-        )));
+            let mut spans = vec![Span::styled(format!("{marker}{idx_badge} "), th::muted())];
+            let mut used = display_width(&format!("{marker}{idx_badge} "));
+            if active {
+                spans.push(Span::styled("● ", th::ok_bold()));
+                used += 2;
+            }
+            if fav {
+                spans.push(Span::styled("★ ", th::warn_bold()));
+                used += 2;
+            }
+            if pinned_here {
+                spans.push(Span::styled("📌 ", th::accent_bold()));
+                used += 3;
+            }
+            let right_w = if cols > used + suffix_w + 5 {
+                suffix_w + 1
+            } else {
+                0
+            };
+            let name_max = cols.saturating_sub(used + right_w);
+            let name_clip = truncate_display(&item.name, name_max);
+            used += display_width(&name_clip);
+            let name_style = if active { th::ok_bold() } else { th::text() };
+            spans.push(Span::styled(name_clip, name_style));
+            if right_w > 0 {
+                let pad = cols.saturating_sub(used + suffix_w);
+                if pad > 0 {
+                    spans.push(Span::raw(" ".repeat(pad)));
+                }
+                let kind_part = format!("{kind}{fps_badge}{prep_badge}");
+                let size_part = format!(" · {size}");
+                spans.push(Span::styled(
+                    kind_part,
+                    if video { th::video() } else { th::muted() },
+                ));
+                spans.push(Span::styled(size_part, th::muted()));
+            }
+            out.push(Line::from(spans));
+        }
     }
-    if st.page_count() > 1 {
+    if show_footer && st.page_count() > 1 {
         out.push(Line::from(Span::styled(
             truncate_display(
                 &format!(
@@ -141,11 +235,11 @@ pub fn render_media_list(f: &mut Frame, area: Rect, st: &AppState) {
     f.render_widget(Paragraph::new(lines), area);
 }
 
-/// 选中项的详情（完整路径**不截断**、按显示宽度换行；含正在使用/兼容性/元数据面板）。
-pub fn media_detail_lines(st: &AppState, cols: usize) -> Vec<Line<'static>> {
+/// 选中项纯属性详情（文件名/类型大小/标签/转码状态/规格/完整路径/异常，供双卡片布局上卡使用）。
+pub fn media_info_lines(st: &AppState, cols: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
     let Some(item) = st.selected_media() else {
-        out.push(Line::from(Span::styled(" （无选中项）", th::muted())));
+        out.push(Line::from(Span::styled("（无选中项）", th::muted())));
         return out;
     };
     out.push(Line::from(Span::styled(
@@ -154,17 +248,30 @@ pub fn media_detail_lines(st: &AppState, cols: usize) -> Vec<Line<'static>> {
     )));
     out.push(Line::from(Span::styled(
         format!(
-            "{} · {} · 修改 {}",
+            "{} · {}",
             if is_video(item) { "视频" } else { "图片" },
-            size_label(item.size_bytes),
-            item.modified_unix
+            size_label(item.size_bytes)
         ),
         th::muted(),
     )));
     let active = st.is_media_active(item);
+    let fav = st.is_favorite(&item.id) || st.is_favorite(&item.path);
+    let pinned_here = active && st.any_pinned();
     let mut chips: Vec<Span<'static>> = Vec::new();
     if active {
-        chips.push(Span::styled(" ● 正在使用 ", th::chip_live()));
+        chips.push(Span::styled("● 正在使用", th::chip_live()));
+    }
+    if fav {
+        if !chips.is_empty() {
+            chips.push(Span::raw("  "));
+        }
+        chips.push(Span::styled("★ 已收藏", th::chip_warn()));
+    }
+    if pinned_here {
+        if !chips.is_empty() {
+            chips.push(Span::raw("  "));
+        }
+        chips.push(Span::styled("📌 只放", th::chip_info()));
     }
     let detail_item = st
         .detail
@@ -176,18 +283,19 @@ pub fn media_detail_lines(st: &AppState, cols: usize) -> Vec<Line<'static>> {
         .as_ref()
         .filter(|_| st.detail.as_ref().is_some_and(|d| d.id == item.id))
     {
-        if !chips.is_empty() {
-            chips.push(Span::raw(" "));
-        }
         match compat.state {
-            liuguang_ipc::protocol::CompatState::Playable => {
-                chips.push(Span::styled(" ✓ 可直接播放 ", th::chip_live()));
-            }
+            liuguang_ipc::protocol::CompatState::Playable => {}
             liuguang_ipc::protocol::CompatState::NeedsConversion => {
-                chips.push(Span::styled(" ⚠ 需转码 ", th::chip_warn()));
+                if !chips.is_empty() {
+                    chips.push(Span::raw("  "));
+                }
+                chips.push(Span::styled("⚠ 需转码", th::chip_warn()));
             }
             liuguang_ipc::protocol::CompatState::Unsupported => {
-                chips.push(Span::styled(" ✘ 不支持 ", th::chip_error()));
+                if !chips.is_empty() {
+                    chips.push(Span::raw("  "));
+                }
+                chips.push(Span::styled("✘ 不支持", th::chip_error()));
             }
         }
     }
@@ -206,168 +314,326 @@ pub fn media_detail_lines(st: &AppState, cols: usize) -> Vec<Line<'static>> {
     {
         if let Some(reason) = compat.reason.as_deref() {
             out.push(Line::from(Span::styled(
-                truncate_display(&format!(" 原因：{reason}"), cols),
+                truncate_display(&format!("原因：{reason}"), cols),
                 th::warn(),
             )));
         }
         if let Some(target) = compat.target.as_deref() {
             out.push(Line::from(Span::styled(
-                truncate_display(&format!(" 目标：{target}"), cols),
+                truncate_display(&format!("目标：{target}"), cols),
                 th::muted(),
             )));
         }
-    }
-    if let Some(d) = detail_item.details.as_ref() {
-        out.push(Line::from(""));
-        let fps = d
-            .fps_millihz
-            .map(|mhz| crate::model::format_fps_int(f64::from(mhz) / 1000.0))
-            .unwrap_or_else(|| "—".to_string());
-        let dur = d
-            .duration_ms
-            .map(|ms| format!("{}s", ms / 1000))
-            .unwrap_or_else(|| "—".to_string());
-        out.push(Line::from(Span::styled(
-            truncate_display(
-                &format!(
-                    "规格：{}×{} · {} · 时长 {dur} · {} · {}",
-                    d.width,
-                    d.height,
-                    fps,
-                    d.codec.as_deref().unwrap_or("—"),
-                    d.pix_fmt.as_deref().unwrap_or("—"),
-                ),
-                cols,
-            ),
-            th::text(),
-        )));
-    }
-    out.push(Line::from(""));
-    out.push(Line::from(Span::styled(
-        "服务器绝对路径（不截断，按宽度换行）：",
-        th::muted(),
-    )));
-    for l in wrap_display(&item.path, cols.max(8)) {
-        out.push(Line::from(l));
-    }
-    out.push(Line::from(""));
-    match (&st.detail, &st.detail_error) {
-        (Some(d), _) if d.id == item.id => {
-            out.push(Line::from(Span::styled(
-                format!("完整元数据：id={} source={}", d.id, d.source_id),
-                th::ok(),
-            )));
-        }
-        (_, Some(err)) => out.push(Line::from(Span::styled(
-            format!("元数据获取失败：{err}"),
-            th::error(),
-        ))),
-        _ => out.push(Line::from(Span::styled(
-            "（完整元数据待取：仅选中项异步获取）",
-            th::muted(),
-        ))),
-    }
-    out
-}
-
-/// 渲染详情面板。
-pub fn render_media_detail(f: &mut Frame, area: Rect, st: &AppState) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let lines = media_detail_lines(st, area.width.saturating_sub(2) as usize);
-    f.render_widget(
-        Paragraph::new(lines).style(th::panel_bg()).block(
-            Block::default()
-                .borders(Borders::LEFT)
-                .border_style(th::border())
-                .style(th::panel_bg()),
-        ),
-        area,
-    );
-}
-
-/// 输出详情（Outputs 页右栏）。
-pub fn render_output_detail(f: &mut Frame, area: Rect, st: &AppState) {
-    if area.width == 0 || area.height == 0 {
-        return;
-    }
-    let mut lines: Vec<Line<'static>> = Vec::new();
-    lines.push(Line::from(Span::styled(
-        "输出与实时适配",
-        Style::default().add_modifier(Modifier::BOLD),
-    )));
-    match st.selected_output.clone() {
-        None => lines.push(Line::from(" （未选输出；按 4 到显示器页用 ↑↓ 选择）")),
-        Some(name) => {
-            let out = st.outputs.outputs.iter().find(|o| o.name == name);
-            match out {
-                Some(o) => {
-                    lines.push(Line::from(format!(
-                        " {name} · {} · 模式 {} · {} 个可用模式",
-                        if o.connected {
-                            "已连接"
-                        } else {
-                            "已断开"
-                        },
-                        o.mode.as_deref().unwrap_or("-"),
-                        o.mode_count
-                    )));
-                    if let Some((w, h, hz)) = parse_mode(o.mode.as_deref()) {
-                        lines.push(Line::from(format!(
-                            " 分辨率 {w}x{h} @ {hz} Hz（daemon 原始模式串解析）"
-                        )));
-                    }
-                }
-                None => lines.push(Line::from(format!(" {name}（daemon 已不再报告该输出）"))),
-            }
-            lines.push(Line::from(""));
-            lines.push(Line::from(Span::styled(
-                "实时画质与适配（A 立即应用 / S 保存 / 0 重置）",
-                th::muted(),
-            )));
-            lines.push(Line::from(format!(
-                "  fit      = {} ({})",
-                crate::model::fit_label(&st.transform.fit),
-                st.transform.fit
-            )));
-            lines.push(Line::from(format!(
-                "  zoom     = {:.2}×",
-                st.transform.zoom
-            )));
-            lines.push(Line::from(format!(
-                "  offset   = ({:.0}, {:.0})",
-                st.transform.offset_x, st.transform.offset_y
-            )));
-            lines.push(Line::from(format!(
-                "  rotation = {}°  (X 旋转)",
-                st.transform.rotation
-            )));
-            lines.push(Line::from(vec![
-                Span::raw("  亮度     = "),
-                Span::styled(th::progress_bar(st.transform.brightness, 10), th::accent()),
-                Span::raw(format!(" {}% (b/B)", st.transform.brightness_percent())),
+        if compat.state == liuguang_ipc::protocol::CompatState::NeedsConversion {
+            out.push(Line::from(vec![
+                Span::styled("[p]", th::keycap()),
+                Span::styled(" 准备（后台转码，源文件不改）", th::muted()),
             ]));
-            lines.push(Line::from(Span::styled(
-                "  支持：裁切填充 / 完整显示 / 拉伸铺满 / 居中原始",
-                th::muted(),
-            )));
-            if st.dirty {
-                lines.push(Line::from(Span::styled(
-                    "  * 有未保存改动（S 才会写入配置）",
-                    th::warn(),
+        }
+    }
+    if let Some(prep) = st
+        .prepare
+        .get(&item.path)
+        .or_else(|| st.prepare.get(&item.id))
+    {
+        match prep.state {
+            liuguang_ipc::protocol::PrepareState::Queued
+            | liuguang_ipc::protocol::PrepareState::Running => {
+                let pct = (prep.progress_permille as f32 / 1000.0).clamp(0.0, 1.0);
+                let mut bar = vec![Span::styled("转码中  ", th::muted())];
+                bar.extend(th::bar_spans(
+                    pct,
+                    cols.saturating_sub(20).clamp(6, 16),
+                    th::accent(),
+                ));
+                bar.push(Span::styled(
+                    format!(" {}%", prep.progress_permille / 10),
+                    th::text(),
+                ));
+                out.push(Line::from(bar));
+            }
+            liuguang_ipc::protocol::PrepareState::Ready => {
+                out.push(Line::from(Span::styled(
+                    "✓ 兼容缓存已就绪（Apply 将直接使用缓存）",
+                    th::ok(),
+                )));
+            }
+            liuguang_ipc::protocol::PrepareState::Failed => {
+                out.push(Line::from(Span::styled(
+                    truncate_display(
+                        &format!(
+                            "✘ 准备失败：{}",
+                            prep.message.as_deref().unwrap_or("未知原因")
+                        ),
+                        cols,
+                    ),
+                    th::error(),
                 )));
             }
         }
     }
-    f.render_widget(
-        Paragraph::new(lines).style(th::panel_bg()).block(
-            Block::default()
-                .borders(Borders::LEFT)
-                .border_style(th::border())
-                .style(th::panel_bg()),
+    if let Some(d) = detail_item.details.as_ref() {
+        out.push(Line::from(""));
+        if d.width > 0 && d.height > 0 {
+            let mut res = format!("{} × {}", d.width, d.height);
+            if let Some(mhz) = d.fps_millihz.filter(|&m| m > 0) {
+                res.push_str(&format!(
+                    " · {}",
+                    crate::model::format_fps_int(f64::from(mhz) / 1000.0)
+                ));
+            }
+            out.push(kv_w("分辨率", &res, cols, 6));
+        }
+        let mut enc_parts: Vec<String> = Vec::new();
+        if let Some(codec) = d.codec.as_deref().filter(|s| !s.is_empty()) {
+            enc_parts.push(codec.to_string());
+        }
+        if let Some(pix) = d.pix_fmt.as_deref().filter(|s| !s.is_empty()) {
+            enc_parts.push(pix.to_string());
+        }
+        if let Some(ms) = d.duration_ms.filter(|&v| v > 0) {
+            enc_parts.push(format!("{}s", ms / 1000));
+        }
+        if !enc_parts.is_empty() {
+            out.push(kv_w("编码", &enc_parts.join(" · "), cols, 6));
+        }
+    }
+    out.push(Line::from(""));
+    out.push(Line::from(Span::styled("路径", th::muted())));
+    for l in wrap_display(&item.path, cols.max(8)) {
+        out.push(Line::from(l));
+    }
+    if st.detail.as_ref().is_none_or(|d| d.id != item.id)
+        && let Some(err) = &st.detail_error
+    {
+        out.push(Line::from(""));
+        out.push(Line::from(Span::styled(
+            format!("元数据获取失败：{err}"),
+            th::error(),
+        )));
+    }
+    out
+}
+
+/// 当前正在播放的壁纸 + 目标输出与实时适配控制（供媒体库右侧下卡使用）。
+pub fn now_playing_transform_lines(st: &AppState, cols: usize) -> Vec<Line<'static>> {
+    let mut out = Vec::new();
+    let playing = st
+        .current_media()
+        .map(|p| crate::model::split_media_path(&p).0.to_string())
+        .unwrap_or_else(|| "（暂无播放）".to_string());
+    let (badge, bstyle) = if !st.connection.is_online() {
+        ("✖", th::error_bold())
+    } else if st.active_pause_reason().is_some() {
+        ("⏸", th::warn_bold())
+    } else if st.current_media().is_some() {
+        ("▶", th::ok_bold())
+    } else {
+        ("■", th::muted())
+    };
+    let name_max = cols.saturating_sub(3).max(8);
+    out.push(Line::from(vec![
+        Span::styled(format!(" {badge} "), bstyle),
+        Span::styled(
+            truncate_display(&playing, name_max.saturating_sub(1)),
+            Style::default().add_modifier(Modifier::BOLD),
         ),
+    ]));
+    let out_name = st.selected_output.as_deref().unwrap_or("(未选)");
+    let ui_label = st.ui_status().label();
+    out.push(kv_w("输出", &format!("{out_name} · {ui_label}"), cols, 6));
+    out.push(kv_w("目标", &st.apply_target.label(), cols, 6));
+    let mut fit_summary = format!(
+        "{} · {:.2}×",
+        crate::model::fit_label(&st.transform.fit),
+        st.transform.zoom,
+    );
+    if st.transform.rotation != 0 {
+        fit_summary.push_str(&format!(" · {}°", st.transform.rotation));
+    }
+    out.push(kv_w("适配", &fit_summary, cols, 6));
+    let mut bright_spans = vec![Span::styled(" 亮度    ", th::muted())];
+    bright_spans.extend(th::bar_spans(
+        st.transform.brightness,
+        cols.saturating_sub(17).clamp(6, 14),
+        th::accent(),
+    ));
+    bright_spans.push(Span::styled(
+        format!(" {}%", st.transform.brightness_percent()),
+        th::text(),
+    ));
+    out.push(Line::from(bright_spans));
+    out
+}
+
+/// 选中项完整详情（属性 + 适配摘要合并版，供紧凑高度及详情页降级使用）。
+pub fn media_detail_lines(st: &AppState, cols: usize) -> Vec<Line<'static>> {
+    let mut out = media_info_lines(st, cols);
+    if st.selected_media().is_none() {
+        return out;
+    }
+    out.push(Line::from(""));
+    out.push(kv_w("目标", &st.apply_target.label(), cols, 6));
+    let mut bright_spans = vec![Span::styled(" 亮度    ", th::muted())];
+    bright_spans.extend(th::bar_spans(
+        st.transform.brightness,
+        cols.saturating_sub(17).clamp(6, 12),
+        th::accent(),
+    ));
+    bright_spans.push(Span::styled(
+        format!(" {}%", st.transform.brightness_percent()),
+        th::text(),
+    ));
+    out.push(Line::from(bright_spans));
+    let mut fit_summary = format!(
+        "{} · {:.2}×",
+        crate::model::fit_label(&st.transform.fit),
+        st.transform.zoom,
+    );
+    if st.transform.rotation != 0 {
+        fit_summary.push_str(&format!(" · {}°", st.transform.rotation));
+    }
+    out.push(kv_w("适配", &fit_summary, cols, 6));
+    out
+}
+
+/// 渲染媒体详情卡片（支持聚焦边框）。
+pub fn render_media_detail(f: &mut Frame, area: Rect, st: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let cols = section_inner_cols(area);
+    let lines = media_detail_lines(st, cols);
+    section_focused(f, area, "媒体详情", None, st.focus == Focus::Detail, lines);
+}
+
+/// 输出详情（Outputs 页右栏：分栏胶囊 + 亮度仪表条 + 聚焦边框）。
+pub fn render_output_detail(f: &mut Frame, area: Rect, st: &AppState) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let cols = section_inner_cols(area);
+    let mut lines: Vec<Line<'static>> = Vec::new();
+    match st.selected_output.clone() {
+        None => lines.push(Line::from(Span::styled(
+            " （未选输出；按 3 到显示器页用 ↑↓ 选择）",
+            th::muted(),
+        ))),
+        Some(name) => {
+            let out = st.outputs.outputs.iter().find(|o| o.name == name);
+            let ch = st.status.channels.iter().find(|c| c.output == name);
+            match out {
+                Some(o) => {
+                    let (conn_badge, conn_style) = if o.connected {
+                        (" ● 已连接 ", th::chip_live())
+                    } else {
+                        (" ○ 已断开 ", th::muted())
+                    };
+                    let mut head = vec![
+                        Span::raw(" "),
+                        Span::styled(name.clone(), th::accent_bold()),
+                        Span::raw("  "),
+                        Span::styled(conn_badge, conn_style),
+                    ];
+                    if ch.is_some_and(|c| c.pinned) {
+                        head.push(Span::raw(" "));
+                        head.push(Span::styled(" 📌 只放这一项 ", th::chip_warn()));
+                    }
+                    lines.push(Line::from(head));
+                    lines.push(kv_w(
+                        "模式",
+                        &format!(
+                            "{} · {} 个可用模式",
+                            o.mode.as_deref().unwrap_or("-"),
+                            o.mode_count
+                        ),
+                        cols,
+                        8,
+                    ));
+                    if let Some((w, h, hz)) = parse_mode(o.mode.as_deref()) {
+                        lines.push(kv_w("分辨率", &format!("{w}x{h} @ {hz} Hz"), cols, 8));
+                    }
+                    if let Some(c) = ch {
+                        lines.push(kv_w(
+                            "解码器",
+                            &format!("{} · {}", c.state, c.decoder),
+                            cols,
+                            8,
+                        ));
+                    }
+                }
+                None => lines.push(Line::from(Span::styled(
+                    format!(" {name}（daemon 已不再报告该输出）"),
+                    th::warn(),
+                ))),
+            }
+            lines.push(Line::from(""));
+            lines.push(Line::from(Span::styled(" 实时适配", th::muted())));
+            let mut fit_spans = vec![Span::styled("  fit     ", th::muted())];
+            for mode in FIT_MODES {
+                let active = st.transform.fit == mode;
+                fit_spans.push(Span::styled(
+                    format!(" {mode} "),
+                    if active {
+                        th::chip_tab_active()
+                    } else {
+                        th::chip_tab_inactive()
+                    },
+                ));
+                fit_spans.push(Span::raw(" "));
+            }
+            lines.push(Line::from(fit_spans));
+            lines.push(Line::from(vec![
+                Span::styled("  适配    ", th::muted()),
+                Span::styled(
+                    format!(
+                        "{} · zoom {:.2}× · offset ({:.0}, {:.0})",
+                        crate::model::fit_label(&st.transform.fit),
+                        st.transform.zoom,
+                        st.transform.offset_x,
+                        st.transform.offset_y
+                    ),
+                    th::text(),
+                ),
+            ]));
+            let mut rot_spans = vec![Span::styled("  旋转    ", th::muted())];
+            for deg in [0u32, 90, 180, 270] {
+                let active = st.transform.rotation == deg;
+                rot_spans.push(Span::styled(
+                    format!(" {deg}° "),
+                    if active {
+                        th::chip_tab_active()
+                    } else {
+                        th::chip_tab_inactive()
+                    },
+                ));
+                rot_spans.push(Span::raw(" "));
+            }
+            rot_spans.push(Span::styled("(X)", th::muted()));
+            lines.push(Line::from(rot_spans));
+
+            let mut bright_spans = vec![Span::styled("  亮度    ", th::muted())];
+            bright_spans.extend(th::bar_spans(st.transform.brightness, 10, th::accent()));
+            bright_spans.push(Span::styled(
+                format!(" {}% (b/B)", st.transform.brightness_percent()),
+                th::text(),
+            ));
+            lines.push(Line::from(bright_spans));
+            if st.dirty {
+                lines.push(Line::from(Span::styled(
+                    "  * 有未保存改动（S 才会写入配置）",
+                    th::warn_bold(),
+                )));
+            }
+        }
+    }
+    section_focused(
+        f,
         area,
+        "输出与实时适配",
+        None,
+        st.focus == Focus::Detail,
+        lines,
     );
 }
 
@@ -530,14 +796,15 @@ mod tests {
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("待取"), "{text}");
+        assert!(!text.contains("完整元数据"), "{text}");
+        assert!(!text.contains("待取"), "{text}");
         st.detail = Some(st.media.items[0].clone());
         let text: String = media_detail_lines(&st, 60)
             .iter()
             .map(|l| l.to_string())
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(text.contains("完整元数据"), "{text}");
+        assert!(!text.contains("完整元数据"), "{text}");
         st.detail = None;
         st.detail_error = Some("NOT_FOUND: x".into());
         let text: String = media_detail_lines(&st, 60)
@@ -546,6 +813,25 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(text.contains("获取失败"), "{text}");
+    }
+
+    #[test]
+    fn selected_row_right_aligns_suffix() {
+        let mut st = state(3, "sample");
+        st.media_cursor = 0;
+        let lines = media_lines_with_options(&st, 10, 60, false, false);
+        let row0 = lines[0].to_string();
+        let row1 = lines[1].to_string();
+        assert_eq!(display_width(&row0), 60, "选中行应整行对齐 60 列：{row0:?}");
+        assert!(row0.ends_with("图片 · 1.0 MiB"), "{row0:?}");
+        assert!(row1.ends_with("图片 · 1.0 MiB"), "{row1:?}");
+        assert_eq!(
+            row0.find("图片 · 1.0 MiB")
+                .map(|b| display_width(&row0[..b])),
+            row1.find("图片 · 1.0 MiB")
+                .map(|b| display_width(&row1[..b])),
+            "选中行与未选中行的右侧标签应垂直对齐：\n{row0}\n{row1}"
+        );
     }
 
     #[test]

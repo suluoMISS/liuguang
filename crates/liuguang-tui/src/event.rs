@@ -4,10 +4,11 @@
 //! `Apply`/`Save` 区分、受理/完成分离等都能直接单测。
 
 use crate::model::{
-    AppState, ApplyPhase, ApplyTarget, CommitKind, Focus, Modal, NotificationKind, Page,
-    PendingState, SubPage, TextTarget, TransitionDraft,
+    AppState, ApplyPhase, ApplyTarget, CommitKind, Focus, MediaFilter, Modal, NotificationKind,
+    Page, PendingState, SubPage, TextTarget, TransitionDraft,
 };
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use liuguang_ipc::protocol::CompatState;
 
 /// 编辑操作（Unicode 安全：以 `char` 为单位）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -90,12 +91,34 @@ pub enum Action {
     PlaylistAddToCurrent,
     /// 播放列表：`Enter` 播放光标处条目（编辑态）或列表第一条（非编辑态）。
     PlaylistPlayEntry,
-    /// 静态壁纸页：`a` 把媒体库选中的**图片**设为静态壁纸。
-    StaticSet,
-    /// 静态壁纸页：`c` 清除静态壁纸并恢复播放列表。
-    StaticClear,
-    /// 转场页：试应用当前草稿（**只改运行时**；未实现的效果拒绝下发）。
+    /// 播放列表：`D` 删除当前选中的播放列表（需弹窗确认）。
+    PlaylistDelete,
+    /// 播放列表编辑态：`c` 清空所有条目。
+    PlaylistClearEntries,
+    /// 设置页/转场：试应用当前草稿（**只改运行时**；未实现的效果拒绝下发）。
     ApplyTransition,
+    /// 设置页：调整 HDR 母版峰值亮度 ±100 nits（**立即下发运行时**）。
+    AdjustHdrPeak(i32),
+    /// 重载配置。
+    ReloadConfig,
+    /// 鼠标点中媒体库指定行（若已选中则等价双击/再点即应用）。
+    SelectMediaRow(usize),
+    /// 鼠标点中播放列表指定行。
+    SelectPlaylistRow(usize),
+    /// 鼠标点中显示器指定行。
+    SelectOutputRow(usize),
+    /// 直接切换到指定筛选条件（鼠标点筛选胶囊）。
+    SetFilter(MediaFilter),
+    /// 收藏 / 取消收藏当前选中媒体。
+    ToggleFavorite,
+    /// 只放这一项（Pin）/ 取消锁定。
+    TogglePin,
+    /// 手动准备（后台转码）当前需要转换的媒体。
+    PrepareSelected,
+    /// 回到上一张应用过的壁纸（历史栈 `←` / `Backspace`）。
+    PrevWallpaper,
+    /// 显示器页：把当前壁纸（或媒体库选中项）应用到高亮输出。
+    ApplyOutputCurrent,
     /// 重扫来源（当前高亮来源；`None` = 全部）。
     Rescan,
     /// 切换筛选。
@@ -191,13 +214,35 @@ pub enum Effect {
     LoadMetrics,
     /// 触发一次后台扫描。
     ScanSource(Option<String>),
+    /// 重扫整个媒体库（清理已删除文件，后台执行）。
+    RescanLibrary,
     /// 设为壁纸（**服务器绝对路径**；`outputs` 为空 = 默认输出）。
     SetWallpaper {
         /// 路径。
         path: String,
         /// 目标输出列表（显式；空 = 默认）。
         outputs: Vec<Option<String>>,
+        /// 是否开启「只放这一项」（不跟随轮换）。
+        pin: bool,
+        /// 是否记录进应用历史栈（历史回退时不重压自己）。
+        record_history: bool,
     },
+    /// 切换「只放这一项」（`set_pinned`）。
+    SetPinned {
+        /// `true` = 锁定当前这一项，`false` = 恢复轮换。
+        pinned: bool,
+        /// 目标输出（`None` = 默认输出）。
+        output: Option<String>,
+    },
+    /// 准备（后台转码）需要转换的素材（`force = false` 为幂等查询/入队）。
+    PrepareMedia {
+        /// 媒体路径/id。
+        path: String,
+        /// 是否强制重转。
+        force: bool,
+    },
+    /// 收藏 / 取消收藏。
+    ToggleFavorite(String),
     /// 下一张。
     NextMedia(Option<String>),
     /// 暂停。
@@ -229,18 +274,13 @@ pub enum Effect {
         /// 成功后的反馈来路。
         kind: PatchKind,
     },
-    /// 设为静态壁纸（**真实 IPC**：`set_static_wallpaper`）。
-    ///
-    /// daemon 若尚未实现该方法会回 `UNSUPPORTED_METHOD` ⇒ 由 `app.rs` 转成
-    /// **可操作提示**（绝不当成成功）。
-    SetStaticWallpaper {
-        /// 服务器绝对路径（已通过 [`crate::model::AppState::static_set_guard`] 校验）。
-        path: String,
+    /// 删除播放列表定义（不删磁盘文件）。
+    DeletePlaylist(String),
+    /// 立即应用输出变换与亮度（运行时无闪烁推流）。
+    ApplyTransform {
+        /// 目标输出集合（`None` = 主输出）。
+        outputs: Vec<Option<String>>,
     },
-    /// 清除静态壁纸并恢复播放（**真实 IPC**：`clear_static_wallpaper`）。
-    ClearStaticWallpaper,
-    /// 立即应用输出变换（运行时）。
-    ApplyTransform(String),
     /// 持久保存配置。
     SaveConfig,
     /// 新增来源（daemon 校验路径在允许根内）。
@@ -361,28 +401,27 @@ pub fn action_for(state: &AppState, key: KeyEvent) -> Option<Action> {
         };
     }
 
-    // 2.4) t24：转场页 `A` = **试应用转场**（只改运行时；未实现的效果不下发）。
-    if state.page == Page::Effects && !ctrl && key.code == KeyCode::Char('A') {
-        return Some(Action::ApplyTransition);
-    }
-    // 2.5) 静态/播放列表页键。
-    // 2.45) 系统页：HDR/转码选项（只改运行时，落盘仍靠 `S`）。
-    if state.page == Page::System && !ctrl {
+    // 2.4) 设置页键（媒体来源 + 转场 + 解码/HDR + 重载）。
+    if state.page == Page::Settings && !ctrl {
         match key.code {
+            KeyCode::Char('A') => return Some(Action::ApplyTransition),
             KeyCode::Char('t') => return Some(Action::CycleTonemap),
             KeyCode::Char('e') => return Some(Action::CycleEncoder),
+            KeyCode::Char('(') => return Some(Action::AdjustHdrPeak(-100)),
+            KeyCode::Char(')') => return Some(Action::AdjustHdrPeak(100)),
+            KeyCode::Char('a') => return Some(Action::SourceAdd),
+            KeyCode::Char('d') => return Some(Action::SourceRemove),
+            KeyCode::Char('r') => return Some(Action::SourceToggleRecursive),
+            KeyCode::Char('k') => return Some(Action::SourceCycleKind),
+            KeyCode::Char('L') => return Some(Action::ReloadConfig),
+            KeyCode::Char('E') => return Some(Action::Reconnect),
             _ => {}
         }
     }
-    if state.page == Page::Static && !ctrl {
-        match key.code {
-            KeyCode::Char('a') => return Some(Action::StaticSet),
-            KeyCode::Char('c') => return Some(Action::StaticClear),
-            _ => {}
-        }
-    }
+
+    // 2.5) 播放列表页键。
     if state.page == Page::Playlists && !ctrl {
-        // t67：**主界面核心操作** = 选择 / ←→ 切模式 / a 加入 / Enter 播放
+        // t67：**主界面核心操作** = 选择 / ←→ 切模式 / a 加入 / Enter 播放 / D 删除
         match key.code {
             // ←/→ = 切播放模式（本页不再走"子页切换"；Tab 仍可切焦点）
             KeyCode::Left => return Some(Action::PlaylistMode(false)),
@@ -390,6 +429,7 @@ pub fn action_for(state: &AppState, key: KeyEvent) -> Option<Action> {
             KeyCode::Enter => return Some(Action::PlaylistPlayEntry),
             KeyCode::Char('a') => return Some(Action::PlaylistAddToCurrent),
             KeyCode::Char('N') => return Some(Action::PlaylistRename),
+            KeyCode::Char('D') => return Some(Action::PlaylistDelete),
             // Esc 与 `x` 等价：放弃编辑（不能让编辑态成为"关不掉"的陷阱）
             KeyCode::Esc if state.playlist_edit.is_some() => {
                 return Some(Action::PlaylistDiscard);
@@ -410,6 +450,7 @@ pub fn action_for(state: &AppState, key: KeyEvent) -> Option<Action> {
                 KeyCode::Char('d') => return Some(Action::PlaylistRemoveEntry),
                 KeyCode::Char('k') => return Some(Action::PlaylistEntryMove(-1)),
                 KeyCode::Char('j') => return Some(Action::PlaylistEntryMove(1)),
+                KeyCode::Char('c') => return Some(Action::PlaylistClearEntries),
                 KeyCode::Char('x') => return Some(Action::PlaylistDiscard),
                 _ => {}
             }
@@ -422,9 +463,57 @@ pub fn action_for(state: &AppState, key: KeyEvent) -> Option<Action> {
         }
     }
 
-    // 2.6) t67：媒体库页 `a` = 把选中项加入**当前播放列表**（与播放列表页同一个动作）。
-    if state.page == Page::Library && !ctrl && key.code == KeyCode::Char('a') {
-        return Some(Action::PlaylistAddToCurrent);
+    // 2.6) 媒体库页核心键（Enter/A/W 应用、P 只放这一项、* 收藏、p 准备转码、←→ 历史/下一张）。
+    if state.page == Page::Library && !ctrl {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('A') | KeyCode::Char('W') | KeyCode::Char('w') => {
+                return Some(Action::ApplyWallpaper);
+            }
+            KeyCode::Char('a') => return Some(Action::PlaylistAddToCurrent),
+            KeyCode::Char('P') => return Some(Action::TogglePin),
+            KeyCode::Char('*') => return Some(Action::ToggleFavorite),
+            KeyCode::Char('p') => {
+                let needs_prep = state
+                    .selected_media()
+                    .and_then(|sel| {
+                        state
+                            .detail
+                            .as_ref()
+                            .filter(|d| d.id == sel.id)
+                            .and(state.detail_compat.as_ref())
+                    })
+                    .is_some_and(|c| c.state == CompatState::NeedsConversion);
+                return Some(if needs_prep {
+                    Action::PrepareSelected
+                } else {
+                    Action::TogglePause
+                });
+            }
+            KeyCode::Left if state.size.0 >= 80 => return Some(Action::PrevWallpaper),
+            KeyCode::Right if state.size.0 >= 80 => return Some(Action::NextMedia),
+            _ => {}
+        }
+    }
+
+    // 2.7) 显示器页核心键（Enter/W 应用当前壁纸到此输出、P 切换只放这一项）。
+    if state.page == Page::Outputs && !ctrl {
+        match key.code {
+            KeyCode::Enter | KeyCode::Char('W') | KeyCode::Char('w') => {
+                return Some(Action::ApplyOutputCurrent);
+            }
+            KeyCode::Char('P') => return Some(Action::TogglePin),
+            _ => {}
+        }
+    }
+
+    // 2.8) 总览页键（R 重载、←/→ 历史回退/下一张）。
+    if state.page == Page::Overview && !ctrl {
+        match key.code {
+            KeyCode::Char('R') => return Some(Action::ReloadConfig),
+            KeyCode::Left if state.size.0 >= 80 => return Some(Action::PrevWallpaper),
+            KeyCode::Right if state.size.0 >= 80 => return Some(Action::NextMedia),
+            _ => {}
+        }
     }
 
     // 3) 全局与页面键。
@@ -442,13 +531,14 @@ pub fn action_for(state: &AppState, key: KeyEvent) -> Option<Action> {
         KeyCode::PageDown => Some(Action::PageMove(1)),
         KeyCode::Left => Some(Action::SubPageMove(false)),
         KeyCode::Right => Some(Action::SubPageMove(true)),
+        KeyCode::Backspace => Some(Action::PrevWallpaper),
         KeyCode::Enter => Some(Action::Confirm),
         KeyCode::Esc => Some(Action::Cancel),
         KeyCode::Char('?') => Some(Action::Help),
         KeyCode::Char('/') => Some(Action::StartSearch),
         KeyCode::Char('c') if ctrl => Some(Action::Quit),
         KeyCode::Char(c) => match c {
-            '1'..='7' => Page::from_hotkey(c).map(Action::Goto),
+            '1'..='5' => Page::from_hotkey(c).map(Action::Goto),
             'I' => Some(Action::InputPath),
             'S' => Some(match state.page {
                 Page::Library => Action::SourceManage,
@@ -481,7 +571,7 @@ pub fn action_for(state: &AppState, key: KeyEvent) -> Option<Action> {
             ']' => Some(Action::CycleEffect(true)),
             '{' => Some(Action::CycleEasing(false)),
             '}' => Some(Action::CycleEasing(true)),
-            'e' => Some(Action::Reconnect),
+            'e' | 'E' => Some(Action::Reconnect),
             _ => None,
         },
         _ => None,
@@ -521,9 +611,42 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
             Page::Outputs => state.move_outputs_cursor(delta),
             Page::Playlists => state.move_playlists_cursor(delta),
-            Page::Effects => {}
-            _ => {}
+            Page::Settings => state.move_sources_cursor(delta),
+            Page::Overview => {}
         },
+        Action::SelectMediaRow(idx) => {
+            if idx < state.media.items.len() {
+                state.focus = Focus::List;
+                if state.media_cursor == idx {
+                    return apply(state, Action::ApplyWallpaper);
+                }
+                state.media_cursor = idx;
+                if let Some(item) = state.selected_media() {
+                    effects.push(Effect::LoadDetail(item.id.clone()));
+                }
+            }
+        }
+        Action::SelectPlaylistRow(idx) => {
+            if idx < state.playlists.len() {
+                state.focus = Focus::List;
+                state.playlists_cursor = idx;
+            }
+        }
+        Action::SelectOutputRow(idx) => {
+            if idx < state.outputs.outputs.len() {
+                state.focus = Focus::List;
+                state.outputs_cursor = idx;
+                state.selected_output = Some(state.outputs.outputs[idx].name.clone());
+            }
+        }
+        Action::SetFilter(filter) => {
+            if state.filter != filter {
+                state.filter = filter;
+                state.media.page = 0;
+                state.media_cursor = 0;
+                effects.push(Effect::LoadMedia);
+            }
+        }
         Action::PageMove(delta) => {
             if state.page == Page::Library {
                 let next = (state.media.page as i32 + delta).max(0) as usize;
@@ -563,6 +686,8 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
                     effects.push(Effect::SetWallpaper {
                         path: trimmed,
                         outputs,
+                        pin: false,
+                        record_history: true,
                     });
                 }
             }
@@ -618,6 +743,9 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
                 if action == "source_save" {
                     state.begin_op("save", "保存配置（含来源改动）");
                     effects.push(Effect::SaveConfig);
+                } else if let Some(playlist_id) = action.strip_prefix("playlist_delete:") {
+                    state.begin_op("delete_playlist", "删除播放列表");
+                    effects.push(Effect::DeletePlaylist(playlist_id.to_string()));
                 }
             }
             Some(_) => state.close_modal(),
@@ -664,7 +792,7 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
                     purpose: "设为壁纸（服务器绝对路径）".to_string(),
                 });
             } else {
-                state.notify(NotificationKind::Info, "路径输入在 `媒体库` 页（按 `2`）");
+                state.notify(NotificationKind::Info, "路径输入在 `媒体库` 页（按 `1`）");
             }
         }
         Action::SourceManage => {
@@ -673,13 +801,22 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
             }
         }
         Action::Rescan => {
-            let source_id = state
-                .sources
-                .sources
-                .get(state.sources_cursor)
-                .map(|s| s.id.clone());
-            state.scan = crate::model::ScanState::Requested { scan_id: 0 };
-            effects.push(Effect::ScanSource(source_id));
+            if state.page == Page::Settings || state.modal == Some(Modal::SourceManage) {
+                let source_id = state
+                    .sources
+                    .sources
+                    .get(state.sources_cursor)
+                    .map(|s| s.id.clone());
+                state.scan = crate::model::ScanState::Requested { scan_id: 0 };
+                effects.push(Effect::ScanSource(source_id));
+            } else {
+                state.scan = crate::model::ScanState::Requested { scan_id: 0 };
+                effects.push(Effect::RescanLibrary);
+            }
+        }
+        Action::ReloadConfig => {
+            state.begin_op("reload", "重载配置");
+            effects.push(Effect::Reload);
         }
         Action::FilterCycle => {
             state.filter = state.filter.next();
@@ -808,12 +945,6 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
                 }
             }
         }
-        Action::StaticSet => match state.static_set_guard() {
-            Ok(path) => effects.push(Effect::SetStaticWallpaper { path }),
-            // 拒绝理由必须**可操作**（去媒体库选图片 / 等扫描），且不下发任何东西
-            Err(msg) => state.notify(NotificationKind::Warn, msg),
-        },
-        Action::StaticClear => effects.push(Effect::ClearStaticWallpaper),
         Action::PlaylistPlayEntry => {
             let entry = if let Some(e) = state.playlist_edit.as_ref() {
                 e.entries.get(e.cursor).cloned()
@@ -833,13 +964,46 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
                             crate::ui::widgets::text::truncate_display(&path, 48)
                         ),
                     );
-                    effects.push(Effect::SetWallpaper { path, outputs });
+                    effects.push(Effect::SetWallpaper {
+                        path,
+                        outputs,
+                        pin: false,
+                        record_history: true,
+                    });
                 }
                 None => state.notify(
                     NotificationKind::Warn,
                     "这个播放列表还没有条目：到【媒体库】页选中一项后按 `a` 加入",
                 ),
             }
+        }
+        Action::PlaylistDelete => match state.playlists.get(state.playlists_cursor) {
+            Some(p) => {
+                let id = p.id.clone();
+                let name = p.name.clone();
+                state.open_modal(Modal::Confirm {
+                    question: format!(
+                        "确定删除播放列表「{name}」？（只删播放列表定义，媒体文件不会被删除）"
+                    ),
+                    action: format!("playlist_delete:{id}"),
+                });
+            }
+            None => state.notify(NotificationKind::Warn, "没有可删除的播放列表"),
+        },
+        Action::PlaylistClearEntries => {
+            state.playlist_clear_entries();
+            state.notify(
+                NotificationKind::Info,
+                "已清空编辑缓冲条目（按 `A` 应用 / `Esc` 放弃）",
+            );
+        }
+        Action::AdjustHdrPeak(delta) => {
+            state.adjust_hdr_peak_nits(delta);
+            effects.push(Effect::SetMediaOptions {
+                hdr_tonemap: None,
+                hdr_peak_nits: Some(state.hdr_peak_nits),
+                transcode_encoder: None,
+            });
         }
         Action::Apply => {
             // t24：正在编辑播放列表时，`A` 下发 `update_playlist`（只改运行时）。
@@ -851,14 +1015,16 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
             let Some(name) = state.selected_output.clone() else {
                 state.notify(
                     NotificationKind::Warn,
-                    "先选目标输出（显示器页按 `4` / `↑↓`）",
+                    "先选目标输出（显示器页按 `3` / `↑↓`）",
                 );
                 return effects;
             };
             state.transform.output = name.clone();
             state.begin_op("apply", format!("应用变换到 {name}"));
             state.dirty = true;
-            effects.push(Effect::ApplyTransform(name));
+            effects.push(Effect::ApplyTransform {
+                outputs: vec![Some(name)],
+            });
         }
         Action::Save => {
             state.begin_op("save", "保存配置");
@@ -871,16 +1037,133 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
                 .or_else(|| state.detail.as_ref().map(|d| d.id.clone()));
             match path {
                 Some(path) => {
+                    if let Some(compat) = state
+                        .detail_compat
+                        .as_ref()
+                        .filter(|_| state.detail.as_ref().is_some_and(|d| d.id == path))
+                        && compat.state == CompatState::Unsupported
+                    {
+                        let reason = compat
+                            .reason
+                            .as_deref()
+                            .unwrap_or("当前设备不支持该素材格式");
+                        state.push_error(format!("不能应用：{reason}"));
+                        return effects;
+                    }
                     if state.outputs.outputs.is_empty() {
                         state.notify(NotificationKind::Warn, "未检测到显示器：无法应用");
                     } else {
                         let outputs = targets(state).into_iter().collect::<Vec<_>>();
-                        effects.push(Effect::SetWallpaper { path, outputs });
+                        effects.push(Effect::SetWallpaper {
+                            path,
+                            outputs,
+                            pin: false,
+                            record_history: true,
+                        });
                     }
                 }
                 None => state.notify(NotificationKind::Warn, "没有选中的媒体"),
             }
         }
+        Action::ApplyOutputCurrent => {
+            let Some(out_name) = state.selected_output.clone() else {
+                state.notify(NotificationKind::Warn, "先选目标输出（↑↓ 选择）");
+                return effects;
+            };
+            let path = state
+                .current_media()
+                .or_else(|| state.selected_media().map(|m| m.id.clone()));
+            match path {
+                Some(path) => {
+                    effects.push(Effect::SetWallpaper {
+                        path,
+                        outputs: vec![Some(out_name)],
+                        pin: false,
+                        record_history: true,
+                    });
+                }
+                None => state.notify(NotificationKind::Warn, "当前没有正在播放或选中的壁纸"),
+            }
+        }
+        Action::TogglePin => {
+            let target_out = match state.page {
+                Page::Outputs => state.selected_output.clone(),
+                _ => match &state.apply_target {
+                    ApplyTarget::Output(o) => Some(o.clone()),
+                    ApplyTarget::Default | ApplyTarget::AllOutputs => state.selected_output.clone(),
+                },
+            };
+            if state.page == Page::Library
+                && let Some(sel) = state.selected_media().map(|m| m.id.clone())
+                && !state.current_media().is_some_and(|cur| cur == sel)
+            {
+                if state.outputs.outputs.is_empty() {
+                    state.notify(NotificationKind::Warn, "未检测到显示器：无法应用");
+                } else {
+                    effects.push(Effect::SetWallpaper {
+                        path: sel,
+                        outputs: targets(state),
+                        pin: true,
+                        record_history: true,
+                    });
+                }
+            } else {
+                let currently_pinned = state.is_output_pinned(target_out.as_deref());
+                effects.push(Effect::SetPinned {
+                    pinned: !currently_pinned,
+                    output: target_out,
+                });
+            }
+        }
+        Action::ToggleFavorite => {
+            let path = state
+                .selected_media()
+                .map(|m| m.id.clone())
+                .or_else(|| state.detail.as_ref().map(|d| d.id.clone()));
+            match path {
+                Some(id) => effects.push(Effect::ToggleFavorite(id)),
+                None => state.notify(NotificationKind::Warn, "没有选中的媒体"),
+            }
+        }
+        Action::PrepareSelected => {
+            let path = state
+                .selected_media()
+                .map(|m| m.id.clone())
+                .or_else(|| state.detail.as_ref().map(|d| d.id.clone()));
+            match path {
+                Some(path) => {
+                    state.notify(
+                        NotificationKind::Info,
+                        "已开始准备（后台转码为兼容格式，源文件不改）",
+                    );
+                    effects.push(Effect::PrepareMedia { path, force: false });
+                }
+                None => state.notify(NotificationKind::Warn, "没有选中的媒体"),
+            }
+        }
+        Action::PrevWallpaper => match state.pop_history() {
+            Some(prev) => {
+                if state.outputs.outputs.is_empty() {
+                    state.notify(NotificationKind::Warn, "未检测到显示器：无法回退");
+                } else {
+                    let outputs = targets(state);
+                    state.notify(
+                        NotificationKind::Info,
+                        format!(
+                            "已回到上一张壁纸：{}",
+                            crate::ui::widgets::text::truncate_display(&prev, 40)
+                        ),
+                    );
+                    effects.push(Effect::SetWallpaper {
+                        path: prev,
+                        outputs,
+                        pin: false,
+                        record_history: false,
+                    });
+                }
+            }
+            None => state.notify(NotificationKind::Info, "没有更早的壁纸可回退"),
+        },
         Action::CycleTarget => {
             let names: Vec<String> = state
                 .outputs
@@ -920,42 +1203,59 @@ pub fn apply(state: &mut AppState, action: Action) -> Vec<Effect> {
         Action::CycleFit(forward) => {
             state.transform.cycle_fit(forward);
             state.dirty = true;
+            effects.extend(live_transform_effects(state));
         }
         Action::Zoom(dir) => {
             state
                 .transform
                 .adjust_zoom(if dir >= 0 { 0.1 } else { -0.1 });
             state.dirty = true;
+            effects.extend(live_transform_effects(state));
         }
         Action::Offset(dx, dy) => {
             state.transform.adjust_offset_x(dx as f32 * 10.0);
             state.transform.adjust_offset_y(dy as f32 * 10.0);
             state.dirty = true;
+            effects.extend(live_transform_effects(state));
         }
         Action::CycleRotation => {
             state.transform.cycle_rotation();
             state.dirty = true;
+            effects.extend(live_transform_effects(state));
         }
         Action::Brightness(dir) => {
             state
                 .transform
                 .adjust_brightness(if dir >= 0 { 0.05 } else { -0.05 });
             state.dirty = true;
+            let live = live_transform_effects(state);
             state.notify(
                 NotificationKind::Info,
                 format!(
-                    "亮度草稿：{}%（按 A 立即应用）",
-                    state.transform.brightness_percent()
+                    "实时亮度：{}%{}",
+                    state.transform.brightness_percent(),
+                    if live.is_empty() {
+                        "（无活跃输出，仅更新草稿）"
+                    } else {
+                        "（已实时推送；按 S 才写配置）"
+                    }
                 ),
             );
+            effects.extend(live);
         }
         Action::ResetTransform => {
             state.transform.reset_defaults();
             state.dirty = true;
+            let live = live_transform_effects(state);
             state.notify(
                 NotificationKind::Info,
-                "已重置适配与亮度为默认值（按 A 立即应用）",
+                if live.is_empty() {
+                    "已重置适配与亮度为默认值"
+                } else {
+                    "已重置适配与亮度为默认值并实时推送（按 S 才写配置）"
+                },
             );
+            effects.extend(live);
         }
         Action::NextMedia => {
             let output = state.selected_output.clone();
@@ -1102,6 +1402,19 @@ fn targets(state: &AppState) -> Vec<Option<String>> {
     }
 }
 
+/// 实时适配/亮度更改后立即生成 `ApplyTransform` 副作用（有活跃输出才下发）。
+fn live_transform_effects(state: &AppState) -> Vec<Effect> {
+    if state.outputs.outputs.is_empty() && state.selected_output.is_none() {
+        return Vec::new();
+    }
+    let outputs = if state.page == Page::Outputs {
+        vec![state.selected_output.clone()]
+    } else {
+        targets(state)
+    };
+    vec![Effect::ApplyTransform { outputs }]
+}
+
 /// 只做"形状"检查：**不是**安全边界（白名单/规范化在 daemon）。
 fn next_id(ids: &[&'static str], current: &str) -> String {
     let idx = ids.iter().position(|id| *id == current).unwrap_or(0);
@@ -1143,31 +1456,24 @@ fn apply_search_edit(state: &mut AppState, op: EditOp) {
 pub fn page_help(st: &AppState) -> Vec<(&'static str, &'static str)> {
     let mut out: Vec<(&'static str, &'static str)> = Vec::new();
     match st.page {
-        Page::Dashboard => {
-            out.push(("Space / p", "暂停 / 继续（下发 daemon）"));
-            out.push(("N / n", "下一张"));
-            out.push(("R", "重载配置"));
-            out.push(("W", "应用选中媒体到当前目标输出"));
-        }
         Page::Library => {
-            out.push(("↑↓ / j k", "移动选中（异步取完整元数据）"));
-            out.push(("Enter", "打开详情"));
-            out.push(("/", "搜索（防抖 250ms，服务端过滤）"));
-            out.push(("F", "筛选：全部/图片/视频（下推）"));
-            out.push(("O", "排序：名称/大小/修改时间（下推）"));
-            out.push(("PgUp/PgDn", "翻页（服务端分页，页大小 ≤200）"));
-            out.push(("I", "输入路径（须为服务器绝对路径，daemon 校验）"));
-            out.push((
-                "S",
-                "来源管理（a 新增 / d 删除 / r 递归 / k 类型 / s 保存）",
-            ));
-            out.push((
-                "a",
-                "把选中项加入当前播放列表（未选中/无列表时给可操作提示）",
-            ));
-            out.push(("Y", "复制完整路径（OSC52，失败回退文本弹窗）"));
-            out.push(("W", "应用选中项到当前目标输出"));
+            out.push(("↑↓ / j k", "移动选中（异步取详情与兼容性）"));
+            out.push(("Enter / W", "应用选中媒体到当前目标输出（需要时自动转码）"));
+            out.push(("P", "只放这一项（Pin）/ 取消锁定"));
+            out.push(("*", "收藏 / 取消收藏"));
+            out.push(("p", "准备转码（需转码素材） / 暂停继续"));
+            out.push(("/", "搜索（防抖 250ms）"));
+            out.push(("F", "筛选：全部/图片/视频/1080p+/1440p+/2160p+/4320p+/收藏"));
+            out.push(("O", "排序：名称/大小/修改时间/分辨率/帧率"));
+            out.push(("PgUp/PgDn", "翻页（服务端分页）"));
+            out.push(("← / →", "上一张（历史）/ 下一张（小档切子页）"));
             out.push(("T", "切换应用目标（默认/指定输出/全部显示器）"));
+            out.push((
+                "C/V +/- X b/B 0",
+                "实时适配（fit/缩放/旋转/亮度 ∓5%/重置，即时推送）",
+            ));
+            out.push(("a", "把选中项加入当前播放列表"));
+            out.push(("I / S / Y", "输入路径 / 来源管理 / 复制路径"));
         }
         Page::Playlists => {
             // ---- 核心操作（底栏也会提示）----
@@ -1180,7 +1486,8 @@ pub fn page_help(st: &AppState) -> Vec<(&'static str, &'static str)> {
             out.push(("Enter", "播放（编辑态：光标那条；否则：列表第一条）"));
             out.push(("n", "新建播放列表（运行时）"));
             out.push(("e", "编辑选中（进入编辑态）"));
-            out.push(("d", "（编辑态）移除光标条目"));
+            out.push(("D", "删除当前选中的播放列表（需确认）"));
+            out.push(("d / c", "（编辑态）移除光标条目 / 清空全部条目"));
             out.push(("k / j", "（编辑态）条目上移 / 下移"));
             out.push(("Esc", "（编辑态）放弃编辑：不下发、不落盘"));
             // ---- 高级操作（t67：从主界面移入；仍全部可用）----
@@ -1198,38 +1505,40 @@ pub fn page_help(st: &AppState) -> Vec<(&'static str, &'static str)> {
         }
         Page::Outputs => {
             out.push(("↑↓", "选择输出"));
-            out.push(("C / V", "fit：裁切填充/完整显示/拉伸铺满/居中原始"));
-            out.push(("+ / -", "zoom（daemon 单位）"));
-            out.push(("h / l", "水平偏移 ∓10"));
-            out.push(("K / J", "垂直偏移 ∓10"));
-            out.push(("X", "旋转 90°"));
-            out.push(("b / B", "画面亮度 ∓5%（10%–100%）"));
-            out.push(("0", "重置适配与亮度为默认值"));
-            out.push(("A", "立即应用（只改运行时）"));
-            out.push(("S", "保存配置（落盘）"));
+            out.push(("Enter / W", "应用当前壁纸到此输出"));
+            out.push(("N / n", "此输出下一张"));
+            out.push(("P", "此输出开启/取消「只放这一项」"));
+            out.push((
+                "C / V",
+                "fit：裁切填充/完整显示/拉伸铺满/居中原始（实时生效）",
+            ));
+            out.push(("+ / -", "zoom（实时生效）"));
+            out.push(("h / l / K / J", "水平/垂直偏移 ∓10（实时生效）"));
+            out.push(("X", "旋转 90°（实时生效）"));
+            out.push(("b / B", "画面亮度 ∓5%（10%–100%，实时生效）"));
+            out.push(("0", "重置适配与亮度为默认值（实时生效）"));
+            out.push(("A / S", "再次推流当前输出 / 保存配置（落盘）"));
         }
-        Page::Effects => {
-            out.push(("A", "试用效果（只改运行时；未实现的效果会被拒绝）"));
-            out.push(("[ / ]", "切换效果"));
-            out.push(("{ / }", "切换缓动"));
-            out.push(("< / >", "时长 ±100ms（默认 fade 350ms）"));
-            out.push(("S", "保存配置（落盘）"));
+        Page::Settings => {
+            out.push(("↑↓", "选择媒体来源"));
+            out.push(("a / d / r / k / R", "新增/删除来源 · 递归 · 类型 · 重扫"));
+            out.push(("[ / ]  { / }  < / >", "切换转场效果 · 缓动 · 时长 ±100ms"));
+            out.push(("A", "试用转场效果（只改运行时；未实现效果将被拒绝）"));
+            out.push(("t / ( / ) / e", "HDR 曲线 · 峰值 ±100 nits · 转码编码器"));
+            out.push(("S / L", "保存配置（落盘） / 重载配置"));
         }
-        Page::System => {
-            out.push(("↑↓", "滚动"));
+        Page::Overview => {
+            out.push(("Space / p", "暂停 / 继续（下发 daemon）"));
+            out.push(("Backspace / ←", "回到上一张壁纸（历史回退）"));
+            out.push(("N / n / →", "下一张"));
+            out.push(("R / S", "重载配置 / 保存配置"));
             out.push(("e", "Re-connect（重建 IPC 连接并重订阅）"));
-            out.push(("S", "保存配置（落盘）"));
-            out.push(("R", "重扫来源 / 重载配置"));
-        }
-        Page::Static => {
-            out.push(("a", "把媒体库选中项设为静态壁纸（**只允许图片**）"));
-            out.push(("c", "清除静态壁纸：恢复播放列表（从暂停处继续）"));
         }
     }
     // 全局键（每页都有，放在后面）
-    out.push(("1-7", "切换页面"));
+    out.push(("1-5", "切换页面（媒体库/播放列表/显示器/设置/总览）"));
     out.push(("Tab / Shift+Tab", "焦点：导航/列表/详情/操作"));
-    out.push(("← / →", "小档：切换 列表/详情/操作 子页"));
+    out.push(("Backspace", "历史回退上一张壁纸"));
     out.push(("?", "本帮助页"));
     out.push(("Q / Ctrl+C", "退出 TUI（**不停 daemon**，恢复终端）"));
     out
@@ -1315,6 +1624,7 @@ mod tests {
                 "Space" => out.push(ch(' ')),
                 "Esc" => out.push(key(KeyCode::Esc)),
                 "Enter" => out.push(key(KeyCode::Enter)),
+                "Backspace" => out.push(key(KeyCode::Backspace)),
                 // 任意数字区间（`1-7`；t70 把页数从 6 提到 7）
                 other
                     if other.len() == 3
@@ -1621,7 +1931,7 @@ mod tests {
             action_for(&st, key(KeyCode::Char('S'))).unwrap(),
             Action::SourceManage
         );
-        st.page = Page::System;
+        st.page = Page::Outputs;
         assert_eq!(
             action_for(&st, key(KeyCode::Char('S'))).unwrap(),
             Action::Save
@@ -1632,7 +1942,9 @@ mod tests {
         st.selected_output = Some("DP-1".to_string());
         assert_eq!(
             apply(&mut st, Action::Apply),
-            vec![Effect::ApplyTransform("DP-1".to_string())]
+            vec![Effect::ApplyTransform {
+                outputs: vec![Some("DP-1".to_string())]
+            }]
         );
         assert!(st.dirty);
         assert_eq!(apply(&mut st, Action::Save), vec![Effect::SaveConfig]);
@@ -1665,7 +1977,7 @@ mod tests {
         st.editor.set_text("~/a.png");
         let effects = apply(&mut st, Action::Confirm);
         match &effects[0] {
-            Effect::SetWallpaper { path, outputs } => {
+            Effect::SetWallpaper { path, outputs, .. } => {
                 assert_eq!(path, "~/a.png");
                 assert_eq!(outputs, &vec![None], "默认目标只下发 daemon 默认输出");
             }
@@ -1775,7 +2087,7 @@ mod tests {
     #[test]
     fn rescan_pushes_source_id() {
         let mut st = AppState::new();
-        st.page = Page::Library;
+        st.page = Page::Settings;
         st.sources.sources = vec![liuguang_ipc::protocol::MediaSource {
             id: "src-9".into(),
             name: "x".into(),
