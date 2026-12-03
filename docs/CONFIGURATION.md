@@ -55,7 +55,8 @@ liuguang check-config ~/.config/liuguang/config.toml
 | `max_cache_mb` | `128` | 预加载解码缓存预算上限（MiB） |
 | `frame_queue_size` | `3` | 视频帧队列深度（1–16） |
 | `pause_when_display_off` | `true` | 熄屏时暂停视频供给并亮屏恢复 |
-| `pause_on_fullscreen` | `true` | 有全屏窗口时自动暂停（需合成器支持 `zwlr_foreign_toplevel_management`） |
+| `pause_on_fullscreen` | `true` | 有全屏窗口时自动暂停（需合成器支持 `zwlr_foreign_toplevel_management`；5s 后切全分辨率快照释放显存，退出零黑屏） |
+| `pause_on_maximized` | `false` | 可选：有非最小化窗口最大化时自动暂停（5s 后切全分辨率快照释放显存，退出零黑屏） |
 | `reduce_load_on_cpu_pressure` | `true` | 高 CPU 压力（PSI / loadavg）时降频减载并暂停预读 |
 | `pause_when_gpu_memory_above` | `85` | 显存占用超过该百分比时自动暂停视频（NVIDIA / AMD sysfs，0 = 关闭） |
 | `resume_when_gpu_memory_below` | `75` | 显存回落至该百分比以下自动恢复（需小于暂停阈值） |

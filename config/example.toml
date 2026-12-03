@@ -50,7 +50,8 @@ preload_next = true             # 生效（2026-10-20）：轮换后预解码"�
 max_cache_mb = 128              # 生效（2026-10-20）：预加载缓存的字节软预算，超出按 LRU 淘汰（非整机内存限制）
 frame_queue_size = 3            # 生效（1..=16；视频帧队列长度）
 pause_when_display_off = true   # 生效（2026-10-20）：读 sysfs 的 dpms/status，熄屏即停拉帧、亮屏恢复（只观测不设置）
-pause_on_fullscreen = true      # 生效（2026-11-21）：有窗口全屏（游戏/播放器）时暂停视频；需合成器支持 zwlr_foreign_toplevel_management（niri/sway 有，GNOME/KDE 无）
+pause_on_fullscreen = true      # 生效（2026-11-21）：有窗口全屏（游戏/播放器）时暂停视频（5s 后以全分辨率快照释放显存、退出零黑屏）；需合成器支持 zwlr_foreign_toplevel_management（niri/sway 有，GNOME/KDE 无）
+pause_on_maximized = false      # 生效（可选）：任意非最小化窗口最大化时暂停视频（5s 后以快照释放显存、退出零黑屏）；默认关闭，适合办公全屏遮挡桌面场景
 reduce_load_on_cpu_pressure = true  # 生效（2026-10-20）：PSI/loadavg 压力档 → 提交频率上限减半 + 暂停预加载
                                   # 未测量：真机省下多少 CPU 尚无实测数据（docs/PROGRESS.md）
 pause_when_gpu_memory_above = 85   # 生效（2026-11-23）：显存占用 >85% 暂停视频供给，给游戏/渲染让路

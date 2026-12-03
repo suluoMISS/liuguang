@@ -557,6 +557,12 @@ pub struct PerformanceConfig {
     /// 笔记本切换到电池供电时是否自动暂停视频供给（默认 true；台式机无电池恒不触发）。
     #[serde(default = "default_true")]
     pub pause_on_battery: bool,
+    /// 有普通窗口处于最大化状态时是否自动暂停视频供给（默认 false；需要 `zwlr_foreign_toplevel_management`）。
+    ///
+    /// **适用场景**：全屏办公/浏览器看网页时直接释放解码管线与显存（5s 后切全分辨率快照保留背景，退出零黑屏）；
+    /// 偏好半透明窗口透出动态壁纸时请保持关闭。
+    #[serde(default)]
+    pub pause_on_maximized: bool,
 }
 
 impl Default for PerformanceConfig {
@@ -574,6 +580,7 @@ impl Default for PerformanceConfig {
             game_processes: Vec::new(),
             game_ignore_processes: Vec::new(),
             pause_on_battery: true,
+            pause_on_maximized: false,
         }
     }
 }
@@ -2183,5 +2190,21 @@ vsync = false
             },
         );
         assert!(cfg2.validate().is_err());
+    }
+
+    #[test]
+    fn pause_on_maximized_defaults_false_and_parses_true() {
+        let def = Config::default();
+        assert!(!def.performance.pause_on_maximized);
+
+        let cfg = Config::from_toml_str(
+            r#"
+[performance]
+pause_on_maximized = true
+"#,
+        )
+        .unwrap();
+        assert!(cfg.performance.pause_on_maximized);
+        assert!(cfg.validate().is_ok());
     }
 }

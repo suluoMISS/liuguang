@@ -76,6 +76,8 @@ SupplementaryGroups=video render
 
 ExecStart=/usr/bin/liuguang --config /etc/liuguang/config.toml --socket /run/liuguang/control.sock --state-file /var/lib/liuguang/state.json
 Environment=MALLOC_ARENA_MAX=2
+Environment=MALLOC_TRIM_THRESHOLD_=131072
+Environment=MALLOC_MMAP_THRESHOLD_=131072
 
 Restart=on-failure
 RestartSec=5

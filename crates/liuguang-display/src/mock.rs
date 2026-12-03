@@ -47,6 +47,8 @@ pub struct MockDisplayBackend {
     /// `RefCell` 观测事件快照），而测试需要**在 Runtime 持有后端之后**再翻转
     /// 这个状态——句柄克隆出去就行了。
     fullscreen: std::sync::Arc<std::sync::Mutex<Option<FullscreenToplevel>>>,
+    /// 模拟"有一个窗口最大化"（`None` = 没有）。
+    maximized: std::sync::Arc<std::sync::Mutex<Option<FullscreenToplevel>>>,
     /// 记录通过 [`DisplayBackend::release_dmabuf_surface`] 请求释放 DMA-BUF 的输出列表。
     released_dmabuf_outputs: Vec<OutputId>,
 }
@@ -111,6 +113,7 @@ impl MockDisplayBackend {
             pools: Vec::new(),
             commits_ok: 0,
             fullscreen: std::sync::Arc::new(std::sync::Mutex::new(None)),
+            maximized: std::sync::Arc::new(std::sync::Mutex::new(None)),
             released_dmabuf_outputs: Vec::new(),
         }
     }
@@ -217,6 +220,18 @@ impl MockDisplayBackend {
     ) -> std::sync::Arc<std::sync::Mutex<Option<FullscreenToplevel>>> {
         std::sync::Arc::clone(&self.fullscreen)
     }
+
+    /// 模拟"屏幕上有一个最大化窗口"（`None` = 没有）。
+    pub fn set_maximized(&mut self, toplevel: Option<FullscreenToplevel>) {
+        if let Ok(mut slot) = self.maximized.lock() {
+            *slot = toplevel;
+        }
+    }
+
+    /// 拿一个可共享的最大化开关句柄：测试可以在 Runtime 建好之后翻转它。
+    pub fn maximized_handle(&self) -> std::sync::Arc<std::sync::Mutex<Option<FullscreenToplevel>>> {
+        std::sync::Arc::clone(&self.maximized)
+    }
 }
 
 impl DisplayBackend for MockDisplayBackend {
@@ -226,6 +241,10 @@ impl DisplayBackend for MockDisplayBackend {
 
     fn fullscreen_toplevel(&self) -> Option<FullscreenToplevel> {
         self.fullscreen.lock().ok().and_then(|slot| slot.clone())
+    }
+
+    fn maximized_toplevel(&self) -> Option<FullscreenToplevel> {
+        self.maximized.lock().ok().and_then(|slot| slot.clone())
     }
 
     fn default_output(&self, wanted: Option<&str>) -> Result<OutputId, DisplayError> {

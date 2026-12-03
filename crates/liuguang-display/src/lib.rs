@@ -467,6 +467,11 @@ pub trait DisplayBackend {
         None
     }
 
+    /// 当前是否有**最大化窗口**正在遮挡桌面（默认 `None` = 不支持或无最大化窗口）。
+    fn maximized_toplevel(&self) -> Option<FullscreenToplevel> {
+        None
+    }
+
     /// 显示侧拒绝 DMA-BUF 的累计次数（真实拒绝 + 注入拒绝）。
     ///
     /// `0` = 该后端不适用/从未拒绝。daemon 用它区分"直通一直在用"与

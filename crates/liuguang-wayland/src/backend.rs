@@ -47,7 +47,7 @@ use super::pool::{PlaceholderBuffer, Pool};
 use super::pressure::{self, Admission, Decision, MAX_FRAMES_IN_FLIGHT};
 use super::state::{
     ActiveSurfaceBuffer, DmabufParamsUdata, FractionalUdata, FrameUdata, LayerUdata, OutputEntry,
-    OutputUdata, SurfaceUdata, WlRef, WlState, should_drop_idle_pool,
+    OutputUdata, SurfaceUdata, ToplevelEntry, WlRef, WlState, should_drop_idle_pool,
 };
 use super::{blit, sys};
 use blit::{DstRect, SrcRect};
@@ -1541,6 +1541,41 @@ fn full_wait_override_from_env() -> Option<Duration> {
     Some(Duration::from_millis(ms))
 }
 
+impl WaylandBackend {
+    /// 排空挂起 Wayland 事件后挑选一个满足 `predicate` 的顶层窗口（优先返回当前激活窗口）。
+    fn pick_toplevel_matching(
+        &self,
+        predicate: impl Fn(&ToplevelEntry) -> bool,
+    ) -> Option<FullscreenToplevel> {
+        if self.ensure_alive().is_err() {
+            return None;
+        }
+        let wl = self.wl.borrow();
+        let mut candidates = wl.toplevels.iter().filter(|(_, entry)| predicate(entry));
+        let chosen = candidates
+            .clone()
+            .find(|(_, entry)| entry.state.activated)
+            .or_else(|| candidates.next());
+        chosen.map(|(id, entry)| {
+            let outputs = wl
+                .toplevel_output_ids
+                .get(id)
+                .map(|oids| {
+                    oids.iter()
+                        .filter_map(|oid| wl.output_name_of(oid.clone()))
+                        .collect::<Vec<_>>()
+                })
+                .filter(|names| !names.is_empty())
+                .unwrap_or_else(|| entry.outputs.clone());
+            FullscreenToplevel {
+                app_id: entry.app_id.clone(),
+                title: entry.title.clone(),
+                outputs,
+            }
+        })
+    }
+}
+
 impl DisplayBackend for WaylandBackend {
     fn outputs(&self) -> Vec<OutputInfo> {
         if self.wl.borrow().exited {
@@ -1755,38 +1790,11 @@ impl DisplayBackend for WaylandBackend {
     /// 最小化 + fullscreen 的组合（窗口切到别的桌面）不该让壁纸停——
     /// 用户看不见它，壁纸却停着，那才是 bug。
     fn fullscreen_toplevel(&self) -> Option<FullscreenToplevel> {
-        if self.ensure_alive().is_err() {
-            return None;
-        }
-        let wl = self.wl.borrow();
-        // 同时有多个全屏窗口时（游戏 + 全屏浏览器），优先报告**当前激活**的那个：
-        // 它是用户正在看的，也是日志/界面里最不该报错的对象。没有激活的就随便取
-        // 一个 —— 对"要不要暂停"这件事两者等价。
-        let mut candidates = wl
-            .toplevels
-            .iter()
-            .filter(|(_, entry)| entry.state.fullscreen && !entry.state.minimized);
-        let chosen = candidates
-            .clone()
-            .find(|(_, entry)| entry.state.activated)
-            .or_else(|| candidates.next());
-        chosen.map(|(id, entry)| {
-            let outputs = wl
-                .toplevel_output_ids
-                .get(id)
-                .map(|oids| {
-                    oids.iter()
-                        .filter_map(|oid| wl.output_name_of(oid.clone()))
-                        .collect::<Vec<_>>()
-                })
-                .filter(|names| !names.is_empty())
-                .unwrap_or_else(|| entry.outputs.clone());
-            FullscreenToplevel {
-                app_id: entry.app_id.clone(),
-                title: entry.title.clone(),
-                outputs,
-            }
-        })
+        self.pick_toplevel_matching(|entry| entry.state.fullscreen && !entry.state.minimized)
+    }
+
+    fn maximized_toplevel(&self) -> Option<FullscreenToplevel> {
+        self.pick_toplevel_matching(|entry| entry.state.maximized && !entry.state.minimized)
     }
 
     fn commit_stats(&self) -> Option<CommitStats> {

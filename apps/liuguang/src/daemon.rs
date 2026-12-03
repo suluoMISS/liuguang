@@ -77,17 +77,18 @@ const PAUSE_UNLOAD_DELAY: Duration = Duration::from_secs(20);
 
 /// 分级计算“暂停多久后卸载视频管线（释放 VRAM/RAM）”：
 /// - 显存压力告警（>85%）：立即卸载（0s）；
-/// - 游戏运行 / 全屏 / 熄屏：5s（兼顾短切出，随后清空显存）；
+/// - 游戏运行 / 全屏 / 最大化 / 熄屏：5s（兼顾短切出，随后以快照清空显存）；
 /// - 用户手动暂停 / 电池省电：保持 20s 宽限。
 fn pause_unload_delay_for(
     gpu_paused: bool,
     game_paused: bool,
     fullscreen_paused: bool,
     screen_paused: bool,
+    maximized_paused: bool,
 ) -> Duration {
     if gpu_paused {
         Duration::ZERO
-    } else if game_paused || fullscreen_paused || screen_paused {
+    } else if game_paused || fullscreen_paused || screen_paused || maximized_paused {
         Duration::from_secs(5)
     } else {
         PAUSE_UNLOAD_DELAY
@@ -112,6 +113,142 @@ fn configure_nvidia_vaapi_memory_limits() {
 
 #[cfg(not(all(feature = "vaapi", target_os = "linux")))]
 fn configure_nvidia_vaapi_memory_limits() {}
+
+/// 从指定 Vulkan ICD 目录收集并过滤驱动 JSON：
+/// 1) 同名文件按目录顺序去重（`/etc/vulkan/icd.d` 优先于 `/usr/share/vulkan/icd.d`）；
+/// 2) 排除软件光栅化器（`lvp` / `lavapipe` / `swiftshader`），避免把 `libLLVM.so` 拖入常驻内存；
+/// 3) 若给定目标 GPU 的 PCI vendor（如 `0x10de` / `0x8086` / `0x1002`）且能匹配到对应硬件 ICD，
+///    则收敛为该厂商 ICD（避免多卡同时加载 `libvulkan_intel.so` 等无关驱动）。
+#[cfg_attr(not(all(feature = "vaapi", target_os = "linux")), allow(dead_code))]
+fn select_vulkan_icd_files(icd_dirs: &[&Path], preferred_vendor: Option<&str>) -> Vec<PathBuf> {
+    let mut seen_names: BTreeSet<String> = BTreeSet::new();
+    let mut hardware_icds: Vec<(PathBuf, String)> = Vec::new();
+    for dir in icd_dirs {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        let mut paths: Vec<PathBuf> = entries
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "json"))
+            .collect();
+        paths.sort();
+        for path in paths {
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !seen_names.insert(file_name.to_owned()) {
+                continue;
+            }
+            let lower_name = file_name.to_ascii_lowercase();
+            let content_lower = std::fs::read_to_string(&path)
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
+            let is_software = ["lvp", "lavapipe", "swiftshader"]
+                .iter()
+                .any(|kw| lower_name.contains(kw) || content_lower.contains(kw));
+            if is_software {
+                continue;
+            }
+            hardware_icds.push((path, format!("{lower_name}\n{content_lower}")));
+        }
+    }
+
+    let keywords: &[&str] = match preferred_vendor.map(str::trim) {
+        Some(v) if v.eq_ignore_ascii_case("0x10de") => &["nvidia"],
+        Some(v) if v.eq_ignore_ascii_case("0x8086") => &["intel"],
+        Some(v) if v.eq_ignore_ascii_case("0x1002") => &["radeon", "amd"],
+        _ => &[],
+    };
+    if !keywords.is_empty() {
+        let matched: Vec<PathBuf> = hardware_icds
+            .iter()
+            .filter(|(_, text)| keywords.iter().any(|kw| text.contains(kw)))
+            .map(|(path, _)| path.clone())
+            .collect();
+        if !matched.is_empty() {
+            return matched;
+        }
+    }
+
+    hardware_icds.into_iter().map(|(path, _)| path).collect()
+}
+
+/// 单线程启动阶段限制 Vulkan Loader 仅加载目标硬件 ICD，避免拖入 `libvulkan_lvp`/`libLLVM` 等无关驱动。
+#[cfg(all(feature = "vaapi", target_os = "linux"))]
+#[allow(unsafe_code)]
+fn configure_vulkan_icd_filter(preferred_node: Option<&Path>) {
+    let has_user_override = ["VK_DRIVER_FILES", "VK_ICD_FILENAMES"].iter().any(|key| {
+        std::env::var(key)
+            .ok()
+            .is_some_and(|val| !val.trim().is_empty())
+    });
+    if has_user_override {
+        return;
+    }
+    let vendor = preferred_node
+        .and_then(|node| node.file_name())
+        .and_then(|name| {
+            let sysfs = PathBuf::from("/sys/class/drm")
+                .join(name)
+                .join("device/vendor");
+            std::fs::read_to_string(sysfs).ok()
+        });
+    let selected = select_vulkan_icd_files(
+        &[
+            Path::new("/etc/vulkan/icd.d"),
+            Path::new("/usr/share/vulkan/icd.d"),
+        ],
+        vendor.as_deref(),
+    );
+    if selected.is_empty() {
+        return;
+    }
+    let joined = selected
+        .iter()
+        .map(|p| p.to_string_lossy().into_owned())
+        .collect::<Vec<_>>()
+        .join(":");
+    // SAFETY: 调用点位于 `daemon::run` 的 `Runtime::new` 与任何后台线程启动之前（严格单线程）。
+    unsafe { std::env::set_var("VK_DRIVER_FILES", &joined) };
+    tracing::info!(
+        vk_driver_files = %joined,
+        vendor = ?vendor.as_deref().map(str::trim),
+        "已过滤 Vulkan ICD 列表（排除软件渲染器与非目标驱动）"
+    );
+}
+
+#[cfg(not(all(feature = "vaapi", target_os = "linux")))]
+fn configure_vulkan_icd_filter(_preferred_node: Option<&Path>) {}
+
+#[cfg(feature = "vaapi")]
+fn configured_vaapi_setting(config: &Config) -> String {
+    std::env::var("LIUGUANG_VIDEO_VAAPI")
+        .ok()
+        .filter(|v| !v.trim().is_empty())
+        .unwrap_or_else(|| config.media.video_vaapi.clone())
+}
+
+#[cfg(feature = "vaapi")]
+fn is_vaapi_setting_disabled(setting: &str) -> bool {
+    matches!(
+        setting.trim().to_ascii_lowercase().as_str(),
+        "off" | "0" | "false" | "no" | "none"
+    )
+}
+
+fn format_decoder_status_label(
+    info_codec: Option<&str>,
+    kind: liuguang_media::video::DecoderKind,
+    element: &str,
+    capture_mode: &str,
+) -> String {
+    if let Some(codec) = info_codec.filter(|c| c.starts_with("vulkan:")) {
+        format!("{codec}({capture_mode})")
+    } else {
+        format!("{}:{element}({capture_mode})", decoder_kind_name(kind))
+    }
+}
 
 /// 闲置多久之后允许回收 VA-API 设备缓存。
 ///
@@ -776,6 +913,7 @@ fn load_playlists_from_config(cfg: &Config) -> (Vec<liuguang_ipc::protocol::Play
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PauseReason {
     Fullscreen,
+    Maximized,
     ScreenOff,
     GameRunning,
     GpuMemory,
@@ -927,6 +1065,12 @@ pub struct Runtime {
     fullscreen_verify_due: Option<Instant>,
     /// 已通过兜底探测确认退出全屏的窗口签名（避免合成器残留状态标志引发 2 秒启停振荡）。
     fullscreen_suppressed: Option<String>,
+    /// 因"有窗口最大化"而被暂停的通道（`performance.pause_on_maximized`）。
+    maximized_paused: BTreeSet<String>,
+    maximized_active: bool,
+    maximized_since: Option<Instant>,
+    maximized_info: Option<liuguang_display::FullscreenToplevel>,
+    maximized_polled: Option<Instant>,
     /// 图片预加载缓存（`performance.preload_next` 决定用不用、
     /// `performance.max_cache_mb` 决定字节预算）。
     preload: liuguang_media::prepared::PreloadCache,
@@ -1177,6 +1321,11 @@ impl Runtime {
             fullscreen_polled: None,
             fullscreen_verify_due: None,
             fullscreen_suppressed: None,
+            maximized_paused: BTreeSet::new(),
+            maximized_active: false,
+            maximized_since: None,
+            maximized_info: None,
+            maximized_polled: None,
             preload,
             pending_preload: None,
             preload_stamps: HashMap::new(),
@@ -1275,15 +1424,8 @@ impl Runtime {
         if self.config.media.hardware_decode == liuguang_core::config::HardwareDecode::Disabled {
             return;
         }
-        let vaapi_setting = std::env::var("LIUGUANG_VIDEO_VAAPI")
-            .ok()
-            .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(|| self.config.media.video_vaapi.clone());
-        if matches!(
-            vaapi_setting.trim().to_ascii_lowercase().as_str(),
-            "off" | "0" | "false" | "no" | "none"
-        ) || !self.backend.supports_dmabuf_scanout()
-        {
+        let vaapi_setting = configured_vaapi_setting(&self.config);
+        if is_vaapi_setting_disabled(&vaapi_setting) || !self.backend.supports_dmabuf_scanout() {
             return;
         }
         if self.pending_video.is_some()
@@ -2412,8 +2554,11 @@ impl Runtime {
         self.poll_power_supply(now);
         // 0.2 全屏暂停（`performance.pause_on_fullscreen`）：游戏/播放器独占全屏时
         //     把正在播的视频停掉（给游戏让出 CPU/GPU），退出后只恢复自己停的。
-        //     采样与滞回都在方法内（500ms 采一次、状态要持续 1s 才生效）。
+        //     采样与滞回都在方法内（500ms 采一次、状态要持续 1s 才生效；全屏激活后 150ms 复查实现极速退出恢复）。
         self.poll_fullscreen(now);
+        // 0.25 窗口最大化暂停（`performance.pause_on_maximized`，默认关闭）：
+        //      可选：任意非最小化窗口最大化时同样让路并 5s 后以全分辨率快照释放显存。
+        self.poll_maximized(now);
         // 0.5 预加载下一张（`performance.preload_next`）：仅在切换窗口临近时按需排期，一个 tick 最多一张。
         let preload_keys: Vec<String> = self.channels.keys().cloned().collect();
         for key in preload_keys {
@@ -2502,6 +2647,10 @@ impl Runtime {
         // 会被 1s 空闲兜底拖住，真机实测事件延迟近 1s）。
         let idle = if self.media.running.is_some() {
             now + SCAN_POLL_INTERVAL
+        } else if (self.fullscreen_active && !self.fullscreen_paused.is_empty())
+            || (self.maximized_active && !self.maximized_paused.is_empty())
+        {
+            now + Self::OCCLUDED_RESUME_POLL
         } else {
             now + IDLE_WAIT
         };
@@ -2516,6 +2665,7 @@ impl Runtime {
         tracing::warn!(output = %key, "显示器断开");
         self.user_paused.remove(&key);
         self.fullscreen_paused.remove(&key);
+        self.maximized_paused.remove(&key);
         self.screen_paused.remove(&key);
         self.game_paused.remove(&key);
         self.gpu_paused.remove(&key);
@@ -2769,6 +2919,12 @@ impl Runtime {
             || (!self.config.performance.pause_on_battery && !self.battery_paused.is_empty())
         {
             let _ = self.resume_channels_for_reason(PauseReason::Battery, now);
+        }
+        if !self.config.performance.pause_on_maximized && !self.maximized_paused.is_empty() {
+            self.maximized_active = false;
+            self.maximized_since = None;
+            self.maximized_info = None;
+            let _ = self.resume_channels_for_reason(PauseReason::Maximized, now);
         }
         let level = if self.shed.is_enabled() {
             self.shed.level()
@@ -3069,10 +3225,17 @@ impl Runtime {
         let game_paused = self.game_paused.contains(key);
         let fullscreen_paused = self.fullscreen_paused.contains(key);
         let screen_paused = self.screen_paused.contains(key);
-        let unload_delay =
-            pause_unload_delay_for(gpu_paused, game_paused, fullscreen_paused, screen_paused);
+        let maximized_paused = self.maximized_paused.contains(key);
+        let unload_delay = pause_unload_delay_for(
+            gpu_paused,
+            game_paused,
+            fullscreen_paused,
+            screen_paused,
+            maximized_paused,
+        );
         let mut unloaded = false;
         let mut pause_snapshot: Option<CpuFrame> = None;
+        let mut snapshot_already_fitted = false;
         let (video_frame, video_next, video_error) = {
             let ch = self.channels.get_mut(key)?;
             if ch.paused {
@@ -3095,7 +3258,13 @@ impl Runtime {
                 let media = unloadable_media.filter(|_| ch.video.is_some())?;
                 let elapsed = now.saturating_duration_since(started);
                 if elapsed >= unload_delay {
-                    if !(gpu_paused || fullscreen_paused || screen_paused) {
+                    // 仅显存 >85% 紧急卸载不做 GPU 回读以免加剧 OOM；其余暂停（含全屏/最大化/熄屏）
+                    // 在销毁解码器前抓取最后一帧快照，退出全屏时壁纸层 0ms 零黑屏衔接。
+                    if !gpu_paused {
+                        snapshot_already_fitted = ch
+                            .video
+                            .as_ref()
+                            .is_some_and(|v| v.handles_render_transform());
                         pause_snapshot = ch.video.as_mut().and_then(|v| v.snapshot_last_frame());
                     }
                     let retired = ch.video.take().map(|mut video| {
@@ -3129,12 +3298,15 @@ impl Runtime {
         };
         if unloaded {
             let output_id = OutputId::new(key);
-            if gpu_paused || fullscreen_paused || screen_paused {
+            if gpu_paused {
                 let _ = self.backend.release_dmabuf_surface(&output_id);
             } else if let Some(snapshot) = pause_snapshot
-                && self.present_pause_snapshot(key, snapshot)
+                && self.present_pause_snapshot(key, snapshot, snapshot_already_fitted)
             {
                 self.backend.reclaim_idle_buffers();
+            } else {
+                // 回读/提交失败时必须兜底释放合成器握持的 DMA-BUF，绝不泄漏显存。
+                let _ = self.backend.release_dmabuf_surface(&output_id);
             }
             #[cfg(feature = "vaapi")]
             if !self.channels.values().any(|ch| ch.video.is_some()) {
@@ -3418,9 +3590,91 @@ impl Runtime {
     /// 提交帧到指定通道输出（帧已适配到模式尺寸，整帧整屏）。
     /// 提交静态帧：`Throttled`（合成器还没回收上一帧）时做一次有界重试。
     ///
-    /// 桌面可见暂停卸载时提交完整分辨率的最后一帧 CPU 快照，替换掉 DMA-BUF 表面以便彻底释放显存，
-    /// 同时保持与视频最后一帧完全一致的画质与构图，不放大缩略图也不让桌面黑屏。
-    fn present_pause_snapshot(&mut self, key: &str, frame: CpuFrame) -> bool {
+    /// 按源裁剪矩形 `src` 将 4bpp（`Xrgb8888` / `Rgba8888`）快照双线性缩放至 `(dst_w, dst_h)`。
+    ///
+    /// 使 4K 暂停快照对齐面板物理像素，消除拉伸变形并把共享内存池减半（如 33 MiB → 16 MiB）。
+    fn crop_downscale_xrgb(
+        frame: &CpuFrame,
+        src: (f64, f64, f64, f64),
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Option<CpuFrame> {
+        use liuguang_core::types::PixelFormat;
+
+        if !matches!(frame.format, PixelFormat::Xrgb8888 | PixelFormat::Rgba8888)
+            || dst_w == 0
+            || dst_h == 0
+            || frame.width == 0
+            || frame.height == 0
+        {
+            return None;
+        }
+        frame.validate().ok()?;
+        let (sx, sy, sw, sh) = src;
+        if sw <= 0.0 || sh <= 0.0 {
+            return None;
+        }
+        let max_x = f64::from(frame.width - 1);
+        let max_y = f64::from(frame.height - 1);
+        let src_stride = frame.stride as usize;
+        let dst_stride = dst_w.checked_mul(4)?;
+        let dst_bytes = (dst_stride as usize).checked_mul(dst_h as usize)?;
+        let mut out = vec![0u8; dst_bytes];
+        let src_data = &frame.data;
+
+        for dy in 0..dst_h {
+            let fy = (sy + ((f64::from(dy) + 0.5) * sh / f64::from(dst_h)) - 0.5).clamp(0.0, max_y);
+            let y0 = fy.floor() as usize;
+            let y1 = (y0 + 1).min(frame.height as usize - 1);
+            let wy = fy - (y0 as f64);
+            let row0 = y0 * src_stride;
+            let row1 = y1 * src_stride;
+            let dst_row = (dy as usize) * (dst_stride as usize);
+
+            for dx in 0..dst_w {
+                let fx =
+                    (sx + ((f64::from(dx) + 0.5) * sw / f64::from(dst_w)) - 0.5).clamp(0.0, max_x);
+                let x0 = fx.floor() as usize;
+                let x1 = (x0 + 1).min(frame.width as usize - 1);
+                let wx = fx - (x0 as f64);
+
+                let i00 = row0 + x0 * 4;
+                let i10 = row0 + x1 * 4;
+                let i01 = row1 + x0 * 4;
+                let i11 = row1 + x1 * 4;
+                let out_idx = dst_row + (dx as usize) * 4;
+
+                let w00 = (1.0 - wx) * (1.0 - wy);
+                let w10 = wx * (1.0 - wy);
+                let w01 = (1.0 - wx) * wy;
+                let w11 = wx * wy;
+                for c in 0..3 {
+                    let v = f64::from(src_data[i00 + c]) * w00
+                        + f64::from(src_data[i10 + c]) * w10
+                        + f64::from(src_data[i01 + c]) * w01
+                        + f64::from(src_data[i11 + c]) * w11;
+                    out[out_idx + c] = v.round().clamp(0.0, 255.0) as u8;
+                }
+                out[out_idx + 3] = if frame.format == PixelFormat::Xrgb8888 {
+                    0
+                } else {
+                    255
+                };
+            }
+        }
+
+        Some(CpuFrame {
+            width: dst_w,
+            height: dst_h,
+            stride: dst_stride,
+            format: frame.format,
+            data: Arc::from(out.into_boxed_slice()),
+        })
+    }
+
+    /// 桌面可见/全屏暂停卸载时提交最后一帧 CPU 快照，替换掉 DMA-BUF 表面以便彻底释放显存，
+    /// 同时保持与视频最后一帧完全一致的画质、亮度与构图，退出暂停/全屏时 0ms 零黑屏衔接。
+    fn present_pause_snapshot(&mut self, key: &str, frame: CpuFrame, already_fitted: bool) -> bool {
         let output = OutputId::new(key);
         let Ok(selection) = ModeSelection::parse(&self.config.display.mode) else {
             return false;
@@ -3431,9 +3685,78 @@ impl Runtime {
         if self.backend.set_mode(output, mode).is_err() {
             return false;
         }
-        let (w, h) = (frame.width, frame.height);
-        let src = (0, 0, u64::from(w) << 16, u64::from(h) << 16);
-        let dst = (0, 0, u64::from(mode.width), u64::from(mode.height));
+        let (frame, src, dst) = if already_fitted {
+            let (w, h) = (frame.width, frame.height);
+            (
+                frame,
+                (0, 0, u64::from(w) << 16, u64::from(h) << 16),
+                (0, 0, u64::from(mode.width), u64::from(mode.height)),
+            )
+        } else {
+            let rt = self.output_render_transform(key);
+            let rotated =
+                liuguang_core::transform::rotate_frame(&frame, rt.rotation).unwrap_or(frame);
+            let adjusted = liuguang_core::transform::scale_brightness(&rotated, rt.brightness)
+                .unwrap_or(rotated);
+            let dims = (adjusted.width, adjusted.height);
+            let fit_params = self.default_fit_params(key);
+            match liuguang_core::fit::fit_visible_rects(
+                dims,
+                (mode.width, mode.height),
+                &fit_params,
+            ) {
+                Ok(r) => {
+                    let full_dst = r.dst_x.round() as i64 == 0
+                        && r.dst_y.round() as i64 == 0
+                        && r.dst_w.round().max(1.0) as u64 == u64::from(mode.width)
+                        && r.dst_h.round().max(1.0) as u64 == u64::from(mode.height);
+                    if full_dst
+                        && (adjusted.width > mode.width || adjusted.height > mode.height)
+                        && let Some(scaled) = Self::crop_downscale_xrgb(
+                            &adjusted,
+                            (r.src_x, r.src_y, r.src_w, r.src_h),
+                            mode.width,
+                            mode.height,
+                        )
+                    {
+                        (
+                            scaled,
+                            (
+                                0,
+                                0,
+                                u64::from(mode.width) << 16,
+                                u64::from(mode.height) << 16,
+                            ),
+                            (0, 0, u64::from(mode.width), u64::from(mode.height)),
+                        )
+                    } else {
+                        (
+                            adjusted,
+                            (
+                                (r.src_x * 65536.0).round().max(0.0) as u64,
+                                (r.src_y * 65536.0).round().max(0.0) as u64,
+                                (r.src_w * 65536.0).round().max(65536.0) as u64,
+                                (r.src_h * 65536.0).round().max(65536.0) as u64,
+                            ),
+                            (
+                                r.dst_x.round() as i64,
+                                r.dst_y.round() as i64,
+                                r.dst_w.round().max(1.0) as u64,
+                                r.dst_h.round().max(1.0) as u64,
+                            ),
+                        )
+                    }
+                }
+                Err(_) => {
+                    let (w, h) = (adjusted.width, adjusted.height);
+                    (
+                        adjusted,
+                        (0, 0, u64::from(w) << 16, u64::from(h) << 16),
+                        (0, 0, u64::from(mode.width), u64::from(mode.height)),
+                    )
+                }
+            }
+        };
         let retry = frame.clone();
         match self.present_frame_fitted(key, DisplayFrame::Cpu(frame), src, dst) {
             Ok(()) => true,
@@ -4090,7 +4413,8 @@ impl Runtime {
         let mut player = liuguang_media::video::VideoPlayer::new(producer, options)
             .map_err(|e| ErrorBody::new(ErrorKind::Internal, e.to_string()))?;
         let kind = player.video_stats().decoder;
-        let decoder = format!("{}:{element}({capture_mode})", decoder_kind_name(kind));
+        let decoder =
+            format_decoder_status_label(info.codec.as_deref(), kind, element, capture_mode);
         if !kind.is_hardware() {
             // 大声告警：这是用户"占用率很高"的核心原因（4K60 软解实测
             // CPU 比硬解高一个数量级，约 2.8 个核跑满、比实时慢 3.8×）。
@@ -4195,16 +4519,21 @@ impl Runtime {
         // GStreamer）都在这里收口，因此把全局环境控制器状态也同步进通道集合。
         let fs_active = self.fullscreen_paused.contains(key)
             || (self.fullscreen_active && self.config.performance.pause_on_fullscreen);
+        let max_active = self.maximized_paused.contains(key)
+            || (self.maximized_active && self.config.performance.pause_on_maximized);
         let screen_off = self.screen_paused.contains(key) || self.screen.is_off();
         let game_active = self.game_paused.contains(key) || self.game.is_engaged();
         let gpu_active = self.gpu_paused.contains(key) || self.gpu.is_engaged();
         let battery_active = self.battery_paused.contains(key) || self.power.is_on_battery();
         let user_active = self.user_paused.contains(key);
         let environment_paused =
-            fs_active || screen_off || game_active || gpu_active || battery_active;
+            fs_active || max_active || screen_off || game_active || gpu_active || battery_active;
         let should_pause = environment_paused || user_active;
         if fs_active {
             self.fullscreen_paused.insert(key.to_string());
+        }
+        if max_active {
+            self.maximized_paused.insert(key.to_string());
         }
         if screen_off {
             self.screen_paused.insert(key.to_string());
@@ -4665,6 +4994,16 @@ impl Runtime {
         // 等下去只会白烧 2 秒兜底计时（2026-11-28 审查 R2）。直接换手，
         // 恢复播放时由 `pause_video_supply`/`resume` 的既有逻辑接手。
         if prepared.should_pause {
+            if self.channels.get(key).is_some_and(|ch| ch.video.is_none()) {
+                drop(prepared);
+                self.park_paused_inflight_build(key, path);
+                tracing::info!(
+                    output = %key,
+                    open_ms,
+                    "后台建管线返回时通道已重新进入暂停：保留现有快照/占位并直接释放解码器（零显存驻留）"
+                );
+                return;
+            }
             self.stop_video(key);
             match self.install_prepared_video(key, path, prepared) {
                 Ok(()) => {
@@ -4872,6 +5211,15 @@ impl Runtime {
         if paused_now && !stalled {
             let key = warm.key.clone();
             let path = warm.path.clone();
+            if self.channels.get(&key).is_some_and(|ch| ch.video.is_none()) {
+                drop(warm);
+                self.park_paused_inflight_build(&key, &path);
+                tracing::info!(
+                    output = %key,
+                    "暖机期间重新进入暂停：保留现有快照/占位并直接释放解码器（零显存驻留）"
+                );
+                return;
+            }
             self.stop_video(&key);
             match self.install_prepared_video(&key, &path, warm.prepared) {
                 Ok(()) => {
@@ -5727,6 +6075,20 @@ impl Runtime {
                     self.channels.values().find_map(|c| c.decode_alert.clone())
                 {
                     Some(alert)
+                } else if !self.fullscreen_paused.is_empty() {
+                    let window = self
+                        .fullscreen_info
+                        .as_ref()
+                        .map(liuguang_display::FullscreenToplevel::describe)
+                        .unwrap_or_else(|| "全屏窗口".to_string());
+                    Some(format!("检测到全屏窗口（{window}），已自动暂停视频供给"))
+                } else if !self.maximized_paused.is_empty() {
+                    let window = self
+                        .maximized_info
+                        .as_ref()
+                        .map(liuguang_display::FullscreenToplevel::describe)
+                        .unwrap_or_else(|| "最大化窗口".to_string());
+                    Some(format!("检测到最大化窗口（{window}），已自动暂停视频供给"))
                 } else if !self.game_paused.is_empty() {
                     let game = self
                         .game
@@ -8362,15 +8724,50 @@ impl Runtime {
         false
     }
 
+    /// 检查指定通道是否仍有尚未挂到 `ch.video` 上的后台构建 / 暖机任务。
+    fn channel_has_inflight_video(&self, key: &str) -> bool {
+        #[cfg(feature = "vaapi")]
+        {
+            self.pending_video.as_ref().is_some_and(|p| p.key == key)
+                || self.pending_warmup.as_ref().is_some_and(|w| w.key == key)
+        }
+        #[cfg(not(feature = "vaapi"))]
+        {
+            let _ = key;
+            false
+        }
+    }
+
+    /// 通道在后台建管线/暖机返回时已经重新处于暂停态且当前无 `ch.video`：
+    /// 不再把重型解码器装进通道空耗显存，直接记录 `paused_video_media` 并触发回收。
+    #[cfg(feature = "vaapi")]
+    fn park_paused_inflight_build(&mut self, key: &str, path: &Path) {
+        if let Some(ch) = self.channels.get_mut(key) {
+            ch.paused = true;
+            ch.paused_since.get_or_insert(Instant::now());
+            ch.scheduler.pause();
+            ch.paused_video_media = Some(path.to_path_buf());
+        }
+        if !self.channels.values().any(|ch| ch.video.is_some()) {
+            liuguang_vaapi::forget_all_devices();
+        }
+        crate::thumb::trim_heap();
+        self.sync_top_level_pause_state();
+        self.resolve_deferred_applied(key, true, None);
+    }
+
     /// 统一的环境暂停来源（用户手动暂停单独记在 `user_paused`）。
     fn pause_channels_for_reason(&mut self, reason: PauseReason) -> Vec<String> {
         let keys: Vec<String> = self
             .channels
             .iter()
             .filter(|(key, ch)| {
-                (ch.video.is_some() || ch.paused_video_media.is_some())
+                (ch.video.is_some()
+                    || ch.paused_video_media.is_some()
+                    || self.channel_has_inflight_video(key.as_str()))
                     && match reason {
                         PauseReason::Fullscreen => !self.fullscreen_paused.contains(key.as_str()),
+                        PauseReason::Maximized => !self.maximized_paused.contains(key.as_str()),
                         PauseReason::ScreenOff => !self.screen_paused.contains(key.as_str()),
                         PauseReason::GameRunning => !self.game_paused.contains(key.as_str()),
                         PauseReason::GpuMemory => !self.gpu_paused.contains(key.as_str()),
@@ -8386,6 +8783,9 @@ impl Runtime {
             match reason {
                 PauseReason::Fullscreen => {
                     self.fullscreen_paused.insert(key.clone());
+                }
+                PauseReason::Maximized => {
+                    self.maximized_paused.insert(key.clone());
                 }
                 PauseReason::ScreenOff => {
                     self.screen_paused.insert(key.clone());
@@ -8409,6 +8809,9 @@ impl Runtime {
     fn resume_channels_for_reason(&mut self, reason: PauseReason, now: Instant) -> Vec<String> {
         let keys: Vec<String> = match reason {
             PauseReason::Fullscreen => std::mem::take(&mut self.fullscreen_paused)
+                .into_iter()
+                .collect(),
+            PauseReason::Maximized => std::mem::take(&mut self.maximized_paused)
                 .into_iter()
                 .collect(),
             PauseReason::ScreenOff => std::mem::take(&mut self.screen_paused)
@@ -8437,6 +8840,7 @@ impl Runtime {
     fn has_any_pause_reason(&self, key: &str) -> bool {
         self.user_paused.contains(key)
             || self.fullscreen_paused.contains(key)
+            || self.maximized_paused.contains(key)
             || self.screen_paused.contains(key)
             || self.game_paused.contains(key)
             || self.gpu_paused.contains(key)
@@ -9183,6 +9587,8 @@ impl Runtime {
     /// 500ms 是"游戏切全屏到壁纸停下"的体感上限与后台开销的折中：
     /// 每次只是读一遍内存里的事件快照（`wl.toplevels`），不额外往返合成器。
     const FULLSCREEN_POLL: Duration = Duration::from_millis(500);
+    /// 全屏/最大化已激活后的退出复查间隔：150ms 粒度轮询，消除退出全屏后最多 1 秒的空闲唤醒延迟。
+    const OCCLUDED_RESUME_POLL: Duration = Duration::from_millis(150);
     /// 滞回窗口：全屏状态要持续这么久才真的暂停/恢复。
     ///
     /// 为什么需要：alt-tab、切换工作区、窗口动画都会让 fullscreen 位短暂跳动；
@@ -9283,8 +9689,13 @@ impl Runtime {
                 return;
             }
         }
+        let poll_interval = if self.fullscreen_active {
+            Self::OCCLUDED_RESUME_POLL
+        } else {
+            Self::FULLSCREEN_POLL
+        };
         if let Some(last) = self.fullscreen_polled {
-            if now.duration_since(last) < Self::FULLSCREEN_POLL {
+            if now.duration_since(last) < poll_interval {
                 return;
             }
         }
@@ -9451,12 +9862,82 @@ impl Runtime {
         }
     }
 
+    /// 采样最大化顶层窗口并按需暂停/恢复视频（`performance.pause_on_maximized`）。
+    fn poll_maximized(&mut self, now: Instant) {
+        if !self.config.performance.pause_on_maximized {
+            if self.maximized_active || !self.maximized_paused.is_empty() {
+                self.maximized_active = false;
+                self.maximized_since = None;
+                self.maximized_info = None;
+                let keys = self.resume_channels_for_reason(PauseReason::Maximized, now);
+                if !keys.is_empty() {
+                    tracing::info!(outputs = ?keys, "最大化自动暂停已关闭：恢复视频供给");
+                }
+            }
+            return;
+        }
+        let poll_interval = if self.maximized_active {
+            Self::OCCLUDED_RESUME_POLL
+        } else {
+            Self::FULLSCREEN_POLL
+        };
+        if let Some(last) = self.maximized_polled
+            && now.duration_since(last) < poll_interval
+        {
+            return;
+        }
+        self.maximized_polled = Some(now);
+
+        let Some(toplevel) = self.backend.maximized_toplevel() else {
+            self.maximized_since = None;
+            if self.maximized_active {
+                self.maximized_active = false;
+                self.maximized_info = None;
+                let keys = self.resume_channels_for_reason(PauseReason::Maximized, now);
+                if !keys.is_empty() {
+                    tracing::info!(resumed = keys.len(), outputs = ?keys, "最大化窗口已退出：恢复视频供给");
+                }
+            }
+            return;
+        };
+
+        if self.maximized_active {
+            self.maximized_info = Some(toplevel);
+            return;
+        }
+        match self.maximized_since {
+            Some(since) if now.duration_since(since) < Self::FULLSCREEN_HYSTERESIS => {}
+            Some(_) => {
+                self.maximized_active = true;
+                self.maximized_info = Some(toplevel);
+                let keys = self.pause_channels_for_reason(PauseReason::Maximized);
+                if !keys.is_empty() {
+                    let described = self
+                        .maximized_info
+                        .as_ref()
+                        .map(liuguang_display::FullscreenToplevel::describe)
+                        .unwrap_or_else(|| "(未命名)".to_string());
+                    tracing::info!(
+                        paused = keys.len(),
+                        outputs = ?keys,
+                        window = %described,
+                        "有窗口最大化：暂停视频供给（5s 后以快照卸载释放显存；退出最大化后自动恢复）"
+                    );
+                }
+            }
+            None => self.maximized_since = Some(now),
+        }
+    }
+
     /// 该通道的暂停原因（供 `status` 展示，`None` = 未暂停）。
     ///
-    /// 优先级：全屏 > 熄屏 > 游戏运行 > 显存压力 > 电池供电 > 用户手动。
+    /// 优先级：全屏 > 最大化 > 熄屏 > 游戏运行 > 显存压力 > 电池供电 > 用户手动。
     fn pause_reason_of(&self, key: &str) -> Option<&'static str> {
         if self.fullscreen_paused.contains(key) {
             return Some("fullscreen");
+        }
+        if self.maximized_paused.contains(key) {
+            return Some("maximized");
         }
         if self.screen_paused.contains(key) {
             return Some("screen_off");
@@ -10312,28 +10793,6 @@ fn log_video_progress(key: &str, st: &VideoStats, presented_ok: u64, present_fai
 ///
 /// socket 绑定失败等初始化错误。
 pub fn run(opts: DaemonOptions) -> Result<(), String> {
-    // VA 驱动能力探测必须在**任何线程启动之前**完成：若默认驱动不具备 H.264
-    // 能力而系统里存在具备该能力的驱动，就在这里固化 LIBVA_DRIVER_NAME
-    // （不依赖任何手工 export，也不硬编码某个驱动名）。探测结论进日志；
-    // 最终实际生效的解码元素在建立视频通道时上报（`status.decoder`）。
-    let va = liuguang_media::va::probe();
-    let va_applied = liuguang_media::va::apply_recommended_driver(va);
-    configure_nvidia_vaapi_memory_limits();
-    if va.h264_hardware_available() {
-        tracing::info!(
-            summary = %va.summary(),
-            env_applied = va_applied,
-            recommended = ?va.recommended,
-            "VA-API 硬解能力探测完成"
-        );
-    } else {
-        tracing::warn!(
-            summary = %va.summary(),
-            env_applied = va_applied,
-            "VA-API 硬解能力不可用：视频只能软解（CPU 开销大）"
-        );
-    }
-
     // 静态图模式下按需再加载 GStreamer 插件，避免启动期后台预热拖入 libgstva / libLLVM。
 
     let config = if opts.config_path.exists() {
@@ -10380,6 +10839,72 @@ pub fn run(opts: DaemonOptions) -> Result<(), String> {
         }
         DisplayBackendKind::Drm | DisplayBackendKind::Auto => (open_drm_backend(&device), "drm"),
     };
+
+    // 单线程环境设置与硬件能力探测必须在 `Runtime::new`（会起后台线程）之前完成。
+    // 只有显式配置了渲染节点或显示后端给出了同卡偏好节点时才收敛到单厂商 ICD，
+    // 未指明时保留全部硬件 ICD 并仍排除软件 Lavapipe（`lvp`），避免误隐藏独显 ICD。
+    #[cfg(feature = "vaapi")]
+    let preferred_node_for_startup = {
+        let vaapi_setting = configured_vaapi_setting(&config);
+        let trimmed = vaapi_setting.trim();
+        if !trimmed.is_empty()
+            && !trimmed.eq_ignore_ascii_case("auto")
+            && !is_vaapi_setting_disabled(trimmed)
+        {
+            Some(PathBuf::from(trimmed))
+        } else {
+            backend.as_ref().and_then(|b| b.preferred_render_node())
+        }
+    };
+    #[cfg(not(feature = "vaapi"))]
+    let preferred_node_for_startup: Option<PathBuf> = None;
+
+    configure_vulkan_icd_filter(preferred_node_for_startup.as_deref());
+    configure_nvidia_vaapi_memory_limits();
+
+    let hw_decode_disabled =
+        config.media.hardware_decode == liuguang_core::config::HardwareDecode::Disabled;
+    #[cfg(feature = "vaapi")]
+    let skip_startup_va_probe = !hw_decode_disabled && {
+        let vaapi_setting = configured_vaapi_setting(&config);
+        !is_vaapi_setting_disabled(&vaapi_setting) && {
+            let ordered_nodes = liuguang_vaapi::render_nodes_preferring_display();
+            preferred_node_for_startup
+                .as_deref()
+                .into_iter()
+                .chain(ordered_nodes.iter().map(Path::new))
+                .any(liuguang_vaapi::probe_vulkan_node)
+        }
+    };
+    #[cfg(not(feature = "vaapi"))]
+    let skip_startup_va_probe = false;
+
+    if hw_decode_disabled {
+        tracing::info!("配置已禁用硬件解码（hardware_decode=disabled），跳过启动期硬解探测");
+    } else if skip_startup_va_probe {
+        tracing::info!(
+            "Vulkan Video 硬解可用，跳过启动期 libva 探测（避免无谓拉起外部 vainfo 进程）"
+        );
+    } else {
+        // VA 驱动能力探测必须在任何线程启动之前完成：若默认驱动不具备 H.264
+        // 能力而系统里存在具备该能力的驱动，就在这里固化 LIBVA_DRIVER_NAME。
+        let va = liuguang_media::va::probe();
+        let va_applied = liuguang_media::va::apply_recommended_driver(va);
+        if va.h264_hardware_available() {
+            tracing::info!(
+                summary = %va.summary(),
+                env_applied = va_applied,
+                recommended = ?va.recommended,
+                "VA-API 硬解能力探测完成"
+            );
+        } else {
+            tracing::warn!(
+                summary = %va.summary(),
+                env_applied = va_applied,
+                "VA-API 硬解能力不可用：视频只能软解（CPU 开销大）"
+            );
+        }
+    }
 
     let events = EventBus::default();
     let mut runtime = Runtime::new(
@@ -18447,23 +18972,27 @@ mod tests {
     #[test]
     fn pause_unload_delay_scales_with_pause_urgency() {
         assert_eq!(
-            pause_unload_delay_for(true, false, false, false),
+            pause_unload_delay_for(true, false, false, false, false),
             Duration::ZERO
         );
         assert_eq!(
-            pause_unload_delay_for(false, true, false, false),
+            pause_unload_delay_for(false, true, false, false, false),
             Duration::from_secs(5)
         );
         assert_eq!(
-            pause_unload_delay_for(false, false, true, false),
+            pause_unload_delay_for(false, false, true, false, false),
             Duration::from_secs(5)
         );
         assert_eq!(
-            pause_unload_delay_for(false, false, false, true),
+            pause_unload_delay_for(false, false, false, true, false),
             Duration::from_secs(5)
         );
         assert_eq!(
-            pause_unload_delay_for(false, false, false, false),
+            pause_unload_delay_for(false, false, false, false, true),
+            Duration::from_secs(5)
+        );
+        assert_eq!(
+            pause_unload_delay_for(false, false, false, false, false),
             PAUSE_UNLOAD_DELAY
         );
     }
@@ -18565,6 +19094,14 @@ mod tests {
 
         fn resume(&mut self) -> Result<(), liuguang_display::DisplayError> {
             self.inner.resume()
+        }
+
+        fn fullscreen_toplevel(&self) -> Option<liuguang_display::FullscreenToplevel> {
+            self.inner.fullscreen_toplevel()
+        }
+
+        fn maximized_toplevel(&self) -> Option<liuguang_display::FullscreenToplevel> {
+            self.inner.maximized_toplevel()
         }
 
         fn commit_stats(&self) -> Option<liuguang_display::CommitStats> {
@@ -18685,5 +19222,315 @@ mod tests {
             rt.config.media.hdr_tonemap,
             liuguang_core::config::HdrTonemap::Auto
         );
+    }
+
+    #[test]
+    fn select_vulkan_icd_files_excludes_software_and_prefers_vendor() {
+        let env = TestEnv::new("vk-icd-filter");
+        let root = env.media_dir();
+        let etc_dir = root.join("etc");
+        let share_dir = root.join("share");
+        std::fs::create_dir_all(&etc_dir).unwrap();
+        std::fs::create_dir_all(&share_dir).unwrap();
+
+        let etc_nv = etc_dir.join("nvidia_icd.json");
+        let share_nv = share_dir.join("nvidia_icd.json");
+        let share_intel = share_dir.join("intel_icd.json");
+        let share_lvp = share_dir.join("lvp_icd.json");
+        std::fs::write(&etc_nv, r#"{"ICD":{"library_path":"libGLX_nvidia.so.0"}}"#).unwrap();
+        std::fs::write(
+            &share_nv,
+            r#"{"ICD":{"library_path":"libGLX_nvidia.so.0"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            &share_intel,
+            r#"{"ICD":{"library_path":"libvulkan_intel.so"}}"#,
+        )
+        .unwrap();
+        std::fs::write(&share_lvp, r#"{"ICD":{"library_path":"libvulkan_lvp.so"}}"#).unwrap();
+
+        let dirs = [etc_dir.as_path(), share_dir.as_path()];
+        assert_eq!(
+            select_vulkan_icd_files(&dirs, Some("0x10de\n")),
+            vec![etc_nv]
+        );
+        assert_eq!(
+            select_vulkan_icd_files(&dirs, Some("0x8086")),
+            vec![share_intel.clone()]
+        );
+        // 未知厂商时仍保留硬件 ICD，但始终排除软件 lvp_icd.json。
+        assert_eq!(
+            select_vulkan_icd_files(&dirs, None),
+            vec![root.join("etc/nvidia_icd.json"), share_intel]
+        );
+    }
+
+    #[test]
+    fn format_decoder_status_label_preserves_vulkan_prefix() {
+        assert_eq!(
+            format_decoder_status_label(
+                Some("vulkan:h264"),
+                liuguang_media::video::DecoderKind::Vaapi,
+                "nvdec",
+                "dmabuf"
+            ),
+            "vulkan:h264(dmabuf)"
+        );
+        assert_eq!(
+            format_decoder_status_label(
+                Some("vaapi:nvdec"),
+                liuguang_media::video::DecoderKind::Vaapi,
+                "nvdec",
+                "dmabuf-rgb"
+            ),
+            "vaapi:nvdec(dmabuf-rgb)"
+        );
+        assert_eq!(
+            format_decoder_status_label(
+                None,
+                liuguang_media::video::DecoderKind::Software,
+                "avdec_h264",
+                "rgba"
+            ),
+            "software:avdec_h264(rgba)"
+        );
+    }
+
+    #[test]
+    fn fullscreen_pause_unloads_with_snapshot_for_zero_black_screen() {
+        let env = TestEnv::new("fullscreen-pause-snapshot");
+        let a = env.png("a.png", 16, 16, [10, 20, 30, 255]);
+        let mp4 = env.media_dir().join("clip.mp4");
+        std::fs::write(&mp4, b"stub-mp4").unwrap();
+        let (backend, presented, released) = PauseSpyBackend::new(&["DP-1"]);
+        let mut rt = env.runtime_with_backend(&env.toml("", 3600), Box::new(backend));
+        ok_json(
+            &mut rt,
+            Method::SetWallpaper,
+            serde_json::json!({ "path": a.display().to_string(), "output": "DP-1" }),
+        );
+        let full_res = CpuFrame {
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            format: liuguang_core::types::PixelFormat::Xrgb8888,
+            data: std::sync::Arc::from(vec![88u8; 1920 * 1080 * 4].into_boxed_slice()),
+        };
+        let now = Instant::now();
+        let ch = rt.channels.get_mut("DP-1").unwrap();
+        ch.video = Some(Box::new(StubVideo {
+            presented: 1,
+            advance: true,
+            wait_after_resume: 0,
+            resume_wait: 0,
+            snapshot: Some(full_res),
+        }));
+        ch.reset_stall_watchdog(now);
+        ch.current.as_mut().unwrap().media = mp4.clone();
+
+        let presented_before = presented.lock().unwrap().len();
+        let _ = rt.pause_channels_for_reason(PauseReason::Fullscreen);
+        let _ = rt.step_channel("DP-1", now);
+        let wake = rt.step_channel("DP-1", now + Duration::from_secs(6));
+        assert_eq!(wake, None);
+        assert!(rt.channels["DP-1"].video.is_none());
+        assert_eq!(rt.channels["DP-1"].paused_video_media.as_ref(), Some(&mp4));
+        assert_eq!(presented.lock().unwrap().len(), presented_before + 1);
+        assert!(
+            released.lock().unwrap().is_empty(),
+            "全屏暂停卸载已提交静态快照替代，退出全屏时壁纸层 0ms 零黑屏"
+        );
+
+        // 若快照回读返回 None，必须兜底调用 release_dmabuf_surface 防止泄漏显存。
+        let ch = rt.channels.get_mut("DP-1").unwrap();
+        ch.video = Some(Box::new(StubVideo {
+            presented: 1,
+            advance: true,
+            wait_after_resume: 0,
+            resume_wait: 0,
+            snapshot: None,
+        }));
+        ch.paused_since = Some(now);
+        let wake2 = rt.step_channel("DP-1", now + Duration::from_secs(12));
+        assert_eq!(wake2, None);
+        assert!(released.lock().unwrap().contains(&OutputId::new("DP-1")));
+    }
+
+    #[test]
+    fn crop_downscale_xrgb_fits_4k_into_16x10_without_distortion() {
+        let src_w = 3840u32;
+        let src_h = 2160u32;
+        let mut data = vec![0u8; (src_w * src_h * 4) as usize];
+        // 左右两侧裁切边条涂成纯红 [0, 0, 255, 0]，中间保留纯绿 [0, 255, 0, 0]。
+        for y in 0..src_h {
+            for x in 0..src_w {
+                let idx = ((y * src_w + x) * 4) as usize;
+                if !(192..(src_w - 192)).contains(&x) {
+                    data[idx + 2] = 255;
+                } else {
+                    data[idx + 1] = 255;
+                }
+            }
+        }
+        let frame = CpuFrame {
+            width: src_w,
+            height: src_h,
+            stride: src_w * 4,
+            format: liuguang_core::types::PixelFormat::Xrgb8888,
+            data: std::sync::Arc::from(data.into_boxed_slice()),
+        };
+        let fit = liuguang_core::fit::fit_visible_rects(
+            (src_w, src_h),
+            (2560, 1600),
+            &FitParams::default(),
+        )
+        .unwrap();
+        let scaled = Runtime::crop_downscale_xrgb(
+            &frame,
+            (fit.src_x, fit.src_y, fit.src_w, fit.src_h),
+            2560,
+            1600,
+        )
+        .unwrap();
+        assert_eq!((scaled.width, scaled.height), (2560, 1600));
+        // 裁去左右边条后中心区域像素应全为绿色、不含红色裁切区污染。
+        let mid_idx = ((800 * 2560 + 1280) * 4) as usize;
+        assert!(scaled.data[mid_idx + 1] > 250);
+        assert_eq!(scaled.data[mid_idx + 2], 0);
+        let left_edge_idx = (800 * 2560 * 4) as usize;
+        assert!(scaled.data[left_edge_idx + 1] > 250);
+        assert_eq!(scaled.data[left_edge_idx + 2], 0);
+    }
+
+    #[test]
+    fn fullscreen_active_caps_idle_tick_for_fast_resume() {
+        let env = TestEnv::new("fullscreen-fast-resume-tick");
+        let a = env.png("a.png", 16, 16, [10, 20, 30, 255]);
+        let mp4 = env.media_dir().join("clip.mp4");
+        std::fs::write(&mp4, b"stub-mp4").unwrap();
+        let backend = liuguang_display::mock::MockDisplayBackend::with_outputs(&["DP-1"]);
+        let fs_handle = backend.fullscreen_handle();
+        let mut rt = env.runtime_with_backend(&env.toml("", 3600), Box::new(backend));
+        ok_json(
+            &mut rt,
+            Method::SetWallpaper,
+            serde_json::json!({ "path": a.display().to_string(), "output": "DP-1" }),
+        );
+        attach_stub_video(&mut rt, "DP-1", true);
+        rt.channels
+            .get_mut("DP-1")
+            .unwrap()
+            .current
+            .as_mut()
+            .unwrap()
+            .media = mp4;
+
+        let t0 = Instant::now();
+        *fs_handle.lock().unwrap() = Some(liuguang_display::FullscreenToplevel {
+            app_id: Some("game".into()),
+            title: Some("Game".into()),
+            outputs: vec!["DP-1".into()],
+        });
+        let _ = rt.tick(t0);
+        let _ = rt.tick(t0 + Duration::from_millis(1200));
+        assert!(rt.fullscreen_active);
+        let deadline = rt.tick(t0 + Duration::from_secs(7));
+        let wait = deadline.saturating_duration_since(t0 + Duration::from_secs(7));
+        assert!(
+            wait <= Runtime::OCCLUDED_RESUME_POLL,
+            "全屏卸载后唤醒间隔应收窄到 <= {:?}，实际为 {:?}",
+            Runtime::OCCLUDED_RESUME_POLL,
+            wait
+        );
+
+        *fs_handle.lock().unwrap() = None;
+        let _ = rt.tick(t0 + Duration::from_secs(7) + Runtime::OCCLUDED_RESUME_POLL);
+        assert!(!rt.fullscreen_active);
+        assert!(rt.fullscreen_paused.is_empty());
+    }
+
+    #[test]
+    fn pause_during_inflight_video_build_is_not_missed() {
+        let env = TestEnv::new("pause-inflight-build");
+        let a = env.png("a.png", 16, 16, [10, 20, 30, 255]);
+        let mp4 = env.media_dir().join("clip.mp4");
+        std::fs::write(&mp4, b"stub-mp4").unwrap();
+        let mut rt = env.runtime(&env.toml("", 3600));
+        ok_json(
+            &mut rt,
+            Method::SetWallpaper,
+            serde_json::json!({ "path": a.display().to_string(), "output": "DP-1" }),
+        );
+        rt.channels
+            .get_mut("DP-1")
+            .unwrap()
+            .current
+            .as_mut()
+            .unwrap()
+            .media = mp4.clone();
+        rt.channels.get_mut("DP-1").unwrap().paused_video_media = Some(mp4.clone());
+
+        let paused = rt.pause_channels_for_reason(PauseReason::Fullscreen);
+        assert_eq!(paused, vec!["DP-1".to_string()]);
+        assert!(rt.fullscreen_paused.contains("DP-1"));
+        assert!(rt.channels["DP-1"].paused);
+        assert_eq!(rt.channels["DP-1"].paused_video_media.as_ref(), Some(&mp4));
+    }
+
+    #[test]
+    fn pause_on_maximized_pauses_unloads_with_snapshot_and_resumes() {
+        let env = TestEnv::new("pause-on-maximized");
+        let a = env.png("a.png", 16, 16, [10, 20, 30, 255]);
+        let mp4 = env.media_dir().join("clip.mp4");
+        std::fs::write(&mp4, b"stub-mp4").unwrap();
+        let mut toml = env.toml("", 3600);
+        toml.push_str("\n[performance]\npause_on_maximized = true\n");
+        let backend = liuguang_display::mock::MockDisplayBackend::with_outputs(&["DP-1"]);
+        let max_handle = backend.maximized_handle();
+        let mut rt = env.runtime_with_backend(&toml, Box::new(backend));
+        ok_json(
+            &mut rt,
+            Method::SetWallpaper,
+            serde_json::json!({ "path": a.display().to_string(), "output": "DP-1" }),
+        );
+        let snap = CpuFrame {
+            width: 1920,
+            height: 1080,
+            stride: 1920 * 4,
+            format: liuguang_core::types::PixelFormat::Xrgb8888,
+            data: std::sync::Arc::from(vec![55u8; 1920 * 1080 * 4].into_boxed_slice()),
+        };
+        let t0 = Instant::now();
+        let ch = rt.channels.get_mut("DP-1").unwrap();
+        ch.video = Some(Box::new(StubVideo {
+            presented: 1,
+            advance: true,
+            wait_after_resume: 0,
+            resume_wait: 0,
+            snapshot: Some(snap),
+        }));
+        ch.reset_stall_watchdog(t0);
+        ch.current.as_mut().unwrap().media = mp4;
+
+        *max_handle.lock().unwrap() = Some(liuguang_display::FullscreenToplevel {
+            app_id: Some("firefox".into()),
+            title: Some("Browser".into()),
+            outputs: vec!["DP-1".into()],
+        });
+        let _ = rt.tick(t0);
+        let _ = rt.tick(t0 + Duration::from_millis(1200));
+        assert!(rt.maximized_active);
+        assert_eq!(rt.pause_reason_of("DP-1"), Some("maximized"));
+        assert!(rt.channels["DP-1"].paused);
+
+        let _ = rt.tick(t0 + Duration::from_secs(7));
+        assert!(rt.channels["DP-1"].video.is_none());
+
+        *max_handle.lock().unwrap() = None;
+        let _ = rt.tick(t0 + Duration::from_secs(7) + Runtime::OCCLUDED_RESUME_POLL);
+        assert!(!rt.maximized_active);
+        assert!(rt.maximized_paused.is_empty());
+        assert_eq!(rt.pause_reason_of("DP-1"), None);
     }
 }

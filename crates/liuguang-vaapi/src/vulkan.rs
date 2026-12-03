@@ -77,9 +77,12 @@ use crate::vk_ffi::{
 use crate::vk_ffi::{VkMemoryHeap, VkMemoryType};
 use crate::{VaapiError, ffi};
 
-// 初始按需只分配 1 个导出槽位，RGB 转换模式全程只占 1 槽；直通 DMA-BUF 模式按需惰性扩到 MAX_SLOTS（5）。
+// 初始按需只分配 1 个导出槽位，RGB 转换模式全程只占 1 槽；直通 DMA-BUF 模式按需惰性扩到 MAX_SLOTS（3），
+// 并在瞬时波峰回落后自动回收超过 TTL 的多余空闲槽位（至少保留 IDLE_SHRINK_KEEP=2 供双缓冲乒乓）。
 const INITIAL_SLOTS: usize = 1;
-const MAX_SLOTS: usize = 5;
+const MAX_SLOTS: usize = 3;
+const IDLE_SHRINK_KEEP: usize = 2;
+const IDLE_SLOT_TTL: Duration = Duration::from_secs(10);
 const FENCE_TIMEOUT_NS: u64 = 2_000_000_000;
 const VK_PROBE_FAILURE_TTL: Duration = Duration::from_secs(60);
 
@@ -744,6 +747,43 @@ struct ExportSlot {
     offsets: [u32; 4],
     initialized: bool,
     in_use: Arc<AtomicBool>,
+    last_used: Instant,
+}
+
+/// 回收满足 `can_evict` 的多余空闲导出槽位，保留至少 `keep` 个槽位与 `last_slot`。
+fn shrink_idle_slots_with<T>(
+    slots: &mut Vec<T>,
+    last_slot: &mut Option<usize>,
+    next_slot: &mut usize,
+    keep: usize,
+    can_evict: impl Fn(&T) -> bool,
+) -> usize {
+    if slots.len() <= keep {
+        return 0;
+    }
+    let mut removed = 0;
+    let mut idx = slots.len();
+    while idx > 0 && slots.len() > keep {
+        idx -= 1;
+        if Some(idx) == *last_slot {
+            continue;
+        }
+        if can_evict(&slots[idx]) {
+            slots.remove(idx);
+            if let Some(last) = *last_slot
+                && last > idx
+            {
+                *last_slot = Some(last - 1);
+            }
+            removed += 1;
+        }
+    }
+    if !slots.is_empty() {
+        *next_slot %= slots.len();
+    } else {
+        *next_slot = 0;
+    }
+    removed
 }
 
 impl ExportSlot {
@@ -1283,7 +1323,22 @@ impl VulkanExportPool {
             ],
             initialized: false,
             in_use: Arc::new(AtomicBool::new(false)),
+            last_used: Instant::now(),
         })
+    }
+
+    fn shrink_idle_slots(&mut self, now: Instant) -> usize {
+        shrink_idle_slots_with(
+            &mut self.slots,
+            &mut self.last_slot,
+            &mut self.next_slot,
+            IDLE_SHRINK_KEEP,
+            |slot| {
+                !slot.is_busy()
+                    && Arc::strong_count(&slot.res) == 1
+                    && now.saturating_duration_since(slot.last_used) >= IDLE_SLOT_TTL
+            },
+        )
     }
 
     fn inflight(&self) -> usize {
@@ -1364,10 +1419,8 @@ impl VulkanExportPool {
         }
 
         let (width, height) = self.ensure_slots(width, height)?;
-        let count = self.slots.len();
-        let free = (0..count)
-            .map(|offset| (self.next_slot + offset) % count)
-            .find(|&idx| !self.slots[idx].is_busy());
+        // 优先复用最小空闲槽位，使双缓冲稳态稳定命中前 2 槽，波峰扩张出的多余槽位可自然闲置并被回收。
+        let free = (0..self.slots.len()).find(|&idx| !self.slots[idx].is_busy());
         let slot_idx = match free {
             Some(idx) => idx,
             None if self.slots.len() < MAX_SLOTS => {
@@ -1750,11 +1803,22 @@ impl VulkanExportPool {
         };
         self.finish_or_poison(wait_rc, "vkWaitForFences")?;
 
+        let now = Instant::now();
         self.slots[slot_idx].initialized = true;
         self.slots[slot_idx].in_use.store(true, Ordering::Release);
+        self.slots[slot_idx].last_used = now;
         self.shared_inflight.fetch_add(1, Ordering::Release);
-        self.next_slot = (slot_idx + 1) % self.slots.len();
         self.last_slot = Some(slot_idx);
+        let shrunk = self.shrink_idle_slots(now);
+        if shrunk > 0 {
+            tracing::debug!(
+                shrunk,
+                slots = self.slots.len(),
+                "已回收闲置 Vulkan DMA-BUF 导出槽位"
+            );
+        }
+        let slot_idx = self.last_slot.unwrap_or(slot_idx);
+        self.next_slot = (slot_idx + 1) % self.slots.len();
 
         let slot = &self.slots[slot_idx];
         let keepalive = FrameKeepalive::new(SlotGuard {
@@ -2549,5 +2613,53 @@ mod tests {
             ok_old,
             now + Duration::from_secs(3600)
         ));
+    }
+
+    #[test]
+    fn vulkan_pool_limits_and_idle_slot_shrink() {
+        assert_eq!(INITIAL_SLOTS, 1);
+        assert_eq!(MAX_SLOTS, 3);
+        assert_eq!(IDLE_SHRINK_KEEP, 2);
+
+        #[derive(Debug)]
+        struct StubSlot {
+            id: usize,
+            idle: bool,
+            last_used: Instant,
+        }
+        let now = Instant::now();
+        let old = now - IDLE_SLOT_TTL - Duration::from_secs(1);
+        let mut slots = vec![
+            StubSlot {
+                id: 0,
+                idle: true,
+                last_used: old,
+            },
+            StubSlot {
+                id: 1,
+                idle: true,
+                last_used: old,
+            },
+            StubSlot {
+                id: 2,
+                idle: true,
+                last_used: old,
+            },
+        ];
+        // last_slot=2（索引 2），应从较低索引回收旧空闲槽位 1，保留 0 和 2（共 2 槽），并把 last_slot 更新为 1。
+        let mut last_slot = Some(2);
+        let mut next_slot = 2;
+        let removed = shrink_idle_slots_with(
+            &mut slots,
+            &mut last_slot,
+            &mut next_slot,
+            IDLE_SHRINK_KEEP,
+            |s| s.idle && now.saturating_duration_since(s.last_used) >= IDLE_SLOT_TTL,
+        );
+        assert_eq!(removed, 1);
+        assert_eq!(slots.len(), 2);
+        assert_eq!(slots.iter().map(|s| s.id).collect::<Vec<_>>(), vec![0, 2]);
+        assert_eq!(last_slot, Some(1));
+        assert!(next_slot < slots.len());
     }
 }
