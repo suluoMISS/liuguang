@@ -1,8 +1,11 @@
 # 项目进度与演进路线
 
-当前版本：**0.3.6**（协议：`MIT`，主仓库：<https://github.com/suluoMISS/liuguang>）。
+当前版本：**0.3.7**（协议：`MIT`，主仓库：<https://github.com/suluoMISS/liuguang>）。
 
-## 1. 当前状态（0.3.6）
+## 1. 当前状态（0.3.7）
+
+- **全屏 / 最大化 / 熄屏退出零黑屏与极速恢复**：除显存紧急告警（`GpuMemory` >85%）外，全屏、最大化、熄屏、游戏等暂停在 `5s` 卸载解码管线前先按需回读最后一帧 CPU 快照并释放 DMA-BUF，退出全屏时壁纸层 **0 ms 无黑屏衔接**；对直通 DMA-BUF 回读帧补全旋转/亮度/`fit` 裁切，并将 4K 快照双线性缩至面板物理像素（如 `2560×1600`），避免拉伸/亮度跳变且将暂停期共享内存减半；全屏/最大化激活后以 `150 ms`（`OCCLUDED_RESUME_POLL`）收紧空闲唤醒并加快退出恢复，在途构建/暖机返回时若已重新进入暂停则直接落入 `paused_video_media` 并释放解码器；
+- **Vulkan ICD 过滤、导出池收缩与 glibc 堆阈值调优**：单线程启动阶段过滤排除软件 `lvp`/`lavapipe`/`swiftshader`（阻断 `libvulkan_lvp.so` 与 `libLLVM.so` 进入常驻内存）并按显示 GPU 节点厂商收敛 ICD，Vulkan Video 可用时跳过启动期外部 `vainfo` 探测；`VulkanExportPool` `MAX_SLOTS` 由 `5` 降到 `3`，复用最小空闲索引并对超过 `10s` 的第 3 槽自动回收（保留 `2` 槽双缓冲与 `last_slot`）；systemd 单元新增 `MALLOC_TRIM_THRESHOLD_=131072` 与 `MALLOC_MMAP_THRESHOLD_=131072`；同步新增可选开关 `[performance].pause_on_maximized = false` 与修正 `status.decoder` 上报 `vulkan:<codec>(dmabuf)`；
 
 - **FFmpeg Vulkan Video 硬解与显存优化**：新增原生 Vulkan Video（`AV_HWDEVICE_TYPE_VULKAN`）解码 + `VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT` DMA-BUF 导出路径，支持直通 NV12 与 `RgbConverter` 转换链路；采用按需单槽启动（`INITIAL_SLOTS=1`，最多惰性扩至 5 槽）、按节点扩展核对 `H.264/HEVC/AV1/VP9` 能力及失败 60s TTL、`VK_ERROR_DEVICE_LOST` / `VK_TIMEOUT` 失效标记与自动清理，不支持时安静回退 VA-API；
 - **HDR10 tone map 精度与 10bit 稳定性修复**：修正 `ffmpeg` `tonemap` 滤镜 `peak` 参数为相对参考白倍数（`peak_nits / reference_white_nits`）、`max_width == 0` 时保留源分辨率、无 VUI 标签 10bit SDR 改用 `zscale=d=error_diffusion,format=yuv420p` 避免 `code 3074` 崩溃、缓存链版本号升为 `FILTER_REVISION = "v3"`、MP4 `colr/nclx` 优先提取视频轨、`Config::validate()` 与 `set_media_options` 事务式校验回滚，以及 `transcode_max_width` 与输出屏幕宽度联动；

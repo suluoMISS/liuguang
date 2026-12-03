@@ -6,7 +6,7 @@
 #   若日后需要调试符号，删掉这行并加 BuildRequires: rust-debugger-common。
 
 Name:           liuguang
-Version:        0.3.6
+Version:        0.3.7
 Release:        1%{?dist}
 Summary:        Dynamic wallpaper engine: Wayland layer (desktop) and DRM/KMS (headless)
 
@@ -162,6 +162,9 @@ install -d %{buildroot}/srv/wallpapers/videos
 %{_bindir}/liuguangctl
 
 %changelog
+* Thu Dec 03 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.3.7-1
+- vaapi/vulkan: filter Vulkan ICDs at single-threaded startup to exclude software rasterizers (lvp/libLLVM) and narrow to the display GPU vendor; skip startup `vainfo` probe when Vulkan Video is available; cap `VulkanExportPool` `MAX_SLOTS=3` with lowest-free slot reuse and 10 s idle slot shrinking
+- daemon/stability: keep full-resolution cover-fitted CPU snapshots across fullscreen, maximized, and screen-off pause unloads for zero-black-screen resume, narrow occluded resume polling to 150 ms, park re-paused in-flight video builds cleanly, add optional `performance.pause_on_maximized`, fix `status.decoder` label (`vulkan:<codec>(dmabuf)`), and set `MALLOC_TRIM_THRESHOLD_/MALLOC_MMAP_THRESHOLD_=131072` in systemd units
 * Wed Dec 02 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.3.6-1
 - vaapi/vulkan: add native FFmpeg Vulkan Video (VK_KHR_video_decode_*) decode + DMA-BUF export backend with single-slot lazy startup, per-codec capability probing, device-lost/timeout cleanup, and automatic VA-API fallback
 - hdr/transcode: fix `tonemap` signal peak units (`peak_nits / reference_white_nits`), preserve source width when `max_width == 0`, fix untagged 10-bit `zscale` crash (`d=error_diffusion`), bump filter revision to `v3`, scope MP4 `nclx` parsing to the video track, and validate `set_media_options` transactionally

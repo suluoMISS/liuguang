@@ -43,9 +43,9 @@ bash scripts/rpm-build.sh          # 生成 tarball + rpmbuild -ba
 产物：
 
 ```
-.rpmbuild/SRPMS/liuguang-0.3.6-1.fc44.src.rpm
-.rpmbuild/RPMS/x86_64/liuguang-0.3.6-1.fc44.x86_64.rpm
-.rpmbuild/RPMS/x86_64/liuguangctl-0.3.6-1.fc44.x86_64.rpm
+.rpmbuild/SRPMS/liuguang-0.3.7-1.fc44.src.rpm
+.rpmbuild/RPMS/x86_64/liuguang-0.3.7-1.fc44.x86_64.rpm
+.rpmbuild/RPMS/x86_64/liuguangctl-0.3.7-1.fc44.x86_64.rpm
 ```
 
 其他用法：
@@ -75,8 +75,8 @@ RPM_TOPDIR=/var/tmp/rpm bash scripts/rpm-build.sh   # 指定 _topdir
 ### 3.1 安装
 
 ```bash
-sudo dnf install .rpmbuild/RPMS/x86_64/liuguang-0.3.6-1.fc44.x86_64.rpm \
-                 .rpmbuild/RPMS/x86_64/liuguangctl-0.3.6-1.fc44.x86_64.rpm
+sudo dnf install .rpmbuild/RPMS/x86_64/liuguang-0.3.7-1.fc44.x86_64.rpm \
+                 .rpmbuild/RPMS/x86_64/liuguangctl-0.3.7-1.fc44.x86_64.rpm
 ```
 
 `%pre` 会用 sysusers 创建系统用户 `liuguang` 与组 `liuguang-ctl`；
@@ -94,7 +94,7 @@ sudo liuguangctl status          # 或在 liuguang-ctl 组内免 sudo
 
 ```bash
 # 改 spec 的 Release（如 1 → 2）后重打，然后：
-sudo dnf upgrade ./liuguang-0.3.6-2.fc44.x86_64.rpm
+sudo dnf upgrade ./liuguang-0.3.7-2.fc44.x86_64.rpm
 ```
 
 `%config(noreplace)` 保证 `/etc/liuguang/config.toml` **不会被覆盖**（你的改动保留，
@@ -199,19 +199,19 @@ RPM_TOPDIR=/somewhere bash scripts/rpm-build.sh    # 指定 _topdir
 产物位置（默认）：
 
 ```
-~/rpmbuild/RPMS/x86_64/liuguang-0.3.6-1.fc44.x86_64.rpm
-~/rpmbuild/RPMS/x86_64/liuguangctl-0.3.6-1.fc44.x86_64.rpm
-~/rpmbuild/SRPMS/liuguang-0.3.6-1.fc44.src.rpm
+~/rpmbuild/RPMS/x86_64/liuguang-0.3.7-1.fc44.x86_64.rpm
+~/rpmbuild/RPMS/x86_64/liuguangctl-0.3.7-1.fc44.x86_64.rpm
+~/rpmbuild/SRPMS/liuguang-0.3.7-1.fc44.src.rpm
 ```
 
 ### 6.2 安装 / 升级 / 卸载
 
 ```bash
-sudo dnf install ./liuguang-0.3.6-1.fc44.x86_64.rpm ./liuguangctl-0.3.6-1.fc44.x86_64.rpm
+sudo dnf install ./liuguang-0.3.7-1.fc44.x86_64.rpm ./liuguangctl-0.3.7-1.fc44.x86_64.rpm
 sudo systemctl enable --now liuguang
 
 # 升级：先把 spec 的 Release 加一（1 → 2），重打，再
-sudo dnf upgrade ./liuguang-0.3.6-2.fc44.x86_64.rpm
+sudo dnf upgrade ./liuguang-0.3.7-2.fc44.x86_64.rpm
 
 # 卸载（含配置：加 --noscripts 不会删配置，见 6.4）
 sudo dnf remove liuguang liuguangctl
