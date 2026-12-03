@@ -26,6 +26,8 @@ use crate::decoder::{
     select_hw_decoder, stream_frame_rate,
 };
 use crate::export::DRM_FORMAT_NV12;
+#[cfg(test)]
+use crate::vk_ffi::VkMemoryHeap;
 use crate::vk_ffi::{
     PfnGetInstanceProcAddr, PfnGetPhysicalDeviceProperties2, VK_ACCESS_2_MEMORY_READ_BIT,
     VK_ACCESS_2_NONE, VK_ACCESS_2_TRANSFER_READ_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
@@ -40,14 +42,15 @@ use crate::vk_ffi::{
     VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_UNDEFINED,
     VK_IMAGE_TILING_DRM_FORMAT_MODIFIER_EXT, VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_SAMPLED_BIT,
     VK_IMAGE_USAGE_TRANSFER_DST_BIT, VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-    VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT,
-    VK_PIPELINE_STAGE_2_COPY_BIT, VK_QUEUE_COMPUTE_BIT, VK_QUEUE_FAMILY_IGNORED,
-    VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT, VK_SAMPLE_COUNT_1_BIT, VK_SHARING_MODE_EXCLUSIVE,
-    VK_STRUCTURE_TYPE_APPLICATION_INFO, VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
-    VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
-    VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO, VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-    VK_STRUCTURE_TYPE_DEPENDENCY_INFO, VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
+    VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+    VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_NULL_HANDLE,
+    VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_2_COPY_BIT, VK_QUEUE_COMPUTE_BIT,
+    VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_GRAPHICS_BIT, VK_QUEUE_TRANSFER_BIT, VK_SAMPLE_COUNT_1_BIT,
+    VK_SHARING_MODE_EXCLUSIVE, VK_STRUCTURE_TYPE_APPLICATION_INFO,
+    VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+    VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO,
+    VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO, VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+    VK_STRUCTURE_TYPE_DEVICE_QUEUE_INFO_2,
     VK_STRUCTURE_TYPE_DRM_FORMAT_MODIFIER_PROPERTIES_LIST_EXT,
     VK_STRUCTURE_TYPE_EXPORT_MEMORY_ALLOCATE_INFO,
     VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_IMAGE_CREATE_INFO, VK_STRUCTURE_TYPE_FENCE_CREATE_INFO,
@@ -68,13 +71,12 @@ use crate::vk_ffi::{
     VkImageDrmFormatModifierListCreateInfoEXT, VkImageDrmFormatModifierPropertiesEXT,
     VkImageMemoryBarrier2, VkImageSubresource, VkImageSubresourceLayers, VkImageSubresourceRange,
     VkInstance, VkInstanceCreateInfo, VkInstanceDispatch, VkLoader, VkMemoryAllocateInfo,
-    VkMemoryDedicatedAllocateInfo, VkMemoryGetFdInfoKHR, VkMemoryRequirements, VkOffset3D,
-    VkPhysicalDevice, VkPhysicalDeviceDrmPropertiesEXT, VkPhysicalDeviceMemoryProperties,
-    VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2, VkQueue, VkSemaphore,
-    VkSemaphoreSubmitInfo, VkSubmitInfo2, VkSubresourceLayout, vk_make_api_version,
+    VkMemoryDedicatedAllocateInfo, VkMemoryGetFdInfoKHR, VkMemoryRequirements, VkMemoryType,
+    VkOffset3D, VkPhysicalDevice, VkPhysicalDeviceDrmPropertiesEXT,
+    VkPhysicalDeviceMemoryProperties, VkPhysicalDeviceProperties, VkPhysicalDeviceProperties2,
+    VkQueue, VkSemaphore, VkSemaphoreSubmitInfo, VkSubmitInfo2, VkSubresourceLayout,
+    vk_make_api_version,
 };
-#[cfg(test)]
-use crate::vk_ffi::{VkMemoryHeap, VkMemoryType};
 use crate::{VaapiError, ffi};
 
 // 初始按需只分配 1 个导出槽位，RGB 转换模式全程只占 1 槽；直通 DMA-BUF 模式按需惰性扩到 MAX_SLOTS（3），
@@ -805,6 +807,31 @@ impl Drop for SlotGuard {
     }
 }
 
+/// 按 `required` 过滤并优先匹配含 `preferred` 标志的 Vulkan 内存类型索引。
+fn select_memory_type(
+    types: &[VkMemoryType],
+    type_bits: u32,
+    preferred: u32,
+    required: u32,
+) -> Option<u32> {
+    let mut fallback = None;
+    for (idx, ty) in types.iter().enumerate().take(32) {
+        if (type_bits & (1u32 << idx)) == 0 {
+            continue;
+        }
+        if (ty.property_flags & required) != required {
+            continue;
+        }
+        if (ty.property_flags & preferred) == preferred {
+            return Some(idx as u32);
+        }
+        if fallback.is_none() {
+            fallback = Some(idx as u32);
+        }
+    }
+    fallback
+}
+
 struct VulkanExportPool {
     render_node: PathBuf,
     vk: Arc<VkDeviceDispatch>,
@@ -1090,22 +1117,12 @@ impl VulkanExportPool {
 
     fn find_memory_type(&self, type_bits: u32, preferred: u32, required: u32) -> Option<u32> {
         let count = self.mem_props.memory_type_count.min(32) as usize;
-        let mut fallback = None;
-        for (idx, ty) in self.mem_props.memory_types[..count].iter().enumerate() {
-            if (type_bits & (1u32 << idx)) == 0 {
-                continue;
-            }
-            if (ty.property_flags & required) != required {
-                continue;
-            }
-            if (ty.property_flags & preferred) == preferred {
-                return Some(idx as u32);
-            }
-            if fallback.is_none() {
-                fallback = Some(idx as u32);
-            }
-        }
-        fallback
+        select_memory_type(
+            &self.mem_props.memory_types[..count],
+            type_bits,
+            preferred,
+            required,
+        )
     }
 
     fn ensure_slots(&mut self, width: u32, height: u32) -> Result<(u32, u32), VaapiError> {
@@ -1843,6 +1860,7 @@ impl VulkanExportPool {
 
     /// 暂停卸载或诊断探针时按需从最后一个已写好的输出槽回读 NV12 并转为顶到下的 `RGBA8888`。
     fn readback_last_rgba(&mut self) -> Result<(u32, u32, Vec<u8>), VaapiError> {
+        let started = Instant::now();
         if self.poisoned {
             return Err(VaapiError::Ffmpeg("Vulkan 导出池已失效（等待重建）".into()));
         }
@@ -1913,13 +1931,18 @@ impl VulkanExportPool {
         unsafe { (self.vk.get_buffer_memory_requirements)(self.device, staging, &raw mut reqs) };
         let Some(mem_idx) = self.find_memory_type(
             reqs.memory_type_bits,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
         ) else {
             return Err(VaapiError::Unsupported(
                 "找不到 host-visible staging 内存".into(),
             ));
         };
+        let host_cached = (self.mem_props.memory_types[mem_idx as usize].property_flags
+            & VK_MEMORY_PROPERTY_HOST_CACHED_BIT)
+            != 0;
         let alloc = VkMemoryAllocateInfo {
             s_type: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
             p_next: std::ptr::null(),
@@ -2129,8 +2152,23 @@ impl VulkanExportPool {
         }
         // SAFETY: `total` 字节在 fence 完成后已经由 GPU 写入 staging 内存。
         let bytes = unsafe { std::slice::from_raw_parts(mapped.cast::<u8>(), total as usize) };
-        let rgba = nv12_to_rgba_bt709(&bytes[..y_bytes], &bytes[y_bytes..], w, h);
-        unsafe { (self.vk.unmap_memory)(self.device, staging_mem) };
+        let rgba = if host_cached {
+            let rgba = nv12_to_rgba_bt709(&bytes[..y_bytes], &bytes[y_bytes..], w, h);
+            unsafe { (self.vk.unmap_memory)(self.device, staging_mem) };
+            rgba
+        } else {
+            // 降级兜底：若驱动未提供 HOST_CACHED，先顺序块拷贝到常规内存，避免逐像素读 WC BAR 暴跌到秒级。
+            let staged = bytes.to_vec();
+            unsafe { (self.vk.unmap_memory)(self.device, staging_mem) };
+            nv12_to_rgba_bt709(&staged[..y_bytes], &staged[y_bytes..], w, h)
+        };
+        tracing::debug!(
+            width = w,
+            height = h,
+            host_cached,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "Vulkan 导出槽位回读完成"
+        );
         Ok((w, h, rgba))
     }
 }
@@ -2160,29 +2198,58 @@ pub(crate) fn nv12_to_rgba_bt709(
     let h = height as usize;
     let uv_stride = ((width / 2).max(1) * 2) as usize;
     let mut out = vec![0u8; w * h * 4];
+    let pairs = w / 2;
+    let odd = (w & 1) == 1;
+    let write_pixel = |y_sample: u8, rv: f32, guv: f32, bu: f32, dst_px: &mut [u8]| {
+        let y = (f32::from(y_sample) - 16.0).max(0.0) * 1.164_383_6;
+        dst_px[0] = (y + rv).round().clamp(0.0, 255.0) as u8;
+        dst_px[1] = (y - guv).round().clamp(0.0, 255.0) as u8;
+        dst_px[2] = (y + bu).round().clamp(0.0, 255.0) as u8;
+        dst_px[3] = 255;
+    };
     for py in 0..h {
         let y_row = &y_plane[py * w..(py + 1) * w];
         let uv_row = &uv_plane[(py / 2) * uv_stride..((py / 2) + 1) * uv_stride];
         let dst_row = &mut out[py * w * 4..(py + 1) * w * 4];
-        for (px, (&y_sample, dst_px)) in y_row
-            .iter()
-            .zip(dst_row.chunks_exact_mut(4))
-            .enumerate()
-            .take(w)
-        {
-            let y = (f32::from(y_sample) - 16.0).max(0.0) * 1.164_383_6;
-            let uv_idx = (px / 2) * 2;
+        for pair in 0..pairs {
+            let uv_idx = pair * 2;
             let u = f32::from(uv_row[uv_idx]) - 128.0;
             let v = f32::from(uv_row[uv_idx + 1]) - 128.0;
-            let r = (y + 1.792_741 * v).round().clamp(0.0, 255.0) as u8;
-            let g = (y - 0.213_249 * u - 0.532_909 * v)
-                .round()
-                .clamp(0.0, 255.0) as u8;
-            let b = (y + 2.112_402 * u).round().clamp(0.0, 255.0) as u8;
-            dst_px[0] = r;
-            dst_px[1] = g;
-            dst_px[2] = b;
-            dst_px[3] = 255;
+            let rv = 1.792_741 * v;
+            let guv = 0.213_249 * u + 0.532_909 * v;
+            let bu = 2.112_402 * u;
+            let y_idx = pair * 2;
+            let dst_idx = pair * 8;
+            write_pixel(
+                y_row[y_idx],
+                rv,
+                guv,
+                bu,
+                &mut dst_row[dst_idx..dst_idx + 4],
+            );
+            write_pixel(
+                y_row[y_idx + 1],
+                rv,
+                guv,
+                bu,
+                &mut dst_row[dst_idx + 4..dst_idx + 8],
+            );
+        }
+        if odd {
+            let uv_idx = (pairs * 2).min(uv_row.len().saturating_sub(2));
+            let u = f32::from(uv_row[uv_idx]) - 128.0;
+            let v = f32::from(uv_row[uv_idx + 1]) - 128.0;
+            let rv = 1.792_741 * v;
+            let guv = 0.213_249 * u + 0.532_909 * v;
+            let bu = 2.112_402 * u;
+            let dst_idx = pairs * 8;
+            write_pixel(
+                y_row[w - 1],
+                rv,
+                guv,
+                bu,
+                &mut dst_row[dst_idx..dst_idx + 4],
+            );
         }
     }
     out
@@ -2542,6 +2609,43 @@ mod tests {
         let rgba = nv12_to_rgba_bt709(&y, &uv, 2, 2);
         assert_eq!(&rgba[0..4], &[0, 0, 0, 255]);
         assert_eq!(&rgba[8..12], &[255, 255, 255, 255]);
+
+        // 奇数宽度（3×2）：不越界且尾像素正确输出。
+        let y_odd = vec![16, 235, 235, 16, 235, 235];
+        let uv_odd = vec![128, 128];
+        let rgba_odd = nv12_to_rgba_bt709(&y_odd, &uv_odd, 3, 2);
+        assert_eq!(rgba_odd.len(), 3 * 2 * 4);
+        assert_eq!(&rgba_odd[0..4], &[0, 0, 0, 255]);
+        assert_eq!(&rgba_odd[4..8], &[255, 255, 255, 255]);
+        assert_eq!(&rgba_odd[8..12], &[255, 255, 255, 255]);
+    }
+
+    #[test]
+    fn select_memory_type_prefers_host_cached_over_uncached_wc() {
+        let host_wc = VkMemoryType {
+            property_flags: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
+            heap_index: 0,
+        };
+        let host_cached = VkMemoryType {
+            property_flags: VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+                | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+                | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+            heap_index: 1,
+        };
+        let preferred = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT
+            | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT
+            | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+        let required = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+
+        assert_eq!(
+            select_memory_type(&[host_wc, host_cached], 0b11, preferred, required),
+            Some(1)
+        );
+        assert_eq!(
+            select_memory_type(&[host_wc], 0b1, preferred, required),
+            Some(0)
+        );
     }
 
     #[test]

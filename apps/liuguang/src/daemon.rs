@@ -3300,13 +3300,25 @@ impl Runtime {
             let output_id = OutputId::new(key);
             if gpu_paused {
                 let _ = self.backend.release_dmabuf_surface(&output_id);
-            } else if let Some(snapshot) = pause_snapshot
-                && self.present_pause_snapshot(key, snapshot, snapshot_already_fitted)
-            {
-                self.backend.reclaim_idle_buffers();
             } else {
-                // 回读/提交失败时必须兜底释放合成器握持的 DMA-BUF，绝不泄漏显存。
-                let _ = self.backend.release_dmabuf_surface(&output_id);
+                let has_snapshot = pause_snapshot.is_some();
+                if let Some(snapshot) = pause_snapshot
+                    && self.present_pause_snapshot(key, snapshot, snapshot_already_fitted)
+                {
+                    tracing::info!(
+                        output = %key,
+                        "已提交暂停快照替代 DMA-BUF 表面（零黑屏释放显存）"
+                    );
+                    self.backend.reclaim_idle_buffers();
+                } else {
+                    tracing::warn!(
+                        output = %key,
+                        has_snapshot,
+                        "暂停快照不可用或提交失败，回退至 1x1 占位缓冲释放显存"
+                    );
+                    // 回读/提交失败时必须兜底释放合成器握持的 DMA-BUF，绝不泄漏显存。
+                    let _ = self.backend.release_dmabuf_surface(&output_id);
+                }
             }
             #[cfg(feature = "vaapi")]
             if !self.channels.values().any(|ch| ch.video.is_some()) {
@@ -3626,7 +3638,7 @@ impl Runtime {
             let fy = (sy + ((f64::from(dy) + 0.5) * sh / f64::from(dst_h)) - 0.5).clamp(0.0, max_y);
             let y0 = fy.floor() as usize;
             let y1 = (y0 + 1).min(frame.height as usize - 1);
-            let wy = fy - (y0 as f64);
+            let wy = (fy - (y0 as f64)) as f32;
             let row0 = y0 * src_stride;
             let row1 = y1 * src_stride;
             let dst_row = (dy as usize) * (dst_stride as usize);
@@ -3636,7 +3648,7 @@ impl Runtime {
                     (sx + ((f64::from(dx) + 0.5) * sw / f64::from(dst_w)) - 0.5).clamp(0.0, max_x);
                 let x0 = fx.floor() as usize;
                 let x1 = (x0 + 1).min(frame.width as usize - 1);
-                let wx = fx - (x0 as f64);
+                let wx = (fx - (x0 as f64)) as f32;
 
                 let i00 = row0 + x0 * 4;
                 let i10 = row0 + x1 * 4;
@@ -3649,17 +3661,13 @@ impl Runtime {
                 let w01 = (1.0 - wx) * wy;
                 let w11 = wx * wy;
                 for c in 0..3 {
-                    let v = f64::from(src_data[i00 + c]) * w00
-                        + f64::from(src_data[i10 + c]) * w10
-                        + f64::from(src_data[i01 + c]) * w01
-                        + f64::from(src_data[i11 + c]) * w11;
+                    let v = f32::from(src_data[i00 + c]) * w00
+                        + f32::from(src_data[i10 + c]) * w10
+                        + f32::from(src_data[i01 + c]) * w01
+                        + f32::from(src_data[i11 + c]) * w11;
                     out[out_idx + c] = v.round().clamp(0.0, 255.0) as u8;
                 }
-                out[out_idx + 3] = if frame.format == PixelFormat::Xrgb8888 {
-                    0
-                } else {
-                    255
-                };
+                out[out_idx + 3] = 0xFF;
             }
         }
 
@@ -3676,13 +3684,22 @@ impl Runtime {
     /// 同时保持与视频最后一帧完全一致的画质、亮度与构图，退出暂停/全屏时 0ms 零黑屏衔接。
     fn present_pause_snapshot(&mut self, key: &str, frame: CpuFrame, already_fitted: bool) -> bool {
         let output = OutputId::new(key);
-        let Ok(selection) = ModeSelection::parse(&self.config.display.mode) else {
-            return false;
+        let selection = match ModeSelection::parse(&self.config.display.mode) {
+            Ok(selection) => selection,
+            Err(error) => {
+                tracing::warn!(output = %key, error = %error, "暂停快照解析显示模式失败");
+                return false;
+            }
         };
-        let Ok(mode) = self.backend.resolve_mode(&output, &selection) else {
-            return false;
+        let mode = match self.backend.resolve_mode(&output, &selection) {
+            Ok(mode) => mode,
+            Err(error) => {
+                tracing::warn!(output = %key, error = %error, "暂停快照获取输出模式失败");
+                return false;
+            }
         };
-        if self.backend.set_mode(output, mode).is_err() {
+        if let Err(error) = self.backend.set_mode(output, mode) {
+            tracing::warn!(output = %key, error = %error, "暂停快照设置输出模式失败");
             return false;
         }
         let (frame, src, dst) = if already_fitted {
@@ -3761,11 +3778,28 @@ impl Runtime {
         match self.present_frame_fitted(key, DisplayFrame::Cpu(frame), src, dst) {
             Ok(()) => true,
             Err(error) if error.detail_code.as_deref() == Some(THROTTLED_CODE) => {
-                std::thread::sleep(Duration::from_millis(40));
-                self.present_frame_fitted(key, DisplayFrame::Cpu(retry), src, dst)
-                    .is_ok()
+                std::thread::sleep(Duration::from_millis(60));
+                match self.present_frame_fitted(key, DisplayFrame::Cpu(retry), src, dst) {
+                    Ok(()) => true,
+                    Err(retry_err) => {
+                        tracing::warn!(
+                            output = %key,
+                            error = %retry_err.message,
+                            "暂停快照背压重试提交失败"
+                        );
+                        false
+                    }
+                }
             }
-            Err(_) => false,
+            Err(error) => {
+                tracing::warn!(
+                    output = %key,
+                    error = %error.message,
+                    code = ?error.detail_code,
+                    "暂停快照提交失败"
+                );
+                false
+            }
         }
     }
 

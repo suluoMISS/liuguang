@@ -699,7 +699,13 @@ impl PrefetchSource for VaapiPipeline {
     }
 
     fn readback(&mut self) -> Option<(u32, u32, Vec<u8>)> {
-        self.pipeline.readback().ok()
+        match self.pipeline.readback() {
+            Ok(frame) => Some(frame),
+            Err(error) => {
+                tracing::warn!(error = %error, "暂停快照 GPU 回读失败");
+                None
+            }
+        }
     }
 }
 
@@ -766,7 +772,12 @@ impl PrefetchControl {
         self.unpark();
         match rx.recv_timeout(timeout) {
             Ok(frame) => frame,
-            Err(_) => {
+            Err(error) => {
+                tracing::warn!(
+                    timeout_ms = timeout.as_millis() as u64,
+                    reason = %error,
+                    "暂停快照回读超时或通道断开"
+                );
                 if let Ok(mut slot) = self.snapshot_req.lock() {
                     *slot = None;
                 }
@@ -1605,9 +1616,15 @@ impl FrameProducer for VaapiProducer {
 
     fn snapshot_last_frame(&mut self) -> Option<CpuFrame> {
         let (width, height, rgba) = match self.pipeline.as_mut() {
-            Some(Pipeline::Local(pipeline)) => pipeline.readback().ok()?,
+            Some(Pipeline::Local(pipeline)) => match pipeline.readback() {
+                Ok(frame) => frame,
+                Err(error) => {
+                    tracing::warn!(error = %error, "暂停快照同步 GPU 回读失败");
+                    return None;
+                }
+            },
             Some(Pipeline::Prefetch(prefetch)) => {
-                prefetch.ctl.request_snapshot(Duration::from_millis(500))?
+                prefetch.ctl.request_snapshot(Duration::from_millis(1500))?
             }
             None => return None,
         };
@@ -1615,7 +1632,7 @@ impl FrameProducer for VaapiProducer {
     }
 }
 
-/// 将 `glReadPixels(GL_RGBA)` 的自上而下像素就地转换成 `wl_shm` 直通所需的 `Xrgb8888`（`[B, G, R, 0]`）。
+/// 将 `glReadPixels(GL_RGBA)` 或 Vulkan 回读的自上而下像素就地转换成 `wl_shm` 直通所需的 `Xrgb8888`（`[B, G, R, 0xFF]`）。
 fn rgba_to_xrgb_frame(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<CpuFrame> {
     if width == 0 || height == 0 {
         return None;
@@ -1628,7 +1645,7 @@ fn rgba_to_xrgb_frame(width: u32, height: u32, mut rgba: Vec<u8>) -> Option<CpuF
     rgba.truncate(expected);
     for px in rgba.chunks_exact_mut(4) {
         px.swap(0, 2);
-        px[3] = 0;
+        px[3] = 0xFF;
     }
     Some(CpuFrame {
         width,
@@ -1952,14 +1969,14 @@ mod tests {
     }
 
     #[test]
-    fn rgba_to_xrgb_frame_swaps_rb_and_clears_alpha() {
+    fn rgba_to_xrgb_frame_swaps_rb_and_sets_opaque_alpha() {
         let frame = rgba_to_xrgb_frame(2, 1, vec![10, 20, 30, 255, 40, 50, 60, 128])
             .expect("有效 RGBA 缓冲应成功转换为 Xrgb8888");
         assert_eq!(frame.width, 2);
         assert_eq!(frame.height, 1);
         assert_eq!(frame.stride, 8);
         assert_eq!(frame.format, PixelFormat::Xrgb8888);
-        assert_eq!(&*frame.data, &[30, 20, 10, 0, 60, 50, 40, 0]);
+        assert_eq!(&*frame.data, &[30, 20, 10, 255, 60, 50, 40, 255]);
         assert!(rgba_to_xrgb_frame(0, 1, vec![1, 2, 3, 4]).is_none());
         assert!(rgba_to_xrgb_frame(2, 2, vec![1; 12]).is_none());
     }
