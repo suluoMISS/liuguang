@@ -29,7 +29,7 @@ vsync = true                    # 生效：true=阻塞提交等 flip（对齐 vb
 
 [media]
 hardware_decode = "auto"        # auto | required | disabled（生效：映射解码策略）
-preferred_decoder = "vaapi"     # [未生效] 解码器按元素可用性 + VA 能力探测决定
+preferred_decoder = "auto"      # auto | vulkan | vaapi | software（auto 按显卡选择：NVIDIA/AMD 优先 Vulkan Video，Intel 优先 VA-API）
 video_fps_limit = 0             # 0 = 跟随源帧率（不超过输出刷新率）；写固定值会主动跳帧
 mute = true                     # 生效（管线本就不输出音频）；false（要求放音）[未生效]
 software_decode_fallback = true # 生效（与 hardware_decode 共同构成解码策略）
@@ -127,7 +127,7 @@ offset_x = 0.0                  # 输出像素
 offset_y = 0.0                  # 输出像素
 # fallback_image = "/srv/wallpapers/fallback.png"  # 缺省不设后备图
 # rotation = "90"               # "0" | "90" | "180" | "270"（顺时针）
-# brightness = 1.0              # 亮度倍率 0.1..=1.0（1.0 = 原始，实时生效，只压暗不过曝）
+# brightness = 1.0              # 亮度倍率 0.1..=1.5（1.0 = 原始，实时生效）
 # media_directory = "/srv/media2" # 本输出独立播放列表目录（缺省 slideshow.directory）
 # interval_seconds = 300        # 本输出独立轮换间隔
 # order = "sequential"          # 本输出独立顺序：sequential | shuffle

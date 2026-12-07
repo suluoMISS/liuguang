@@ -189,11 +189,19 @@ pub const Window = struct {
     pub fn flush(self: *Window) void {
         _ = c.wl_display_flush(self.display);
     }
-    pub fn dispatch(self: *Window) bool {
-        if (c.wl_display_prepare_read(self.display) == 0) {
-            if (c.wl_display_read_events(self.display) < 0) return false;
+    pub fn prepareRead(self: *Window) bool {
+        while (c.wl_display_prepare_read(self.display) != 0) {
+            if (c.wl_display_dispatch_pending(self.display) < 0) return false;
         }
+        _ = c.wl_display_flush(self.display);
+        return true;
+    }
+    pub fn readAndDispatch(self: *Window) bool {
+        if (c.wl_display_read_events(self.display) < 0) return false;
         return c.wl_display_dispatch_pending(self.display) >= 0;
+    }
+    pub fn cancelRead(self: *Window) void {
+        c.wl_display_cancel_read(self.display);
     }
     pub fn setFrostedGlass(self: *Window, on: bool) void {
         if (self.frosted == on and self.frosted_applied != null) return;
@@ -240,7 +248,7 @@ pub const Window = struct {
             at,
             .{ .display = self.display, .window = self.surface.? },
             .{ .width = phys_w, .height = phys_h, .scale = self.scale },
-            .{ .present = .mailbox, .images = 3, .spare = false },
+            .{ .present = .mailbox, .images = 2, .spare = false },
         ) catch return null;
         self.canvas = cv;
         self.text.setScale(at, self.scale);
@@ -258,10 +266,11 @@ pub const Window = struct {
         }
         const shown = cv.frame(now_ns, bg);
         self.more = shown.more;
-        if (shown.drawn) {
+        if (shown.drawn or !cv.target.changed()) {
             self.dirty = false;
             self.gpu_dirty = false;
-        } else if (armed_cb and self.frame_cb != null) {
+        }
+        if (!shown.drawn and armed_cb and self.frame_cb != null) {
             c.wl_callback_destroy(self.frame_cb.?);
             self.frame_cb = null;
         }
@@ -270,7 +279,10 @@ pub const Window = struct {
     }
     /// Runs off the scroll hot path (called from an idle timer ~800ms after activity stops).
     pub fn idleTrim(self: *Window) void {
-        if (self.canvas) |cv| cv.pictureTrim(24 << 20);
+        if (self.canvas) |cv| {
+            cv.pictureTrim(16 << 20);
+            cv.trim();
+        }
         self.text.trimIdle();
         _ = malloc_trim(0);
     }

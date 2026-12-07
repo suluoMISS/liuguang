@@ -75,6 +75,14 @@ pub const ChannelInfo = struct {
     present_total: u64 = 0,
     fps: f64 = 0.0,
 };
+pub const OutputInfo = struct {
+    name: []const u8,
+    connected: bool = true,
+    mode: []const u8 = "preferred",
+    width: u32 = 0,
+    height: u32 = 0,
+    state: []const u8 = "Idle",
+};
 pub const SourceInfo = struct {
     id: []const u8,
     path: []const u8,
@@ -119,6 +127,11 @@ pub const ToastKind = enum {
     locale_system,
     locale_zh,
     locale_en,
+    vram_invalid,
+    pl_dup_entry,
+    media_unsupported,
+    media_preparing,
+    custom_error,
 
     pub fn text(self: ToastKind, lang: core.locale.Lang) []const u8 {
         return switch (self) {
@@ -147,6 +160,11 @@ pub const ToastKind = enum {
             .locale_system => core.locale.pick(lang, "界面语言：跟随系统", "Interface language: Follow system"),
             .locale_zh => "界面语言：简体中文",
             .locale_en => "Interface language: English",
+            .vram_invalid => core.locale.pick(lang, "显存暂停阈值必须高于恢复阈值（或设为 0 禁用）", "VRAM pause threshold must exceed resume threshold (or 0 to disable)"),
+            .pl_dup_entry => core.locale.pick(lang, "该壁纸已在当前播放列表中", "Item is already in this playlist"),
+            .media_unsupported => core.locale.pick(lang, "该媒体格式不受支持，无法应用", "This media format is unsupported"),
+            .media_preparing => core.locale.pick(lang, "正在后台转码准备，完成后将自动应用…", "Preparing media in background; will auto-apply when ready…"),
+            .custom_error => core.locale.pick(lang, "操作失败", "Operation failed"),
         };
     }
 };
@@ -164,6 +182,7 @@ pub const AppState = struct {
     prefs: cfg.Prefs,
     pal: theme.Palette = .{},
     status_snap: JsonSnap = .{},
+    outputs_snap: JsonSnap = .{},
     media_snap: JsonSnap = .{},
     sources_snap: JsonSnap = .{},
     playlists_snap: JsonSnap = .{},
@@ -171,6 +190,7 @@ pub const AppState = struct {
     media: std.ArrayList(MediaItem) = .empty,
     filtered: std.ArrayList(usize) = .empty,
     channels: std.ArrayList(ChannelInfo) = .empty,
+    outputs: std.ArrayList(OutputInfo) = .empty,
     sources: std.ArrayList(SourceInfo) = .empty,
     playlists: std.ArrayList(PlaylistItem) = .empty,
     selected_id_buf: [4096]u8 = undefined,
@@ -220,12 +240,19 @@ pub const AppState = struct {
     bri_slider_w: f32 = 287,
     hover_card_idx: ?usize = null,
     hover_since_ns: u64 = 0,
+    hover_last_step_ns: u64 = 0,
     hover_preview_at_ms: u64 = 0,
+    last_card_click_idx: ?usize = null,
+    last_card_click_ns: u64 = 0,
+    transform_pending: bool = false,
+    transform_last_send_ns: u64 = 0,
     ctx_menu_idx: ?usize = null,
     ctx_menu_x: f32 = 0,
     ctx_menu_y: f32 = 0,
     show_shortcuts: bool = false,
     show_about_modal: bool = false,
+    confirm_delete_playlist: bool = false,
+    playlist_dirty: bool = false,
     show_telemetry: bool = false,
     open_dropdown: u32 = 0,
     dd_x: f32 = 0,
@@ -244,6 +271,10 @@ pub const AppState = struct {
     transcode_disk_bytes: u64 = 0,
     prepare_progress: u8 = 0,
     prepare_active: bool = false,
+    prepare_path_buf: [4096]u8 = undefined,
+    prepare_path_len: usize = 0,
+    pending_apply_buf: [4096]u8 = undefined,
+    pending_apply_len: usize = 0,
     demo_prepare_arg: ?[]const u8 = null,
     demo_apply_arg: ?[]const u8 = null,
     demo_done: bool = false,
@@ -251,6 +282,13 @@ pub const AppState = struct {
     // History stack (64 items, ← key)
     history: std.ArrayList([]u8) = .empty,
     offline_notice: bool = false,
+    error_notice_buf: [256]u8 = @splat(0),
+    error_notice_len: usize = 0,
+    last_err_toast_buf: [256]u8 = @splat(0),
+    last_err_toast_len: usize = 0,
+    last_err_toast_ns: u64 = 0,
+    custom_toast_buf: [256]u8 = @splat(0),
+    custom_toast_len: usize = 0,
     toast_kind: ?ToastKind = null,
     toast_until_ns: u64 = 0,
     // In-flight thumbnail timestamps (auto-recovers evicted/dropped thumbs!) & dynamic accent cache.
@@ -307,6 +345,7 @@ pub const AppState = struct {
         self.media.deinit(self.gpa);
         self.filtered.deinit(self.gpa);
         self.channels.deinit(self.gpa);
+        self.outputs.deinit(self.gpa);
         self.sources.deinit(self.gpa);
         for (self.playlists.items) |*p| p.deinit(self.gpa);
         self.playlists.deinit(self.gpa);
@@ -315,6 +354,7 @@ pub const AppState = struct {
         self.requested_thumbs.deinit(self.gpa);
         self.thumb_accents.deinit(self.gpa);
         self.status_snap.reset(self.gpa);
+        self.outputs_snap.reset(self.gpa);
         self.media_snap.reset(self.gpa);
         self.sources_snap.reset(self.gpa);
         self.playlists_snap.reset(self.gpa);
@@ -368,9 +408,47 @@ pub const AppState = struct {
         const n = @min(self.selected_id_buf.len, id.len);
         self.selected_id_len = if (std.fmt.bufPrint(&self.selected_id_buf, "{s}", .{id[0..n]})) |s| s.len else |_| 0;
     }
+    pub fn connectedOutputCount(self: *const AppState) usize {
+        var n: usize = 0;
+        for (self.outputs.items) |o| {
+            if (o.connected) n += 1;
+        }
+        return if (n > 0) n else self.channels.items.len;
+    }
+    pub fn connectedOutputNameAt(self: *const AppState, want_idx: usize) ?[]const u8 {
+        var n: usize = 0;
+        for (self.outputs.items) |o| {
+            if (!o.connected) continue;
+            if (n == want_idx) return o.name;
+            n += 1;
+        }
+        if (n == 0 and want_idx < self.channels.items.len) return self.channels.items[want_idx].output;
+        return null;
+    }
     pub fn targetOutput(self: *const AppState) ?[]const u8 {
-        if (self.active_output_idx == 0 or self.active_output_idx > self.channels.items.len) return null;
-        return self.channels.items[self.active_output_idx - 1].output;
+        if (self.active_output_idx == 0) return null;
+        return self.connectedOutputNameAt(self.active_output_idx - 1);
+    }
+    pub fn errorNotice(self: *const AppState) []const u8 {
+        return self.error_notice_buf[0..self.error_notice_len];
+    }
+    pub fn setErrorNotice(self: *AppState, msg: []const u8) void {
+        self.error_notice_len = core.pathguard.copyToBuf(&self.error_notice_buf, msg);
+    }
+    pub fn clearErrorNotice(self: *AppState) void {
+        self.error_notice_len = 0;
+    }
+    pub fn preparePath(self: *const AppState) []const u8 {
+        return self.prepare_path_buf[0..self.prepare_path_len];
+    }
+    pub fn setPreparePath(self: *AppState, p: []const u8) void {
+        self.prepare_path_len = core.pathguard.copyToBuf(&self.prepare_path_buf, p);
+    }
+    pub fn pendingApplyPath(self: *const AppState) []const u8 {
+        return self.pending_apply_buf[0..self.pending_apply_len];
+    }
+    pub fn setPendingApplyPath(self: *AppState, p: []const u8) void {
+        self.pending_apply_len = core.pathguard.copyToBuf(&self.pending_apply_buf, p);
     }
     pub fn pushHistory(self: *AppState, path: []const u8) void {
         if (self.history.items.len > 0 and std.mem.eql(u8, self.history.items[self.history.items.len - 1], path)) return;
@@ -523,6 +601,7 @@ pub fn applySettingsObj(gpa: std.mem.Allocator, conf: *cfg.Config, obj: std.json
         conf.slideshow_interval_seconds = @intCast(n);
     };
     if (ju.getOptBool(obj, "pause_on_fullscreen")) |b| conf.pause_on_fullscreen = b;
+    if (ju.getOptBool(obj, "pause_on_maximized")) |b| conf.pause_on_maximized = b;
     if (ju.getOptBool(obj, "pause_when_display_off")) |b| conf.pause_when_display_off = b;
     if (ju.getOptBool(obj, "detect_games")) |b| conf.detect_games = b;
     if (ju.getOptBool(obj, "pause_on_battery")) |b| conf.pause_on_battery = b;
@@ -533,14 +612,22 @@ pub fn applySettingsObj(gpa: std.mem.Allocator, conf: *cfg.Config, obj: std.json
     if (ju.getOptInt(obj, "resume_when_gpu_memory_below")) |n| if (n >= 0 and n <= 100) {
         conf.resume_when_gpu_memory_below = @intCast(n);
     };
+    if (ju.getOptStr(obj, "hardware_decode")) |s| if (cfg.matchOneOf(s, &.{ "auto", "required", "disabled", "off" })) |m| {
+        conf.hardware_decode = m;
+    };
+    if (ju.getOptStr(obj, "preferred_decoder")) |s| if (cfg.matchOneOf(s, &.{ "auto", "vulkan", "vaapi", "vaapi-force", "cuda", "nvdec", "software" })) |m| {
+        conf.preferred_decoder = m;
+    };
     if (ju.getOptStr(obj, "video_dmabuf_rgb")) |s| if (cfg.matchOneOf(s, &.{ "auto", "always", "never" })) |m| {
         conf.video_dmabuf_rgb = m;
     };
     if (ju.getOptStr(obj, "video_vaapi")) |s| {
         const t = std.mem.trim(u8, s, " \t\r\n");
-        if (t.len > 0) if (conf.intern(t)) |v| {
+        if (t.len == 0) {
+            conf.video_vaapi = "auto";
+        } else if (conf.intern(t)) |v| {
             conf.video_vaapi = v;
-        } else |_| {};
+        } else |_| {}
     }
     if (ju.getOptStr(obj, "hdr_tonemap")) |s| if (cfg.matchOneOf(s, &.{ "auto", "hable", "mobius", "reinhard", "none" })) |m| {
         conf.hdr_tonemap = m;
@@ -550,6 +637,19 @@ pub fn applySettingsObj(gpa: std.mem.Allocator, conf: *cfg.Config, obj: std.json
     };
     if (ju.getOptStr(obj, "transcode_encoder")) |s| if (cfg.matchOneOf(s, &.{ "auto", "gpu", "cpu" })) |m| {
         conf.transcode_encoder = m;
+    };
+    if (ju.getOptBool(obj, "transition_enabled")) |b| conf.transition_enabled = b;
+    if (ju.getOptInt(obj, "transition_duration_ms")) |n| if (n >= 0 and n <= cfg.MAX_TRANSITION_DURATION_MS) {
+        conf.transition_duration_ms = @intCast(n);
+    };
+    if (ju.getOptStr(obj, "transition_effect")) |s| if (cfg.matchOneOf(s, &.{ "none", "fade", "slide", "wipe", "circle", "random" })) |m| {
+        conf.transition_effect = m;
+    };
+    if (ju.getOptStr(obj, "transition_easing")) |s| if (cfg.matchOneOf(s, &.{ "linear", "ease-in", "ease-out", "ease-in-out" })) |m| {
+        conf.transition_easing = m;
+    };
+    if (ju.getOptStr(obj, "transition_direction")) |s| if (cfg.matchOneOf(s, &.{ "left", "right", "up", "down" })) |m| {
+        conf.transition_direction = m;
     };
     if (obj.get("game_processes")) |v| replaceJsonStrList(gpa, conf, &conf.game_processes, v);
     if (obj.get("game_ignore_processes")) |v| replaceJsonStrList(gpa, conf, &conf.game_ignore_processes, v);
@@ -570,4 +670,28 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
         if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
     }
     return false;
+}
+
+test "popUtf8 deletes whole CJK codepoints and applySettingsObj normalizes fields" {
+    var buf: [32]u8 = @splat(0);
+    const init_s = "流光a";
+    var len = core.pathguard.copyToBuf(&buf, init_s);
+    popUtf8(&buf, &len);
+    try std.testing.expectEqualStrings("流光", buf[0..len]);
+    popUtf8(&buf, &len);
+    try std.testing.expectEqualStrings("流", buf[0..len]);
+    popUtf8(&buf, &len);
+    try std.testing.expectEqual(@as(usize, 0), len);
+
+    const gpa = std.testing.allocator;
+    var conf = try cfg.Config.initDefault(gpa);
+    defer conf.deinit(gpa);
+    const raw = "{\"video_vaapi\":\"   \",\"hardware_decode\":\"required\",\"preferred_decoder\":\"vulkan\",\"pause_on_maximized\":true}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, raw, .{});
+    defer parsed.deinit();
+    applySettingsObj(gpa, &conf, parsed.value.object);
+    try std.testing.expectEqualStrings("auto", conf.video_vaapi);
+    try std.testing.expectEqualStrings("required", conf.hardware_decode);
+    try std.testing.expectEqualStrings("vulkan", conf.preferred_decoder);
+    try std.testing.expect(conf.pause_on_maximized);
 }

@@ -5,6 +5,33 @@ const linux = std.os.linux;
 const core = @import("core");
 const pg = core.pathguard;
 const media = @import("media.zig");
+const Dirent = extern struct { d_ino: u64, d_off: i64, d_reclen: u16, d_type: u8, d_name: [256]u8 };
+extern "c" fn opendir(path: [*:0]const u8) ?*anyopaque;
+extern "c" fn readdir(dir: *anyopaque) ?*Dirent;
+extern "c" fn closedir(dir: *anyopaque) c_int;
+
+pub fn sweepStaleTemps(dir_path: []const u8, needle: []const u8) void {
+    var dz_buf: [4096]u8 = undefined;
+    const dz = pg.toZ(&dz_buf, dir_path) catch return;
+    const dp = opendir(dz.ptr) orelse return;
+    defer _ = closedir(dp);
+    while (readdir(dp)) |ent| {
+        const nm = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
+        if (std.mem.eql(u8, nm, ".") or std.mem.eql(u8, nm, "..")) continue;
+        if (std.mem.indexOf(u8, nm, needle) == null) continue;
+        var fbuf: [4096]u8 = undefined;
+        const fz = pg.fmtZ(&fbuf, "{s}/{s}", .{ std.mem.trimEnd(u8, dir_path, "/"), nm }) catch continue;
+        _ = linux.unlink(fz.ptr);
+    }
+}
+
+pub const PollFinished = struct {
+    source_path: []const u8,
+    cache_path: []const u8,
+    ok: bool,
+    err_msg: []const u8,
+};
+
 pub const JobState = enum {
     queued,
     running,
@@ -21,21 +48,42 @@ pub const TranscodeJob = struct {
     state: JobState = .queued,
     progress: u8 = 0,
     pid: i32 = -1,
+    prog_fd: i32 = -1,
+    err_fd: i32 = -1,
+    duration_ms: u64 = 0,
+    started_ns: u64 = 0,
+    last_activity_ns: u64 = 0,
+    prog_buf: [256]u8 = @splat(0),
+    prog_len: usize = 0,
+    err_buf: [256]u8 = @splat(0),
+    err_len: usize = 0,
     err_msg: ?[]const u8 = null,
     is_hdr: bool = false,
     is_high_bit: bool = false,
     src_width: u32 = 0,
     can_fallback_cpu: bool = false,
     used_fallback: bool = false,
+    reported: bool = false,
     pub fn deinit(self: *TranscodeJob, gpa: std.mem.Allocator) void {
         self.terminate();
         gpa.free(self.source_path);
         gpa.free(self.cache_path);
         gpa.free(self.part_path);
     }
+    fn closePipes(self: *TranscodeJob) void {
+        if (self.prog_fd >= 0) {
+            _ = linux.close(self.prog_fd);
+            self.prog_fd = -1;
+        }
+        if (self.err_fd >= 0) {
+            _ = linux.close(self.err_fd);
+            self.err_fd = -1;
+        }
+    }
     /// Terminates entire process group via direct linux.kill(-pgid, SIGTERM).
     /// Fixes P1 Bug #14 where spawning external `kill` failed silently under minimal PATH.
     pub fn terminate(self: *TranscodeJob) void {
+        self.closePipes();
         if (self.pid > 0) {
             _ = linux.kill(-self.pid, linux.SIG.TERM);
             var status: i32 = 0;
@@ -141,6 +189,7 @@ pub const Transcoder = struct {
             .source_path = try pg.fmtInto(gpa, "{s}", .{source_path}),
             .cache_path = out_path,
             .part_path = part_path,
+            .duration_ms = pinfo.duration_ms,
             .is_hdr = pinfo.is_hdr,
             .is_high_bit = is_high_bit,
             .src_width = pinfo.width,
@@ -151,21 +200,35 @@ pub const Transcoder = struct {
         } else if (!force and fileReady(out_path)) {
             job.state = .ready;
             job.progress = 100;
+            job.reported = true;
         } else {
             try spawnFfmpeg(&job, config, false);
         }
         try self.jobs.append(gpa, job);
         return &self.jobs.items[self.jobs.items.len - 1];
     }
-    pub fn pollAll(self: *Transcoder, config: *const core.config.Config) bool {
-        var any_finished = false;
+    pub fn pollAllNotify(self: *Transcoder, config: *const core.config.Config, out_buf: []PollFinished) usize {
+        var cnt: usize = 0;
         for (self.jobs.items) |*j| {
-            if (j.state == .running) {
-                self.pollJob(j, config);
-                if (j.state == .ready or j.state == .failed) any_finished = true;
+            if (j.state == .running) self.pollJob(j, config);
+            if (!j.reported and (j.state == .ready or j.state == .failed)) {
+                j.reported = true;
+                if (cnt < out_buf.len) {
+                    out_buf[cnt] = .{
+                        .source_path = j.source_path,
+                        .cache_path = j.cache_path,
+                        .ok = (j.state == .ready),
+                        .err_msg = j.err_msg orelse (if (j.err_len > 0) j.err_buf[0..j.err_len] else "transcode failed"),
+                    };
+                    cnt += 1;
+                }
             }
         }
-        return any_finished;
+        return cnt;
+    }
+    pub fn pollAll(self: *Transcoder, config: *const core.config.Config) bool {
+        var tmp: [8]PollFinished = undefined;
+        return self.pollAllNotify(config, &tmp) > 0;
     }
     pub fn hasActive(self: *const Transcoder) bool {
         for (self.jobs.items) |j| {
@@ -173,15 +236,73 @@ pub const Transcoder = struct {
         }
         return false;
     }
+    fn drainProgressPipe(j: *TranscodeJob, now_ns: u64) void {
+        if (j.prog_fd < 0) return;
+        var tmp: [512]u8 = undefined;
+        while (true) {
+            const nr = linux.read(j.prog_fd, &tmp, tmp.len);
+            if (linux.errno(nr) != .SUCCESS or nr == 0) break;
+            j.last_activity_ns = now_ns;
+            for (tmp[0..nr]) |ch| {
+                if (ch == '\n' or ch == '\r') {
+                    const line = std.mem.trim(u8, j.prog_buf[0..j.prog_len], " \t");
+                    if (std.mem.startsWith(u8, line, "out_time_us=") or std.mem.startsWith(u8, line, "out_time_ms=")) {
+                        const val_s = line[12..];
+                        if (std.fmt.parseInt(i64, val_s, 10)) |us| {
+                            if (us > 0 and j.duration_ms > 0) {
+                                const pct_u64 = (@as(u64, @intCast(us)) * 100) / (j.duration_ms * 1000);
+                                j.progress = @intCast(std.math.clamp(pct_u64, 1, 99));
+                            } else if (us > 0 and j.progress < 95) {
+                                j.progress = @min(95, j.progress + 1);
+                            }
+                        } else |_| {}
+                    }
+                    j.prog_len = 0;
+                } else if (j.prog_len < j.prog_buf.len) {
+                    j.prog_buf[j.prog_len] = ch;
+                    j.prog_len += 1;
+                }
+            }
+        }
+    }
+    fn drainErrPipe(j: *TranscodeJob) void {
+        if (j.err_fd < 0) return;
+        var tmp: [256]u8 = undefined;
+        while (true) {
+            const nr = linux.read(j.err_fd, &tmp, tmp.len);
+            if (linux.errno(nr) != .SUCCESS or nr == 0) break;
+            const trimmed = std.mem.trim(u8, tmp[0..nr], " \t\r\n");
+            if (trimmed.len > 0) {
+                j.err_len = pg.copyToBuf(&j.err_buf, trimmed);
+            }
+        }
+    }
     fn pollJob(_: *Transcoder, j: *TranscodeJob, config: *const core.config.Config) void {
         if (j.pid <= 0) return;
+        const now_ns = core.loop.monoNs();
+        drainProgressPipe(j, now_ns);
+        drainErrPipe(j);
         var status: i32 = 0;
         const rc = linux.waitpid(j.pid, &status, linux.W.NOHANG);
         if (linux.errno(rc) != .SUCCESS or rc == 0) {
-            if (j.progress < 90) j.progress += 5;
+            const elapsed = now_ns -| j.started_ns;
+            const stalled = now_ns -| j.last_activity_ns;
+            if (elapsed >= 20 * 60 * std.time.ns_per_s or stalled >= 90 * std.time.ns_per_s) {
+                _ = linux.kill(-j.pid, linux.SIG.KILL);
+                _ = linux.waitpid(j.pid, &status, 0);
+                j.pid = -1;
+                j.closePipes();
+                var pbuf: [4096]u8 = undefined;
+                if (pg.toZ(&pbuf, j.part_path)) |pz| _ = linux.unlink(pz.ptr) else |_| {}
+                j.err_msg = "transcode timed out";
+                j.state = .failed;
+            }
             return;
         }
         j.pid = -1;
+        drainProgressPipe(j, now_ns);
+        drainErrPipe(j);
+        j.closePipes();
         const ustat: u32 = @bitCast(status);
         var pbuf: [4096]u8 = undefined;
         var dbuf: [4096]u8 = undefined;
@@ -197,12 +318,16 @@ pub const Transcoder = struct {
             // Automatic 1-shot CPU fallback only when transcode_encoder == "auto" (never when "gpu").
             if (j.can_fallback_cpu and !j.used_fallback) {
                 j.used_fallback = true;
-                j.progress = 10;
+                j.progress = 1;
+                j.err_len = 0;
+                j.err_msg = null;
                 spawnFfmpeg(j, config, true) catch {
                     j.state = .failed;
+                    if (j.err_len > 0) j.err_msg = j.err_buf[0..j.err_len];
                 };
             } else {
                 j.state = .failed;
+                if (j.err_len > 0) j.err_msg = j.err_buf[0..j.err_len] else if (j.err_msg == null) j.err_msg = "ffmpeg transcode failed";
             }
         }
     }
@@ -439,8 +564,17 @@ fn spawnFfmpeg(job: *TranscodeJob, config: *const core.config.Config, force_cpu_
     var prog_buf: [4096]u8 = undefined;
     const prog_z = try pg.toZ(&prog_buf, prog_name);
 
+    var prog_pipe = [2]i32{ -1, -1 };
+    var err_pipe = [2]i32{ -1, -1 };
+    if (linux.errno(linux.pipe2(&prog_pipe, .{ .CLOEXEC = true })) != .SUCCESS) prog_pipe = .{ -1, -1 };
+    if (linux.errno(linux.pipe2(&err_pipe, .{ .CLOEXEC = true })) != .SUCCESS) err_pipe = .{ -1, -1 };
+
     const pid_rc = linux.fork();
     if (linux.errno(pid_rc) != .SUCCESS) {
+        if (prog_pipe[0] >= 0) _ = linux.close(prog_pipe[0]);
+        if (prog_pipe[1] >= 0) _ = linux.close(prog_pipe[1]);
+        if (err_pipe[0] >= 0) _ = linux.close(err_pipe[0]);
+        if (err_pipe[1] >= 0) _ = linux.close(err_pipe[1]);
         job.state = .failed;
         return;
     }
@@ -451,15 +585,25 @@ fn spawnFfmpeg(job: *TranscodeJob, config: *const core.config.Config, force_cpu_
         if (linux.errno(devnull) == .SUCCESS) {
             const dn: i32 = @intCast(devnull);
             _ = linux.dup2(dn, 0);
-            _ = linux.dup2(dn, 1);
-            _ = linux.dup2(dn, 2);
+            if (prog_pipe[1] < 0) _ = linux.dup2(dn, 1);
+            if (err_pipe[1] < 0) _ = linux.dup2(dn, 2);
             _ = linux.close(dn);
         }
-        var args: [40:null]?[*:0]const u8 = @splat(null);
+        if (prog_pipe[0] >= 0) _ = linux.close(prog_pipe[0]);
+        if (prog_pipe[1] >= 0) {
+            _ = linux.dup2(prog_pipe[1], 1);
+            _ = linux.close(prog_pipe[1]);
+        }
+        if (err_pipe[0] >= 0) _ = linux.close(err_pipe[0]);
+        if (err_pipe[1] >= 0) {
+            _ = linux.dup2(err_pipe[1], 2);
+            _ = linux.close(err_pipe[1]);
+        }
+        var args: [48:null]?[*:0]const u8 = @splat(null);
         var n: usize = 0;
         const push = struct {
-            fn f(arr: *[40:null]?[*:0]const u8, cnt: *usize, s: [*:0]const u8) void {
-                if (cnt.* < 39) {
+            fn f(arr: *[48:null]?[*:0]const u8, cnt: *usize, s: [*:0]const u8) void {
+                if (cnt.* < 47) {
                     arr[cnt.*] = s;
                     cnt.* += 1;
                 }
@@ -467,6 +611,11 @@ fn spawnFfmpeg(job: *TranscodeJob, config: *const core.config.Config, force_cpu_
         }.f;
         push(&args, &n, prog_z.ptr);
         push(&args, &n, "-hide_banner");
+        push(&args, &n, "-loglevel");
+        push(&args, &n, "error");
+        push(&args, &n, "-progress");
+        push(&args, &n, "pipe:1");
+        push(&args, &n, "-nostats");
         push(&args, &n, "-y");
         push(&args, &n, "-nostdin");
         if (plan.use_vaapi_upload and plan.vaapi_dev_len > 0) {
@@ -506,9 +655,23 @@ fn spawnFfmpeg(job: *TranscodeJob, config: *const core.config.Config, force_cpu_
         push(&args, &n, part_z.ptr);
         core.proc.execSearch(prog_name, &args);
     }
+    if (prog_pipe[1] >= 0) _ = linux.close(prog_pipe[1]);
+    if (err_pipe[1] >= 0) _ = linux.close(err_pipe[1]);
+    job.closePipes();
+    if (prog_pipe[0] >= 0) {
+        _ = linux.fcntl(prog_pipe[0], linux.F.SETFL, @as(u32, @bitCast(linux.O{ .NONBLOCK = true })));
+        job.prog_fd = prog_pipe[0];
+    }
+    if (err_pipe[0] >= 0) {
+        _ = linux.fcntl(err_pipe[0], linux.F.SETFL, @as(u32, @bitCast(linux.O{ .NONBLOCK = true })));
+        job.err_fd = err_pipe[0];
+    }
     job.pid = pid;
     job.state = .running;
-    job.progress = 15;
+    job.progress = 1;
+    job.prog_len = 0;
+    job.started_ns = core.loop.monoNs();
+    job.last_activity_ns = job.started_ns;
 }
 
 test "transcode plan wires HDR tonemap, GPU/CPU encoders, bitrate, and cache key sensitivity" {

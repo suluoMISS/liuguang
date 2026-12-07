@@ -33,7 +33,7 @@ pub const HyprMon = struct {
 pub const WlOutState = struct {
     fullscreen: bool = false,
     maximized: bool = false,
-    dpms_off: bool = false,
+    dpms_off: ?bool = null,
 };
 pub const CpuPressureReading = struct {
     active: bool = false,
@@ -58,6 +58,8 @@ pub const PolicyMonitor = struct {
     display_off: bool = false,
     on_battery: bool = false,
     game_running: bool = false,
+    game_hit_streak: u8 = 0,
+    game_miss_streak: u8 = 0,
     gpu_pressure: bool = false,
     cpu_pressure: bool = false,
     cpu_reading: CpuPressureReading = .{},
@@ -223,8 +225,15 @@ pub const PolicyMonitor = struct {
     pub fn sampleLazyResources(self: *PolicyMonitor, gpa: std.mem.Allocator, config: *const cfg.Config) void {
         self.sampleSelfCpu();
         if (self.hyprAuthoritative() and (self.hypr_fullscreen or self.hypr_maximized)) _ = self.refreshHyprState(gpa);
+        self.display_off = if (config.pause_when_display_off) readSysfsDpmsOff("") else false;
         self.on_battery = if (config.pause_on_battery) readBatteryDischarging() else false;
-        self.game_running = if (config.detect_games) detectGameRunning(config) else false;
+        if (config.detect_games) {
+            self.stepGameWatch(detectGameRunning(config));
+        } else {
+            self.game_running = false;
+            self.game_hit_streak = 0;
+            self.game_miss_streak = 0;
+        }
         if (config.pause_when_gpu_memory_above > 0) {
             if (readVramPct()) |pct| {
                 if (pct >= config.pause_when_gpu_memory_above) {
@@ -237,11 +246,22 @@ pub const PolicyMonitor = struct {
             self.gpu_pressure = false;
         }
         if (config.reduce_load_on_cpu_pressure) {
-            self.cpu_reading = sampleCpuPressure();
+            self.cpu_reading = sampleCpuPressureWithHysteresis(self.cpu_pressure);
             self.cpu_pressure = self.cpu_reading.shedding;
         } else {
             self.cpu_reading = .{};
             self.cpu_pressure = false;
+        }
+    }
+    pub fn stepGameWatch(self: *PolicyMonitor, hit: bool) void {
+        if (hit) {
+            self.game_miss_streak = 0;
+            if (self.game_hit_streak < 10) self.game_hit_streak += 1;
+            if (self.game_hit_streak >= 2) self.game_running = true;
+        } else {
+            self.game_hit_streak = 0;
+            if (self.game_miss_streak < 10) self.game_miss_streak += 1;
+            if (self.game_miss_streak >= 4) self.game_running = false;
         }
     }
     pub fn sampleSelfCpu(self: *PolicyMonitor) void {
@@ -261,7 +281,7 @@ pub const PolicyMonitor = struct {
         }
     }
     pub fn pauseReasonForChannel(self: *const PolicyMonitor, config: *const cfg.Config, output_name: []const u8, wl_state: ?WlOutState) ?[]const u8 {
-        const dpms_off = if (wl_state) |ws| ws.dpms_off else self.display_off;
+        const dpms_off = if (wl_state) |ws| (ws.dpms_off orelse (if (output_name.len > 0) readSysfsDpmsOff(output_name) else self.display_off)) else (if (output_name.len > 0 and self.display_off) readSysfsDpmsOff(output_name) else self.display_off);
         if (config.pause_when_display_off and dpms_off) return "display_off";
         if (self.hyprAuthoritative()) {
             var matched = false;
@@ -389,66 +409,483 @@ fn readSmallFile(path: [:0]const u8, buf: []u8) ?[]const u8 {
     if (linux.errno(n) != .SUCCESS or n == 0) return null;
     return std.mem.trim(u8, buf[0..n], " \t\r\n");
 }
-fn readBatteryDischarging() bool {
-    const dp = opendir("/sys/class/power_supply") orelse return false;
+pub fn readSysfsDpmsOff(output_name: []const u8) bool {
+    const dp = opendir("/sys/class/drm") orelse return false;
+    defer _ = closedir(dp);
+    var pbuf: [160]u8 = undefined;
+    var sbuf: [32]u8 = undefined;
+    var dbuf: [32]u8 = undefined;
+    var saw_any_status = false;
+    var saw_connected = false;
+    var all_connected_off = true;
+    while (readdir(dp)) |ent| {
+        const nm = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
+        if (!std.mem.startsWith(u8, nm, "card")) continue;
+        const dash = std.mem.indexOfScalar(u8, nm, '-') orelse continue;
+        if (dash <= 4 or dash + 1 >= nm.len) continue;
+        const sp = std.fmt.bufPrintSentinel(&pbuf, "/sys/class/drm/{s}/status", .{nm}, 0) catch continue;
+        const st = readSmallFile(sp, &sbuf) orelse continue;
+        saw_any_status = true;
+        if (!std.mem.eql(u8, st, "connected")) continue;
+        saw_connected = true;
+        const dpp = std.fmt.bufPrintSentinel(&pbuf, "/sys/class/drm/{s}/dpms", .{nm}, 0) catch continue;
+        const dpms = readSmallFile(dpp, &dbuf) orelse {
+            all_connected_off = false;
+            continue;
+        };
+        const is_off = std.ascii.eqlIgnoreCase(dpms, "Off") or std.ascii.eqlIgnoreCase(dpms, "Standby") or std.ascii.eqlIgnoreCase(dpms, "Suspend");
+        if (output_name.len > 0 and std.mem.eql(u8, nm[dash + 1 ..], output_name)) {
+            return is_off;
+        }
+        if (!is_off) all_connected_off = false;
+    }
+    if (!saw_any_status) return false;
+    if (!saw_connected) return true;
+    return all_connected_off;
+}
+
+pub fn readBatteryDischargingInDir(root_z: [*:0]const u8) bool {
+    const root = std.mem.span(root_z);
+    const dp = opendir(root_z) orelse return false;
     defer _ = closedir(dp);
     var tbuf: [32]u8 = undefined;
     var sbuf: [32]u8 = undefined;
-    var pbuf: [160]u8 = undefined;
+    var scbuf: [32]u8 = undefined;
+    var obuf: [16]u8 = undefined;
+    var pbuf: [256]u8 = undefined;
+    var has_sys_battery = false;
+    var any_external_online = false;
+    var any_discharging = false;
     while (readdir(dp)) |ent| {
         const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
         if (name.len == 0 or name[0] == '.') continue;
-        const tp = std.fmt.bufPrintSentinel(&pbuf, "/sys/class/power_supply/{s}/type", .{name}, 0) catch continue;
+        const tp = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/type", .{ root, name }, 0) catch continue;
         const ty = readSmallFile(tp, &tbuf) orelse continue;
-        if (!std.mem.eql(u8, ty, "Battery")) continue;
-        const sp = std.fmt.bufPrintSentinel(&pbuf, "/sys/class/power_supply/{s}/status", .{name}, 0) catch continue;
-        if (readSmallFile(sp, &sbuf)) |st| if (std.mem.eql(u8, st, "Discharging")) return true;
+        if (std.ascii.eqlIgnoreCase(ty, "Battery")) {
+            const scp = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/scope", .{ root, name }, 0) catch continue;
+            if (readSmallFile(scp, &scbuf)) |sc| {
+                if (std.ascii.eqlIgnoreCase(sc, "Device")) continue;
+            }
+            has_sys_battery = true;
+            const sp = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/status", .{ root, name }, 0) catch continue;
+            if (readSmallFile(sp, &sbuf)) |st| if (std.ascii.eqlIgnoreCase(st, "Discharging")) {
+                any_discharging = true;
+            };
+        } else {
+            const op = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/online", .{ root, name }, 0) catch continue;
+            if (readSmallFile(op, &obuf)) |on| if (std.mem.eql(u8, on, "1")) {
+                any_external_online = true;
+            };
+        }
     }
+    return has_sys_battery and !any_external_online and any_discharging;
+}
+
+fn readBatteryDischarging() bool {
+    return readBatteryDischargingInDir("/sys/class/power_supply");
+}
+
+const steam_tool_app_ids = [_][]const u8{
+    "1070560", "1391110", "1628350", "228980",
+    "1493710", "1887720", "2348590", "2805730",
+    "2180100",
+};
+const steam_runtime_comms = [_][]const u8{ "pv-adverb", "srt-bwrap", "srt-logger" };
+const steam_runtime_markers = [_][]const u8{ "pv-runtime", "steamrt/", "steam-runtime-tools" };
+const game_wrapper_bins = [_][]const u8{ "gamescope", "umu-run", "lutris-wrapper" };
+const wine_loader_bins = [_][]const u8{ "wine", "wine64", "wine-preloader", "wine64-preloader", "wine64-preloade" };
+const emulator_and_native_bins = [_][]const u8{
+    "rpcs3",     "ryujinx",   "yuzu",        "suyu",           "citron",  "eden",
+    "pcsx2",     "pcsx2-qt",  "dolphin-emu", "cemu",           "xemu",    "ppsspp",
+    "ppssppsdl", "ppssppqt",  "duckstation", "duckstation-qt", "flycast", "melonds",
+    "azahar",    "retroarch", "mame",        "cs2",            "dota2",   "hl2_linux",
+};
+const minecraft_markers = [_][]const u8{
+    "net.minecraft.",    "cpw.mods.bootstraplauncher", "net.fabricmc.",
+    "org.prismlauncher", ".minecraft/versions/",       "quiltmc.",
+};
+const game_env_keys = [_][]const u8{
+    "STEAMGAMEID", "STEAMAPPID",       "STEAM_COMPAT_APP_ID", "UMU_ID",
+    "PROTONPATH",  "LUTRIS_GAME_UUID", "GAMEID",
+};
+const wine_infra_exes = [_][]const u8{
+    "explorer.exe",     "services.exe",       "csrss.exe",           "lsass.exe",
+    "winedevice.exe",   "plugplay.exe",       "svchost.exe",         "rpcss.exe",
+    "wineboot.exe",     "conhost.exe",        "winemenubuilder.exe", "tabtip.exe",
+    "steam.exe",        "steamwebhelper.exe", "start.exe",           "rundll32.exe",
+    "regedit.exe",      "msiexec.exe",        "taskmgr.exe",         "winecfg.exe",
+    "control.exe",      "uninstaller.exe",    "xalia.exe",           "iexplore.exe",
+    "winebrowser.exe",  "wineserver.exe",     "spoolsv.exe",         "mscorsvw.exe",
+    "ngen.exe",         "dxdiag.exe",         "dpnsvr.exe",          "regsvr32.exe",
+    "winepath.exe",     "winhlp32.exe",       "wordpad.exe",         "hh.exe",
+    "crashhandler.exe", "winedbg.exe",
+};
+const known_app_exes = [_][]const u8{
+    "qq.exe",           "wechat.exe",      "weixin.exe",   "tim.exe",
+    "wemeetapp.exe",    "dingtalk.exe",    "wxwork.exe",   "feishu.exe",
+    "lark.exe",         "notepad.exe",     "cmd.exe",      "powershell.exe",
+    "pwsh.exe",         "wps.exe",         "et.exe",       "wpp.exe",
+    "foxmail.exe",      "thunderbird.exe", "telegram.exe", "discord.exe",
+    "baidunetdisk.exe",
+};
+const non_game_bins = [_][]const u8{
+    "bash",     "sh",             "dash",           "zsh",          "fish",          "sleep",
+    "grep",     "rg",             "cat",            "less",         "more",          "find",
+    "fd",       "rsync",          "cp",             "mv",           "rm",            "tar",
+    "unzip",    "7z",             "vim",            "nvim",         "emacs",         "helix",
+    "hx",       "nano",           "kate",           "gedit",        "code",          "codium",
+    "cursor",   "zed",            "subl",           "python",       "python3",       "node",
+    "deno",     "bun",            "cargo",          "rustc",        "git",           "zig",
+    "tmux",     "screen",         "ssh",            "make",         "ninja",         "cmake",
+    "perl",     "ruby",           "ffmpeg",         "ffprobe",      "mpv",           "vlc",
+    "obs",      "steam",          "steamwebhelper", "steamservice", "gldriverquery", "vulkaninfo",
+    "firefox",  "firefox-bin",    "chromium",       "chrome",       "google-chrome", "brave",
+    "vivaldi",  "msedge",         "dolphin",        "nautilus",     "nemo",          "thunar",
+    "pcmanfm",  "kitty",          "alacritty",      "wezterm",      "wezterm-gui",   "foot",
+    "konsole",  "gnome-terminal", "ghostty",        "electron",     "discord",       "vesktop",
+    "obsidian", "spotify",        "systemctl",      "journalctl",   "pgrep",         "pkill",
+    "htop",     "btop",           "top",            "ps",           "curl",          "wget",
+    "xdg-open", "wineserver",
+};
+
+fn basenameAny(s: []const u8) []const u8 {
+    var end = s.len;
+    while (end > 0 and (s[end - 1] == '/' or s[end - 1] == '\\')) end -= 1;
+    const trimmed = s[0..end];
+    var i = trimmed.len;
+    while (i > 0) {
+        i -= 1;
+        if (trimmed[i] == '/' or trimmed[i] == '\\') return trimmed[i + 1 ..];
+    }
+    return trimmed;
+}
+
+fn inListIcase(s: []const u8, list: []const []const u8) bool {
+    if (s.len == 0) return false;
+    for (list) |it| if (std.ascii.eqlIgnoreCase(s, it)) return true;
     return false;
 }
-const builtin_games = [_][]const u8{
-    "gamescope",
-    "wine64-preload",
-    "wineserver",
-    "proton",
-    "reaper",
-    "steam_app_",
-    "cs2",
-    "dota2",
-    "hl2_linux",
-};
-fn detectGameRunning(config: *const cfg.Config) bool {
-    const dp = opendir("/proc") orelse return false;
-    defer _ = closedir(dp);
-    var pbuf: [64]u8 = undefined;
-    var cbuf: [64]u8 = undefined;
-    while (readdir(dp)) |ent| {
-        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
-        if (name.len == 0 or name[0] < '0' or name[0] > '9') continue;
-        const cp = std.fmt.bufPrintSentinel(&pbuf, "/proc/{s}/comm", .{name}, 0) catch continue;
-        const comm = readSmallFile(cp, &cbuf) orelse continue;
-        var ignored = false;
-        for (config.game_ignore_processes.items) |ig| {
-            if (ig.len > 0 and containsIcase(comm, ig)) {
-                ignored = true;
+
+fn isSelfBinary(name: []const u8) bool {
+    return std.ascii.eqlIgnoreCase(name, "liuguang") or
+        std.ascii.eqlIgnoreCase(name, "liuguangctl") or
+        std.ascii.eqlIgnoreCase(name, "liuguang-tui") or
+        std.ascii.eqlIgnoreCase(name, "liuguang-gui");
+}
+
+fn containsIcaseNorm(hay: []const u8, ned: []const u8) bool {
+    if (ned.len == 0 or ned.len > hay.len) return false;
+    var i: usize = 0;
+    while (i + ned.len <= hay.len) : (i += 1) {
+        var ok = true;
+        for (0..ned.len) |j| {
+            var hc = hay[i + j];
+            var nc = ned[j];
+            if (hc == 0) hc = ' ';
+            if (hc == '\\') hc = '/';
+            if (nc == '\\') nc = '/';
+            if (std.ascii.toLower(hc) != std.ascii.toLower(nc)) {
+                ok = false;
                 break;
             }
         }
-        if (ignored) continue;
-        for (config.game_processes.items) |gp| if (gp.len > 0 and containsIcase(comm, gp)) return true;
-        for (builtin_games) |bg| if (containsIcase(comm, bg)) return true;
+        if (ok) return true;
     }
     return false;
 }
-fn containsIcase(hay: []const u8, ned: []const u8) bool {
-    if (ned.len > hay.len) return false;
+
+fn readRawFile(path: [:0]const u8, buf: []u8) usize {
+    const rc = linux.open(path.ptr, .{ .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return 0;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const n = linux.read(fd, buf.ptr, buf.len);
+    if (linux.errno(n) != .SUCCESS) return 0;
+    return n;
+}
+
+fn firstArg(cmdline: []const u8) []const u8 {
+    if (cmdline.len == 0) return "";
+    const nul = std.mem.indexOfScalar(u8, cmdline, 0) orelse cmdline.len;
+    return cmdline[0..nul];
+}
+
+fn isProtonWaitCmd(cmdline: []const u8) bool {
+    var has_proton = false;
+    var has_wait = false;
+    var it = std.mem.splitScalar(u8, cmdline, 0);
+    while (it.next()) |arg| {
+        if (arg.len == 0) continue;
+        if (std.ascii.eqlIgnoreCase(basenameAny(arg), "proton")) has_proton = true;
+        if (std.ascii.eqlIgnoreCase(arg, "waitforexitandrun")) has_wait = true;
+    }
+    return has_proton and has_wait;
+}
+
+fn hasPythonGameWrapper(cmdline: []const u8) bool {
+    var it = std.mem.splitScalar(u8, cmdline, 0);
+    _ = it.next();
+    while (it.next()) |arg| {
+        if (arg.len == 0 or arg[0] == '-') continue;
+        return inListIcase(basenameAny(arg), &game_wrapper_bins);
+    }
+    return false;
+}
+
+fn isSteamRuntimeHelper(comm: []const u8, argv0_base: []const u8, argv0: []const u8, exe: []const u8) bool {
+    if (inListIcase(comm, &steam_runtime_comms) or inListIcase(argv0_base, &steam_runtime_comms)) return true;
+    if (std.ascii.startsWithIgnoreCase(comm, "srt-") or std.ascii.startsWithIgnoreCase(comm, "pv-") or
+        std.ascii.startsWithIgnoreCase(argv0_base, "srt-") or std.ascii.startsWithIgnoreCase(argv0_base, "pv-")) return true;
+    for (steam_runtime_markers) |m| {
+        if (containsIcaseNorm(argv0, m) or containsIcaseNorm(exe, m)) return true;
+    }
+    return false;
+}
+
+fn extractExeTarget(comm: []const u8, argv0_base: []const u8, cmdline: []const u8, exe_base: []const u8) ?[]const u8 {
+    if (std.ascii.endsWithIgnoreCase(argv0_base, ".exe")) return argv0_base;
+    const is_wine_or_trunc = inListIcase(argv0_base, &wine_loader_bins) or
+        inListIcase(exe_base, &wine_loader_bins) or
+        inListIcase(comm, &wine_loader_bins) or
+        comm.len >= 15;
+    if (is_wine_or_trunc and cmdline.len > 0) {
+        var it = std.mem.splitScalar(u8, cmdline, 0);
+        _ = it.next();
+        var checked: usize = 0;
+        while (it.next()) |arg| {
+            if (arg.len == 0) continue;
+            checked += 1;
+            if (checked > 8) break;
+            if (arg[0] == '-') continue;
+            const tb = basenameAny(arg);
+            if (std.ascii.endsWithIgnoreCase(tb, ".exe")) return tb;
+        }
+    }
+    if (std.ascii.endsWithIgnoreCase(comm, ".exe")) return comm;
+    if (std.ascii.endsWithIgnoreCase(exe_base, ".exe")) return exe_base;
+    return null;
+}
+
+fn isSteamReaperGame(comm: []const u8, argv0_base: []const u8, cmdline: []const u8) bool {
+    if (!std.ascii.eqlIgnoreCase(comm, "reaper") and !std.ascii.eqlIgnoreCase(argv0_base, "reaper")) return false;
+    var has_launch = false;
+    var app_id: ?[]const u8 = null;
+    var it = std.mem.splitScalar(u8, cmdline, 0);
+    while (it.next()) |arg| {
+        if (std.mem.eql(u8, arg, "SteamLaunch")) has_launch = true;
+        if (std.mem.startsWith(u8, arg, "AppId=")) {
+            const id = arg["AppId=".len..];
+            if (id.len > 0 and !std.mem.eql(u8, id, "0")) {
+                var all_digits = true;
+                for (id) |ch| if (ch < '0' or ch > '9') {
+                    all_digits = false;
+                    break;
+                };
+                if (all_digits) app_id = id;
+            }
+        }
+    }
+    if (!has_launch) return false;
+    const id = app_id orelse return false;
+    return !inListIcase(id, &steam_tool_app_ids);
+}
+
+fn isSteamCommonGamePath(path: []const u8) bool {
+    if (path.len == 0) return false;
+    const marker = "steamapps/common/";
     var i: usize = 0;
-    while (i + ned.len <= hay.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(hay[i .. i + ned.len], ned)) return true;
+    while (i + marker.len <= path.len) : (i += 1) {
+        var ok = true;
+        for (0..marker.len) |j| {
+            var hc = path[i + j];
+            if (hc == '\\') hc = '/';
+            if (std.ascii.toLower(hc) != marker[j]) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        const rest = path[i + marker.len ..];
+        var end: usize = 0;
+        while (end < rest.len and rest[end] != '/' and rest[end] != '\\') : (end += 1) {}
+        const dir = std.mem.trim(u8, rest[0..end], " \t");
+        if (dir.len == 0) return false;
+        if (std.ascii.eqlIgnoreCase(dir, "proton") or
+            std.ascii.startsWithIgnoreCase(dir, "proton ") or
+            std.ascii.startsWithIgnoreCase(dir, "proton-") or
+            std.ascii.startsWithIgnoreCase(dir, "proton_") or
+            std.ascii.startsWithIgnoreCase(dir, "steamlinuxruntime") or
+            std.ascii.startsWithIgnoreCase(dir, "steamworks") or
+            std.ascii.startsWithIgnoreCase(dir, "steam controller")) return false;
+        return true;
     }
     return false;
 }
+
+fn hasGameEnvEvidence(proc_root: []const u8, pid_str: []const u8, my_uid: u32, check_uid: bool) bool {
+    var pbuf: [160]u8 = undefined;
+    if (check_uid) {
+        const dir_p = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}", .{ proc_root, pid_str }, 0) catch return false;
+        var st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, dir_p.ptr, linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true }, &st)) != .SUCCESS) return false;
+        if (st.uid != my_uid) return false;
+    }
+    const ep = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/environ", .{ proc_root, pid_str }, 0) catch return false;
+    var ebuf: [4096]u8 = undefined;
+    const elen = readRawFile(ep, &ebuf);
+    if (elen == 0) return false;
+    var it = std.mem.splitScalar(u8, ebuf[0..elen], 0);
+    while (it.next()) |kv| {
+        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+        const k = kv[0..eq];
+        if (!inListIcase(k, &game_env_keys)) continue;
+        const v = std.mem.trim(u8, kv[eq + 1 ..], " \t\r\n");
+        if (v.len > 0 and !std.mem.eql(u8, v, "0")) return true;
+    }
+    return false;
+}
+
+fn inspectProcPid(proc_root: []const u8, pid_str: []const u8, pid: u32, my_uid: u32, check_uid: bool, config: *const cfg.Config) bool {
+    var pbuf: [160]u8 = undefined;
+    var stat_buf: [256]u8 = undefined;
+    var cbuf: [64]u8 = undefined;
+    var cmd_buf: [2048]u8 = undefined;
+    var exe_buf: [512]u8 = undefined;
+
+    const cp = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/comm", .{ proc_root, pid_str }, 0) catch return false;
+    const comm = readSmallFile(cp, &cbuf) orelse "";
+    const cmdp = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/cmdline", .{ proc_root, pid_str }, 0) catch return false;
+    const cmd_len = readRawFile(cmdp, &cmd_buf);
+    const cmdline = cmd_buf[0..cmd_len];
+    if (comm.len == 0 and cmdline.len == 0) return false;
+
+    const stp = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/stat", .{ proc_root, pid_str }, 0) catch return false;
+    if (readSmallFile(stp, &stat_buf)) |st_txt| {
+        if (std.mem.lastIndexOfScalar(u8, st_txt, ')')) |rp| {
+            if (rp + 2 < st_txt.len) {
+                const state_ch = st_txt[rp + 2];
+                if (state_ch == 'Z' or state_ch == 'X' or state_ch == 'x') return false;
+                if (cmdline.len == 0) {
+                    var toks = std.mem.tokenizeScalar(u8, st_txt[rp + 2 ..], ' ');
+                    _ = toks.next();
+                    const ppid = std.fmt.parseInt(u32, toks.next() orelse "0", 10) catch 0;
+                    if (pid == 2 or ppid == 2) return false;
+                }
+            }
+        }
+    }
+
+    var exe: []const u8 = "";
+    if (std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/exe", .{ proc_root, pid_str }, 0)) |exep| {
+        const lrc = linux.readlink(exep.ptr, &exe_buf, exe_buf.len);
+        if (linux.errno(lrc) == .SUCCESS and lrc > 0) exe = exe_buf[0..lrc];
+    } else |_| {}
+
+    const argv0 = firstArg(cmdline);
+    const argv0_base = basenameAny(argv0);
+    const exe_base = basenameAny(exe);
+    if (isSelfBinary(comm) or isSelfBinary(argv0_base) or isSelfBinary(exe_base)) return false;
+
+    for (config.game_ignore_processes.items) |ig| {
+        if (ig.len > 0 and (containsIcaseNorm(comm, ig) or containsIcaseNorm(cmdline, ig) or containsIcaseNorm(exe, ig))) {
+            return false;
+        }
+    }
+
+    if (isSteamRuntimeHelper(comm, argv0_base, argv0, exe)) return false;
+
+    const is_py = std.ascii.eqlIgnoreCase(comm, "python") or std.ascii.startsWithIgnoreCase(comm, "python3") or
+        std.ascii.eqlIgnoreCase(argv0_base, "python") or std.ascii.startsWithIgnoreCase(argv0_base, "python3");
+    if (is_py) {
+        if (isProtonWaitCmd(cmdline)) return true;
+        if (hasPythonGameWrapper(cmdline)) return true;
+    }
+
+    if (inListIcase(comm, &non_game_bins) or inListIcase(argv0_base, &non_game_bins) or inListIcase(exe_base, &non_game_bins)) {
+        return false;
+    }
+
+    // Stage 1: Windows *.exe (handles Wine/Proton/umu/Lutris/Bottles + 15-char truncated comm recovery)
+    if (extractExeTarget(comm, argv0_base, cmdline, exe_base)) |exe_name| {
+        if (inListIcase(exe_name, &wine_infra_exes) or inListIcase(exe_name, &known_app_exes)) return false;
+        return true;
+    }
+
+    // Stage 2: Steam reaper with non-zero non-tool AppId
+    if (isSteamReaperGame(comm, argv0_base, cmdline)) return true;
+
+    // Stage 3: Proton waitforexitandrun (non-python shebang)
+    if (isProtonWaitCmd(cmdline)) return true;
+
+    // Stage 4: steamapps/common/<game>/
+    if (isSteamCommonGamePath(argv0) or isSteamCommonGamePath(exe)) return true;
+
+    // Stage 5: Wrappers, emulators, known native Linux games & steam_app_*
+    if (inListIcase(comm, &game_wrapper_bins) or inListIcase(argv0_base, &game_wrapper_bins)) return true;
+    if (inListIcase(comm, &emulator_and_native_bins) or inListIcase(argv0_base, &emulator_and_native_bins) or inListIcase(exe_base, &emulator_and_native_bins)) return true;
+    if (std.ascii.startsWithIgnoreCase(comm, "steam_app_") or std.ascii.startsWithIgnoreCase(argv0_base, "steam_app_")) return true;
+
+    // Stage 6: Minecraft Java
+    if (std.ascii.eqlIgnoreCase(comm, "java") or std.ascii.eqlIgnoreCase(comm, "javaw") or
+        std.ascii.eqlIgnoreCase(argv0_base, "java") or std.ascii.eqlIgnoreCase(argv0_base, "javaw"))
+    {
+        for (minecraft_markers) |mm| if (containsIcaseNorm(cmdline, mm)) return true;
+    }
+
+    // Stage 7: Lazy environ fallback (same-UID user processes only)
+    if (hasGameEnvEvidence(proc_root, pid_str, my_uid, check_uid)) return true;
+
+    // Stage 8: User-configured game_processes (supports >15-char patterns via cmdline & exe)
+    for (config.game_processes.items) |gp| {
+        if (gp.len > 0 and (containsIcaseNorm(comm, gp) or containsIcaseNorm(cmdline, gp) or containsIcaseNorm(exe, gp))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+pub fn detectGameRunningInProc(proc_root_z: [*:0]const u8, self_pid: u32, my_uid: u32, check_uid: bool, config: *const cfg.Config) bool {
+    const proc_root = std.mem.span(proc_root_z);
+    const dp = opendir(proc_root_z) orelse return false;
+    defer _ = closedir(dp);
+    while (readdir(dp)) |ent| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
+        if (name.len == 0 or name[0] < '0' or name[0] > '9') continue;
+        const pid = std.fmt.parseInt(u32, name, 10) catch continue;
+        if (self_pid != 0 and pid == self_pid) continue;
+        if (inspectProcPid(proc_root, name, pid, my_uid, check_uid, config)) return true;
+    }
+    return false;
+}
+
+fn detectGameRunning(config: *const cfg.Config) bool {
+    const self_pid: u32 = @intCast(@max(0, linux.getpid()));
+    return detectGameRunningInProc("/proc", self_pid, linux.geteuid(), true, config);
+}
+
+fn isNvidiaAllSuspended() bool {
+    const dp = opendir("/sys/bus/pci/devices") orelse return false;
+    defer _ = closedir(dp);
+    var pbuf: [160]u8 = undefined;
+    var vbuf: [16]u8 = undefined;
+    var sbuf: [32]u8 = undefined;
+    var saw_nv = false;
+    while (readdir(dp)) |ent| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
+        if (name.len == 0 or name[0] == '.') continue;
+        const vp = std.fmt.bufPrintSentinel(&pbuf, "/sys/bus/pci/devices/{s}/vendor", .{name}, 0) catch continue;
+        const vend = readSmallFile(vp, &vbuf) orelse continue;
+        if (!std.ascii.eqlIgnoreCase(vend, "0x10de")) continue;
+        saw_nv = true;
+        const rp = std.fmt.bufPrintSentinel(&pbuf, "/sys/bus/pci/devices/{s}/power/runtime_status", .{name}, 0) catch return false;
+        const rs = readSmallFile(rp, &sbuf) orelse return false;
+        if (!std.ascii.eqlIgnoreCase(rs, "suspended")) return false;
+    }
+    return saw_nv;
+}
+
 fn readVramPct() ?u32 {
+    var best: ?u32 = readNvmlVramPct();
     var b1: [64]u8 = undefined;
     var b2: [64]u8 = undefined;
     var p1: [96]u8 = undefined;
@@ -460,15 +897,20 @@ fn readVramPct() ?u32 {
         const total_s = readSmallFile(tp, &b2) orelse continue;
         const used = std.fmt.parseInt(u64, used_s, 10) catch continue;
         const total = std.fmt.parseInt(u64, total_s, 10) catch continue;
-        if (total > 0) return @intCast(@min(100, (used * 100) / total));
+        if (total > 0) {
+            const pct: u32 = @intCast(@min(100, (used * 100) / total));
+            best = if (best) |b| @max(b, pct) else pct;
+        }
     }
-    return readNvmlVramPct();
+    return best;
 }
 const NvmlMemory = extern struct { total: u64, free: u64, used: u64 };
 var nvml_tried = false;
 var nvml_dev: ?*anyopaque = null;
 var nvml_get_mem: ?*const fn (?*anyopaque, *NvmlMemory) callconv(.c) c_int = null;
 fn readNvmlVramPct() ?u32 {
+    // Never wake a D3cold-suspended NVIDIA dGPU on Optimus laptops!
+    if (isNvidiaAllSuspended()) return null;
     if (!nvml_tried) {
         nvml_tried = true;
         var lib = std.DynLib.open("libnvidia-ml.so.1") catch return null;
@@ -486,14 +928,28 @@ fn readNvmlVramPct() ?u32 {
     if (f(nvml_dev, &mem) != 0 or mem.total == 0) return null;
     return @intCast(@min(100, (mem.used * 100) / mem.total));
 }
-pub fn sampleCpuPressure() CpuPressureReading {
+pub fn parsePsiSomeAvg10(text: []const u8) ?f64 {
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (!std.mem.startsWith(u8, line, "some ")) continue;
+        const idx = std.mem.indexOf(u8, line, "avg10=") orelse return null;
+        const rest = line[idx + 6 ..];
+        const end = std.mem.indexOfAny(u8, rest, " \t\r\n") orelse rest.len;
+        const v = std.fmt.parseFloat(f64, rest[0..end]) catch return null;
+        return if (std.math.isFinite(v)) std.math.clamp(v, 0.0, 100.0) else null;
+    }
+    return null;
+}
+pub fn applyCpuHysteresis(prev_shedding: bool, pct: f64, enter_pct: f64, exit_pct: f64) bool {
+    if (pct >= enter_pct) return true;
+    if (pct <= exit_pct) return false;
+    return prev_shedding;
+}
+pub fn sampleCpuPressureWithHysteresis(prev_shedding: bool) CpuPressureReading {
     var buf: [256]u8 = undefined;
     if (readSmallFile("/proc/pressure/cpu", &buf)) |text| {
-        if (std.mem.indexOf(u8, text, "avg10=")) |idx| {
-            const rest = text[idx + 6 ..];
-            const end = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
-            const v = std.math.clamp(std.fmt.parseFloat(f64, rest[0..end]) catch 0.0, 0.0, 100.0);
-            return .{ .active = true, .percent = v, .source = "psi", .shedding = v >= 40.0 };
+        if (parsePsiSomeAvg10(text)) |v| {
+            return .{ .active = true, .percent = v, .source = "psi", .shedding = applyCpuHysteresis(prev_shedding, v, 20.0, 5.0) };
         }
     }
     if (readSmallFile("/proc/loadavg", &buf)) |la| {
@@ -501,9 +957,12 @@ pub fn sampleCpuPressure() CpuPressureReading {
         const load1 = std.fmt.parseFloat(f64, la[0..sp]) catch 0.0;
         const cpus: f64 = @floatFromInt(@max(1, std.Thread.getCpuCount() catch 4));
         const pct = std.math.clamp((load1 / cpus) * 100.0, 0.0, 100.0);
-        return .{ .active = true, .percent = pct, .source = "loadavg", .shedding = load1 >= cpus * 1.25 };
+        return .{ .active = true, .percent = pct, .source = "loadavg", .shedding = applyCpuHysteresis(prev_shedding, pct, 80.0, 70.0) };
     }
-    return .{};
+    return .{ .shedding = prev_shedding };
+}
+pub fn sampleCpuPressure() CpuPressureReading {
+    return sampleCpuPressureWithHysteresis(false);
 }
 fn readSelfCpuTicks() u64 {
     var buf: [512]u8 = undefined;
@@ -543,7 +1002,7 @@ pub fn readDirSizeBytes(_: std.mem.Allocator, dir_path: []const u8) u64 {
         if (name.len == 0 or name[0] == '.') continue;
         const fp = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}", .{ std.mem.trimEnd(u8, dir_path, "/"), name }, 0) catch continue;
         var stx: linux.Statx = undefined;
-        if (linux.errno(linux.statx(linux.AT.FDCWD, fp.ptr, 0, .{ .SIZE = true }, &stx)) == .SUCCESS) {
+        if (linux.errno(linux.statx(linux.AT.FDCWD, fp.ptr, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .SIZE = true }, &stx)) == .SUCCESS and (stx.mode & linux.S.IFMT) == linux.S.IFREG) {
             total += stx.size;
         }
     }
@@ -572,7 +1031,7 @@ pub fn pruneDirToBudget(gpa: std.mem.Allocator, dir_path: []const u8, max_bytes:
         const fp = pg.fmtZ(&pbuf, "{s}/{s}", .{ trimmed, name }) catch continue;
         if (keep_path) |kp| if (std.mem.eql(u8, kp, fp)) continue;
         var stx: linux.Statx = undefined;
-        if (linux.errno(linux.statx(linux.AT.FDCWD, fp.ptr, 0, .{ .TYPE = true, .SIZE = true, .MTIME = true }, &stx)) != .SUCCESS) continue;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, fp.ptr, linux.AT.SYMLINK_NOFOLLOW, .{ .TYPE = true, .SIZE = true, .MTIME = true }, &stx)) != .SUCCESS) continue;
         if ((stx.mode & linux.S.IFMT) != linux.S.IFREG) continue;
         const stored = pg.fmtInto(aa, "{s}", .{fp}) catch continue;
         list.append(gpa, .{ .name = stored, .mtime = stx.mtime.sec, .size = stx.size }) catch break;
@@ -613,4 +1072,172 @@ test "hypr fullscreen distinguishes maximized fs=1 vs true fullscreen fs=2 and i
     const n2 = evaluateHyprJson(std.testing.allocator, mons, cli2, &out).?;
     try std.testing.expectEqual(@as(usize, 1), n2);
     try std.testing.expect(out[0].has_fs);
+}
+
+test "game detection handles Linux .exe, Wine infra, Steam reaper, Minecraft, and hysteresis" {
+    const H = struct {
+        fn mkDir(p: [:0]const u8) void {
+            _ = linux.mkdir(p.ptr, 0o755);
+        }
+        fn writeFile(p: [:0]const u8, data: []const u8) void {
+            const rc = linux.open(p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+            if (linux.errno(rc) != .SUCCESS) return;
+            const fd: i32 = @intCast(rc);
+            defer _ = linux.close(fd);
+            _ = linux.write(fd, data.ptr, data.len);
+        }
+        fn cleanPid(root: []const u8, pid: []const u8) void {
+            var b: [256]u8 = undefined;
+            for ([_][]const u8{ "comm", "cmdline", "stat", "environ" }) |f| {
+                if (std.fmt.bufPrintSentinel(&b, "{s}/{s}/{s}", .{ root, pid, f }, 0)) |p| _ = linux.unlink(p.ptr) else |_| {}
+            }
+            if (std.fmt.bufPrintSentinel(&b, "{s}/{s}", .{ root, pid }, 0)) |d| _ = linux.rmdir(d.ptr) else |_| {}
+        }
+        fn setProc(root: []const u8, pid: []const u8, comm: []const u8, cmdline: []const u8) void {
+            var b: [256]u8 = undefined;
+            if (std.fmt.bufPrintSentinel(&b, "{s}/{s}", .{ root, pid }, 0)) |d| mkDir(d) else |_| return;
+            if (std.fmt.bufPrintSentinel(&b, "{s}/{s}/comm", .{ root, pid }, 0)) |p| writeFile(p, comm) else |_| {}
+            if (std.fmt.bufPrintSentinel(&b, "{s}/{s}/cmdline", .{ root, pid }, 0)) |p| writeFile(p, cmdline) else |_| {}
+            if (std.fmt.bufPrintSentinel(&b, "{s}/{s}/stat", .{ root, pid }, 0)) |p| writeFile(p, "42 (proc) S 1 1 1 0\n") else |_| {}
+        }
+    };
+
+    const gpa = std.testing.allocator;
+    var conf = try cfg.Config.initDefault(gpa);
+    defer conf.deinit(gpa);
+
+    var rbuf: [128]u8 = undefined;
+    const root = try std.fmt.bufPrintSentinel(&rbuf, "/tmp/lg-proc-test-{d}", .{linux.getpid()}, 0);
+    H.mkDir(root);
+    defer {
+        H.cleanPid(root, "200");
+        _ = linux.rmdir(root.ptr);
+    }
+
+    // 1. 15-char truncated comm recovered via Wine/Windows cmdline (.exe)
+    H.setProc(root, "200", "Cyberpunk2077.e\n", "Z:\\Games\\Cyberpunk 2077\\bin\\x64\\Cyberpunk2077.exe\x00");
+    try std.testing.expect(detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    // 2. wine64-preloader launching a Windows .exe
+    H.setProc(root, "200", "wine64-preloade\n", "/usr/bin/wine64-preloader\x00C:\\Game\\EldenRing.exe\x00");
+    try std.testing.expect(detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    // 3. Wine infra & known desktop apps excluded
+    H.setProc(root, "200", "services.exe\n", "C:\\windows\\system32\\services.exe\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "wineserver.exe\n", "wineserver.exe\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "WeChat.exe\n", "C:\\Program Files\\Tencent\\WeChat\\WeChat.exe\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "QQ.exe\n", "C:\\QQ\\QQ.exe\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "wps.exe\n", "C:\\WPS\\wps.exe\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    // 4. Steam reaper game vs Proton tool AppId vs Reaper DAW
+    H.setProc(root, "200", "reaper\n", "reaper\x00SteamLaunch\x00AppId=1091500\x00--\x00");
+    try std.testing.expect(detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "reaper\n", "reaper\x00SteamLaunch\x00AppId=1493710\x00--\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "reaper\n", "/usr/bin/reaper\x00proj.rpp\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    // 5. Minecraft Java vs plain Java server
+    H.setProc(root, "200", "java\n", "java\x00-Xmx4G\x00net.fabricmc.loader.impl.launch.knot.KnotClient\x00");
+    try std.testing.expect(detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "java\n", "java\x00-jar\x00server.jar\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    // 6. Hysteresis: 2 hits to confirm, 4 misses to clear
+    var mon: PolicyMonitor = .{};
+    mon.stepGameWatch(true);
+    try std.testing.expect(!mon.game_running);
+    mon.stepGameWatch(true);
+    try std.testing.expect(mon.game_running);
+    mon.stepGameWatch(false);
+    mon.stepGameWatch(false);
+    mon.stepGameWatch(false);
+    try std.testing.expect(mon.game_running);
+    mon.stepGameWatch(false);
+    try std.testing.expect(!mon.game_running);
+}
+
+test "battery skips Device scope peripherals and PSI CPU hysteresis" {
+    const H = struct {
+        fn mkDir(p: [:0]const u8) void {
+            _ = linux.mkdir(p.ptr, 0o755);
+        }
+        fn writeFile(p: [:0]const u8, data: []const u8) void {
+            const rc = linux.open(p.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o644);
+            if (linux.errno(rc) != .SUCCESS) return;
+            const fd: i32 = @intCast(rc);
+            defer _ = linux.close(fd);
+            _ = linux.write(fd, data.ptr, data.len);
+        }
+        fn cleanDev(root: []const u8, dev: []const u8) void {
+            var b: [256]u8 = undefined;
+            for ([_][]const u8{ "type", "scope", "status", "online" }) |f| {
+                if (std.fmt.bufPrintSentinel(&b, "{s}/{s}/{s}", .{ root, dev, f }, 0)) |p| _ = linux.unlink(p.ptr) else |_| {}
+            }
+            if (std.fmt.bufPrintSentinel(&b, "{s}/{s}", .{ root, dev }, 0)) |d| _ = linux.rmdir(d.ptr) else |_| {}
+        }
+    };
+
+    var rbuf: [128]u8 = undefined;
+    const root = try std.fmt.bufPrintSentinel(&rbuf, "/tmp/lg-pwr-test-{d}", .{linux.getpid()}, 0);
+    H.mkDir(root);
+    defer {
+        H.cleanDev(root, "hidpp_battery_0");
+        H.cleanDev(root, "BAT0");
+        H.cleanDev(root, "AC");
+        _ = linux.rmdir(root.ptr);
+    }
+
+    var b: [256]u8 = undefined;
+    // Peripheral wireless mouse battery discharging -> must NOT count as laptop on battery
+    H.mkDir(try std.fmt.bufPrintSentinel(&b, "{s}/hidpp_battery_0", .{root}, 0));
+    H.writeFile(try std.fmt.bufPrintSentinel(&b, "{s}/hidpp_battery_0/type", .{root}, 0), "Battery\n");
+    H.writeFile(try std.fmt.bufPrintSentinel(&b, "{s}/hidpp_battery_0/scope", .{root}, 0), "Device\n");
+    H.writeFile(try std.fmt.bufPrintSentinel(&b, "{s}/hidpp_battery_0/status", .{root}, 0), "Discharging\n");
+    try std.testing.expect(!readBatteryDischargingInDir(root.ptr));
+
+    // System battery discharging + AC offline -> true
+    H.mkDir(try std.fmt.bufPrintSentinel(&b, "{s}/BAT0", .{root}, 0));
+    H.writeFile(try std.fmt.bufPrintSentinel(&b, "{s}/BAT0/type", .{root}, 0), "Battery\n");
+    H.writeFile(try std.fmt.bufPrintSentinel(&b, "{s}/BAT0/status", .{root}, 0), "Discharging\n");
+    H.mkDir(try std.fmt.bufPrintSentinel(&b, "{s}/AC", .{root}, 0));
+    H.writeFile(try std.fmt.bufPrintSentinel(&b, "{s}/AC/type", .{root}, 0), "Mains\n");
+    H.writeFile(try std.fmt.bufPrintSentinel(&b, "{s}/AC/online", .{root}, 0), "0\n");
+    try std.testing.expect(readBatteryDischargingInDir(root.ptr));
+
+    // AC online -> false
+    H.writeFile(try std.fmt.bufPrintSentinel(&b, "{s}/AC/online", .{root}, 0), "1\n");
+    try std.testing.expect(!readBatteryDischargingInDir(root.ptr));
+
+    // PSI parsing + hysteresis
+    const psi = "some avg10=23.45 avg60=10.00 avg300=5.00 total=123\nfull avg10=99.00 avg60=0.00 avg300=0.00 total=0\n";
+    try std.testing.expectApproxEqAbs(@as(f64, 23.45), parsePsiSomeAvg10(psi).?, 1e-6);
+    try std.testing.expect(applyCpuHysteresis(false, 20.0, 20.0, 5.0));
+    try std.testing.expect(applyCpuHysteresis(true, 12.0, 20.0, 5.0));
+    try std.testing.expect(!applyCpuHysteresis(true, 5.0, 20.0, 5.0));
+    try std.testing.expect(!applyCpuHysteresis(false, 12.0, 20.0, 5.0));
 }

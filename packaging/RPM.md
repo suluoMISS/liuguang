@@ -25,14 +25,12 @@ Fedora 上 RPM 是**原生**方式：`dnf` 会做依赖求解、事务、回滚�
 ### 2.1 一次性依赖
 
 ```bash
-sudo dnf install rpm-build rpmdevtools rust cargo gcc-c++ pkgconf-pkg-config \
-    gstreamer1-devel gstreamer1-plugins-base-devel gstreamer1-plugins-bad-free-devel \
-    gstreamer1-plugins-bad-free libdrm-devel systemd-devel
+sudo dnf install rpm-build rpmdevtools zig pkgconf-pkg-config \
+    wayland-devel wayland-protocols-devel libdrm-devel libva-devel \
+    vulkan-headers ffmpeg-free-devel systemd-rpm-macros
 ```
 
-> `vapostproc` 在 `gstreamer1-plugins-bad-free` 里；`crates/liuguang-media/build.rs` 用
-> `-l:libgstva-1.0.so.0` 链接那个库，所以**构建时**就必须存在（不需要 `-devel`，
-> 系统没有 `libgstva-1.0.so` 开发符号链接 —— 这是实测过的，见 git 历史 t96/t97）。
+> 自 `0.4.0` 起已切换为 Zig (`>= 0.17.1`) 零拷贝引擎，构建与运行不再依赖 Rust/Cargo 或 GStreamer。
 
 ### 2.2 构建
 
@@ -43,9 +41,9 @@ bash scripts/rpm-build.sh          # 生成 tarball + rpmbuild -ba
 产物：
 
 ```
-.rpmbuild/SRPMS/liuguang-0.3.7-1.fc44.src.rpm
-.rpmbuild/RPMS/x86_64/liuguang-0.3.7-1.fc44.x86_64.rpm
-.rpmbuild/RPMS/x86_64/liuguangctl-0.3.7-1.fc44.x86_64.rpm
+.rpmbuild/SRPMS/liuguang-0.4.0-1.fc44.src.rpm
+.rpmbuild/RPMS/x86_64/liuguang-0.4.0-1.fc44.x86_64.rpm
+.rpmbuild/RPMS/x86_64/liuguangctl-0.4.0-1.fc44.x86_64.rpm
 ```
 
 其他用法：
@@ -58,13 +56,10 @@ RPM_TOPDIR=/var/tmp/rpm bash scripts/rpm-build.sh   # 指定 _topdir
 
 ### 2.3 构建结构说明（几个不明显但重要的点）
 
-- **源码包携带 vendored crates**（`.rpm-vendor/`，336 MB 未压缩 / 40 MB tarball），
-  `%build` 用 `cargo build --offline` ⇒ **构建机无需外网**，可复现。
-- **入包内容是白名单**，不是黑名单。仓库里有 `视频/`（2.1 GB 素材）、`target/`（15 GB）、
-  `.audit/`（4.8 GB）、`.git/`（2.1 GB）—— 黑名单漏一个就是几个 GB（实测曾打出 2.1 GB tarball）。
-- **`vendor/` 是 npm 方案放的预编译二进制**，与 cargo vendor 无关 ⇒ RPM 用独立的
-  `.rpm-vendor/`，两者互不干扰。
-- **`.cargo/config.toml` 只写进打包暂存目录**，绝不写进仓库（否则会改掉本机开发配置）。
+- **`%build` 使用 `zig build -Doptimize=ReleaseFast -Dgui=false`**：无需 Cargo/网络拉取外部 crate，构建过程离线可复现。
+- **入包内容是白名单**，不是黑名单。仓库里有 `视频/`（2.1 GB 素材）、`.zig-cache/`、`zig-out/`、
+  `.audit/`、`.git/` —— 黑名单漏一个就是几个 GB。
+- **`vendor/` 是 npm 方案放的预编译二进制**，与 RPM 构建互不干扰。
 - **`_topdir` 会在 `$HOME` 不可写时退化到工作区内的 `.rpmbuild/`**
   （`/tmp` 在部分环境里跨调用会被清理 —— 实测踩过）。
 
@@ -75,8 +70,8 @@ RPM_TOPDIR=/var/tmp/rpm bash scripts/rpm-build.sh   # 指定 _topdir
 ### 3.1 安装
 
 ```bash
-sudo dnf install .rpmbuild/RPMS/x86_64/liuguang-0.3.7-1.fc44.x86_64.rpm \
-                 .rpmbuild/RPMS/x86_64/liuguangctl-0.3.7-1.fc44.x86_64.rpm
+sudo dnf install .rpmbuild/RPMS/x86_64/liuguang-0.4.0-1.fc44.x86_64.rpm \
+                 .rpmbuild/RPMS/x86_64/liuguangctl-0.4.0-1.fc44.x86_64.rpm
 ```
 
 `%pre` 会用 sysusers 创建系统用户 `liuguang` 与组 `liuguang-ctl`；
@@ -94,7 +89,7 @@ sudo liuguangctl status          # 或在 liuguang-ctl 组内免 sudo
 
 ```bash
 # 改 spec 的 Release（如 1 → 2）后重打，然后：
-sudo dnf upgrade ./liuguang-0.3.7-2.fc44.x86_64.rpm
+sudo dnf upgrade ./liuguang-0.4.0-2.fc44.x86_64.rpm
 ```
 
 `%config(noreplace)` 保证 `/etc/liuguang/config.toml` **不会被覆盖**（你的改动保留，
@@ -174,7 +169,7 @@ ls -Z /usr/bin/liuguang                                        # system_u:object
   Fedora 44 上实测通过**：`bash scripts/rpm-build.sh` 一次成功，产出
   `liuguang-0.1.0-1.fc44.x86_64.rpm` / `liuguangctl-0.1.0-1.fc44.x86_64.rpm` /
   `liuguang-0.1.0-1.fc44.src.rpm`，`dnf install` 后服务正常、硬解与零拷贝均生效。
-- **开源许可证为 `MIT`** —— 根目录 `LICENSE` 文件与 `spec` 的 `License:`、`Cargo.toml` 保持同步。
+- **开源许可证为 `MIT`** —— 根目录 `LICENSE` 文件与 `spec` 的 `License:`、`build.zig.zon` 保持同步。
 - **平台**：构建产物与硬件解码路径面向 **linux-x64 + Intel VAAPI（iHD）**；
   其他架构/驱动不在验证范围内。
 - **不自动 `systemctl enable`**：RPM 只做安装，启用时机交给管理员
@@ -199,19 +194,19 @@ RPM_TOPDIR=/somewhere bash scripts/rpm-build.sh    # 指定 _topdir
 产物位置（默认）：
 
 ```
-~/rpmbuild/RPMS/x86_64/liuguang-0.3.7-1.fc44.x86_64.rpm
-~/rpmbuild/RPMS/x86_64/liuguangctl-0.3.7-1.fc44.x86_64.rpm
-~/rpmbuild/SRPMS/liuguang-0.3.7-1.fc44.src.rpm
+~/rpmbuild/RPMS/x86_64/liuguang-0.4.0-1.fc44.x86_64.rpm
+~/rpmbuild/RPMS/x86_64/liuguangctl-0.4.0-1.fc44.x86_64.rpm
+~/rpmbuild/SRPMS/liuguang-0.4.0-1.fc44.src.rpm
 ```
 
 ### 6.2 安装 / 升级 / 卸载
 
 ```bash
-sudo dnf install ./liuguang-0.3.7-1.fc44.x86_64.rpm ./liuguangctl-0.3.7-1.fc44.x86_64.rpm
+sudo dnf install ./liuguang-0.4.0-1.fc44.x86_64.rpm ./liuguangctl-0.4.0-1.fc44.x86_64.rpm
 sudo systemctl enable --now liuguang
 
 # 升级：先把 spec 的 Release 加一（1 → 2），重打，再
-sudo dnf upgrade ./liuguang-0.3.7-2.fc44.x86_64.rpm
+sudo dnf upgrade ./liuguang-0.4.0-2.fc44.x86_64.rpm
 
 # 卸载（含配置：加 --noscripts 不会删配置，见 6.4）
 sudo dnf remove liuguang liuguangctl

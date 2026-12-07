@@ -35,6 +35,7 @@ pub const Ui = struct {
     cull_active: bool = false,
     cull_min_y: f32 = -1e9,
     cull_max_y: f32 = 1e9,
+    deferred_picture: bool = false,
 
     pub fn begin(self: *Ui) void {
         self.hits.clearRetainingCapacity();
@@ -42,6 +43,7 @@ pub const Ui = struct {
         self.offset_y = 0;
         self.active_scroll_slot = .none;
         self.cull_active = false;
+        self.deferred_picture = false;
         self.scene.begin();
     }
 
@@ -176,9 +178,16 @@ pub const Ui = struct {
         icons.drawIcon(self.scene, ic, rect, color);
     }
 
+    pub fn hasPicture(self: *const Ui, key: []const u8) bool {
+        return self.atlas.pictureSize(key) != null;
+    }
+
     pub fn picture(self: *Ui, key: []const u8, rect: zui.Rect, fit: zui.Fit, r: f32) bool {
         if (!self.isVisibleY(rect.y, rect.h)) return false;
-        if (self.canvas.pictureUse(key) == null) return false;
+        if (self.canvas.pictureUse(key) == null) {
+            if (self.atlas.pictureSize(key) != null) self.deferred_picture = true;
+            return false;
+        }
         self.scene.item(0, .{ .picture = .{ .key = key, .rect = rect, .fit = fit, .radii = @splat(r) } });
         return true;
     }

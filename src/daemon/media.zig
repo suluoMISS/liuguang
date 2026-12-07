@@ -310,7 +310,17 @@ pub fn probeFile(gpa: std.mem.Allocator, path: []const u8) !ProbeInfo {
             info.codec_len = copySlice(&info.codec, if (is_avc) "h264" else if (is_hevc) "hevc" else if (is_av1) "av1" else if (is_vp9) "vp9" else &trk.codec);
             info.codec_id = if (is_avc) c.AV_CODEC_ID_H264 else if (is_hevc) c.AV_CODEC_ID_HEVC else if (is_av1) c.AV_CODEC_ID_AV1 else if (is_vp9) c.AV_CODEC_ID_VP9 else c.AV_CODEC_ID_NONE;
             info.is_hdr = trk.color.transfer == 16 or trk.color.transfer == 18;
-            info.pix_fmt_len = copySlice(&info.pix_fmt, if (info.is_hdr) "yuv420p10le" else "yuv420p");
+            const pf_name: []const u8 = if (trk.bit_depth >= 12)
+                (if (trk.chroma_idc == 3) "yuv444p12le" else if (trk.chroma_idc == 2) "yuv422p12le" else "yuv420p12le")
+            else if (trk.bit_depth >= 10 or info.is_hdr)
+                (if (trk.chroma_idc == 3) "yuv444p10le" else if (trk.chroma_idc == 2) "yuv422p10le" else "yuv420p10le")
+            else if (trk.chroma_idc == 3)
+                "yuv444p"
+            else if (trk.chroma_idc == 2)
+                "yuv422p"
+            else
+                "yuv420p";
+            info.pix_fmt_len = copySlice(&info.pix_fmt, pf_name);
             info.color_transfer_len = copySlice(&info.color_transfer, if (trk.color.transfer == 16) "smpte2084" else if (trk.color.transfer == 18) "arib-std-b67" else "bt709");
             info.color_primaries_len = copySlice(&info.color_primaries, if (trk.color.primaries == 9) "bt2020" else "bt709");
             return info;
@@ -446,13 +456,20 @@ pub fn isVulkanEnvDisabled(val_opt: ?[]const u8) bool {
         std.ascii.eqlIgnoreCase(v, "off") or
         std.ascii.eqlIgnoreCase(v, "no");
 }
-pub fn shouldPreferVaapiFirst(pref_dec: []const u8, va_vendor_id: u32) bool {
-    if (std.ascii.eqlIgnoreCase(pref_dec, "vaapi")) return true;
-    if (pref_dec.len == 0 or std.ascii.eqlIgnoreCase(pref_dec, "auto")) return va_vendor_id == 0x8086;
+pub fn shouldPreferVaapiFirst(pref_dec: []const u8, target_vendor_id: u32, explicit_vaapi_node: bool) bool {
+    if (std.ascii.eqlIgnoreCase(pref_dec, "vulkan") or std.ascii.eqlIgnoreCase(pref_dec, "software")) return false;
+    if (std.ascii.eqlIgnoreCase(pref_dec, "vaapi-force")) return true;
+    if (std.ascii.eqlIgnoreCase(pref_dec, "vaapi")) {
+        // Legacy Rust v0.3.7 saved preferred_decoder="vaapi" as a no-op default; on NVIDIA (0x10de),
+        // nvidia-vaapi-driver drags in libcuda (+600 MiB VRAM), so prefer Vulkan Video unless an explicit render node was set.
+        if (target_vendor_id == 0x10de and !explicit_vaapi_node) return false;
+        return true;
+    }
+    if (pref_dec.len == 0 or std.ascii.eqlIgnoreCase(pref_dec, "auto")) return target_vendor_id == 0x8086;
     return false;
 }
-pub fn hwBackendOrder(pref_dec: []const u8, va_vendor_id: u32) [3]HwMode {
-    if (shouldPreferVaapiFirst(pref_dec, va_vendor_id)) return .{ .vaapi, .vulkan, .cuda };
+pub fn hwBackendOrder(pref_dec: []const u8, target_vendor_id: u32, explicit_vaapi_node: bool) [3]HwMode {
+    if (shouldPreferVaapiFirst(pref_dec, target_vendor_id, explicit_vaapi_node)) return .{ .vaapi, .vulkan, .cuda };
     if (std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec")) return .{ .cuda, .vulkan, .vaapi };
     return .{ .vulkan, .vaapi, .cuda };
 }
@@ -589,6 +606,8 @@ const FfmpegVideo = struct {
         allow_dmabuf: bool,
         pref_dec: []const u8,
         hints: vk_video.DmabufHints,
+        vaapi_only: bool,
+        target_vendor_id: u32,
     ) !FfmpegVideo {
         const ff = ensureFfmpeg() orelse return error.VideoOpen;
         var zbuf: [4096]u8 = undefined;
@@ -605,8 +624,9 @@ const FfmpegVideo = struct {
         const st = fmt_ctx.?.*.streams[@intCast(sidx)];
         const cid = st.*.codecpar.*.codec_id;
         const hw_dec: ?*const c.AVCodec = if (cid == c.AV_CODEC_ID_AV1) (ff.find_decoder_by_name("av1") orelse base_dec) else base_dec;
-        const want_hw = !std.ascii.eqlIgnoreCase(pref_dec, "software");
-        const order = hwBackendOrder(pref_dec, va.vendor_id);
+        const hw_disabled = va.disabled and !allow_vk;
+        const want_hw = !hw_disabled and !std.ascii.eqlIgnoreCase(pref_dec, "software");
+        const order = hwBackendOrder(pref_dec, target_vendor_id, va.explicit_node);
         var pkt_opt: ?*c.AVPacket = ff.packet_alloc();
         if (pkt_opt == null) return error.Oom;
         errdefer ff.packet_free(&pkt_opt);
@@ -618,6 +638,7 @@ const FfmpegVideo = struct {
         var eof_draining = false;
         errdefer if (primed_frame != null) ff.frame_free(&primed_frame);
         if (want_hw) for (order) |cand| {
+            if (vaapi_only and cand != .vaapi) continue;
             var hw_ref: ?*c.AVBufferRef = null;
             var cand_shared: ?*vk_video.VkVideoContext = null;
             switch (cand) {
@@ -631,6 +652,7 @@ const FfmpegVideo = struct {
                     }
                 },
                 .cuda => {
+                    if (hw_disabled) continue;
                     if (ff.hwdevice_ctx_create(&hw_ref, c.AV_HWDEVICE_TYPE_CUDA, null, null, 0) < 0) hw_ref = null;
                 },
                 .vaapi => {
@@ -756,11 +778,15 @@ const FfmpegVideo = struct {
             if (have_frame or ff.receive_frame(self.codec_ctx, frame) == 0) {
                 have_frame = false;
                 self.frame_index += 1;
-                // Zero-copy refcount retain of last decoded AVFrame for pause-unload freeze-frame snapshot.
-                if (self.last_frame == null) self.last_frame = ff.frame_alloc();
-                if (self.last_frame) |lf| {
-                    ff.frame_unref(lf);
-                    _ = ff.frame_ref(lf, frame);
+                // Skip pinning an extra 4K AVVkFrame in last_frame once vk_pool is active (pause snapshot reads back vk_pool).
+                if (self.vk_pool != null) {
+                    if (self.last_frame != null) ff.frame_free(&self.last_frame);
+                } else {
+                    if (self.last_frame == null) self.last_frame = ff.frame_alloc();
+                    if (self.last_frame) |lf| {
+                        ff.frame_unref(lf);
+                        _ = ff.frame_ref(lf, frame);
+                    }
                 }
                 const vw: u32 = if (frame.*.width > 0) @intCast(frame.*.width) else self.visible_w;
                 const vh: u32 = if (frame.*.height > 0) @intCast(frame.*.height) else self.visible_h;
@@ -784,6 +810,7 @@ const FfmpegVideo = struct {
                                 const conv = pool.convertAvVkFrame(vkf, &push, busy_mask);
                                 if (fc_hw.unlock_frame) |uf| uf(fc, vkf);
                                 if (conv) |info| {
+                                    if (self.last_frame != null) ff.frame_free(&self.last_frame);
                                     var f: ?*c.AVFrame = frame;
                                     ff.frame_free(&f);
                                     return .{ .vk_slot = .{ .info = info, .pts_ns = pts_ns } };
@@ -829,6 +856,7 @@ const FfmpegVideo = struct {
                             return .{ .dmabuf = .{ .desc = res.desc, .av_frame = frame, .visible_w = vw, .visible_h = vh, .pts_ns = pts_ns } };
                         } else |_| {
                             self.va_using_rgb = false;
+                            self.allow_dmabuf = false;
                             if (!self.counted_fallback) {
                                 self.counted_fallback = true;
                                 self.dmabuf_fallbacks += 1;
@@ -904,16 +932,17 @@ pub const VideoDecoder = union(enum) {
         hints: vk_video.DmabufHints,
     ) !VideoDecoder {
         const force_cuda = std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec");
-        const vaapi_first = shouldPreferVaapiFirst(pref_dec, va.vendor_id);
-        if (vaapi_first and va.ensureReadyForDevice(hints.main_dev)) {
-            if (FfmpegVideo.open(gpa, path, vk, va, fps_limit, false, rgb_policy, force_rgb_compositor, false, allow_dmabuf, pref_dec, hints)) |ffv| {
+        const target_vendor = vk_video.resolveTargetVendorId(if (va.explicit_node) va.nodeSlice() else "", hints.main_dev, va.vendor_id);
+        const vaapi_first = shouldPreferVaapiFirst(pref_dec, target_vendor, va.explicit_node);
+        if (vaapi_first and !va.disabled and va.ensureReadyForDevice(hints.main_dev)) {
+            if (FfmpegVideo.open(gpa, path, vk, va, fps_limit, false, rgb_policy, force_rgb_compositor, false, allow_dmabuf, pref_dec, hints, true, target_vendor)) |ffv| {
                 return .{ .ffmpeg = ffv };
             } else |_| {}
         }
-        if (allow_vk and !force_cuda) {
+        if (allow_vk and !force_cuda and !std.ascii.eqlIgnoreCase(pref_dec, "software")) {
             if (vk_video.VkH264Decoder.openWithHints(gpa, path, vk, fps_limit, hints)) |vkd| return .{ .vk_h264 = vkd } else |_| {}
         }
-        return .{ .ffmpeg = try FfmpegVideo.open(gpa, path, vk, va, fps_limit, allow_sw, rgb_policy, force_rgb_compositor, allow_vk, allow_dmabuf, pref_dec, hints) };
+        return .{ .ffmpeg = try FfmpegVideo.open(gpa, path, vk, va, fps_limit, allow_sw, rgb_policy, force_rgb_compositor, allow_vk, allow_dmabuf, pref_dec, hints, false, target_vendor) };
     }
     pub fn readbackVkFrame(self: *VideoDecoder) ?[]const u8 {
         return switch (self.*) {
@@ -1041,12 +1070,17 @@ test "hardware backend ordering and vulkan env parsing" {
     try std.testing.expect(!isVulkanEnvDisabled(""));
     try std.testing.expect(!isVulkanEnvDisabled(null));
 
-    try std.testing.expect(shouldPreferVaapiFirst("auto", 0x8086));
-    try std.testing.expect(!shouldPreferVaapiFirst("auto", 0x10de));
-    try std.testing.expect(shouldPreferVaapiFirst("vaapi", 0x10de));
-    try std.testing.expect(!shouldPreferVaapiFirst("vulkan", 0x8086));
+    try std.testing.expect(shouldPreferVaapiFirst("auto", 0x8086, false));
+    try std.testing.expect(!shouldPreferVaapiFirst("auto", 0x10de, false));
+    try std.testing.expect(!shouldPreferVaapiFirst("vaapi", 0x10de, false));
+    try std.testing.expect(shouldPreferVaapiFirst("vaapi", 0x10de, true));
+    try std.testing.expect(shouldPreferVaapiFirst("vaapi-force", 0x10de, false));
+    try std.testing.expect(shouldPreferVaapiFirst("vaapi", 0x8086, false));
+    try std.testing.expect(!shouldPreferVaapiFirst("vulkan", 0x8086, false));
 
-    try std.testing.expectEqual([3]HwMode{ .vaapi, .vulkan, .cuda }, hwBackendOrder("auto", 0x8086));
-    try std.testing.expectEqual([3]HwMode{ .vulkan, .vaapi, .cuda }, hwBackendOrder("auto", 0x10de));
-    try std.testing.expectEqual([3]HwMode{ .cuda, .vulkan, .vaapi }, hwBackendOrder("nvdec", 0x8086));
+    try std.testing.expectEqual([3]HwMode{ .vaapi, .vulkan, .cuda }, hwBackendOrder("auto", 0x8086, false));
+    try std.testing.expectEqual([3]HwMode{ .vulkan, .vaapi, .cuda }, hwBackendOrder("auto", 0x10de, false));
+    try std.testing.expectEqual([3]HwMode{ .vulkan, .vaapi, .cuda }, hwBackendOrder("vaapi", 0x10de, false));
+    try std.testing.expectEqual([3]HwMode{ .vaapi, .vulkan, .cuda }, hwBackendOrder("vaapi", 0x10de, true));
+    try std.testing.expectEqual([3]HwMode{ .cuda, .vulkan, .vaapi }, hwBackendOrder("nvdec", 0x8086, false));
 }

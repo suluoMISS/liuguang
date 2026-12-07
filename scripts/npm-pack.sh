@@ -108,8 +108,39 @@ if [ "$MODE" = "--verify" ]; then
 fi
 
 if [ ! -f package.json ]; then
-  echo "[npm-pack] 当前仓库根目录无 package.json，仅保留 vendor/ 与 BUILD-INFO" >&2
-  exit 1
+  STAGE="$ROOT/.audit/verify/t60-npm/stage"
+  rm -rf "$STAGE"
+  mkdir -p "$STAGE/vendor" "$STAGE/packaging/npm"
+  install -m 0755 vendor/liuguang    "$STAGE/vendor/liuguang"
+  install -m 0755 vendor/liuguangctl "$STAGE/vendor/liuguangctl"
+  cp -a BUILD-INFO LICENSE README.md "$STAGE/"
+  cp -a packaging/npm/. "$STAGE/packaging/npm/"
+  ver="$(pkg_version)"
+  cat > "$STAGE/package.json" <<EOF
+{
+  "name": "liuguang",
+  "version": "${ver:-0.4.0}",
+  "description": "Zero-copy Linux live wallpaper daemon (Wayland / DRM-KMS)",
+  "license": "MIT",
+  "os": ["linux"],
+  "cpu": ["x64"],
+  "files": ["vendor/", "BUILD-INFO", "packaging/npm/", "LICENSE", "README.md"]
+}
+EOF
+  (
+    cd "$STAGE"
+    if [ "$MODE" = "--dry-run" ]; then
+      npm pack --dry-run 2>&1 | tail -20
+    else
+      tgz="$(npm pack --loglevel=error | tail -1)"
+      mv -f "$STAGE/$tgz" "$ROOT/$tgz"
+    fi
+  )
+  if [ "$MODE" != "--dry-run" ]; then
+    ls -l "$ROOT"/*.tgz | tail -1
+    sha256sum "$ROOT"/*.tgz | tail -1
+  fi
+  exit 0
 fi
 
 if [ "$MODE" = "--dry-run" ]; then

@@ -12,10 +12,27 @@ const policy = @import("policy.zig");
 pub const OutputTransform = cfg.OutputTransform;
 const BufferRelease = struct {
     gpa: std.mem.Allocator,
+    host: *WaylandHost,
+    buf: ?*c.wl_buffer = null,
     av_frame: ?*c.AVFrame = null,
     shm_pool: ?*c.wl_shm_pool = null,
     shm_fd: i32 = -1,
     active: bool = true,
+    prev: ?*BufferRelease = null,
+    next: ?*BufferRelease = null,
+};
+const AppliedGeom = struct {
+    sub_s: *c.wl_surface,
+    wl_tr: i32,
+    dst_x: i32,
+    dst_y: i32,
+    dst_w: i32,
+    dst_h: i32,
+    src_x: c.wl_fixed_t,
+    src_y: c.wl_fixed_t,
+    src_w: c.wl_fixed_t,
+    src_h: c.wl_fixed_t,
+    alpha_u32: u32,
 };
 pub const WlOutput = struct {
     wl_global_name: u32 = 0,
@@ -58,6 +75,9 @@ pub const WlOutput = struct {
     vk_busy: [vk_video.EXPORT_SLOTS]bool = @splat(false),
     vk_w: u32 = 0,
     vk_h: u32 = 0,
+    parent_committed_w: i32 = 0,
+    parent_committed_h: i32 = 0,
+    applied_geom: ?AppliedGeom = null,
     frame_cb: ?*c.wl_callback = null,
     frame_armed_ns: u64 = 0,
     pub fn isFrameThrottled(self: *WlOutput, now_ns: u64) bool {
@@ -118,8 +138,10 @@ pub const WaylandHost = struct {
     any_dpms_off: bool = false,
     outputs_dirty: bool = false,
     vsync_enabled: bool = true,
+    active_releases: ?*BufferRelease = null,
     dmabuf_releases_pending: u32 = 0,
     dmabuf_fb: ?*c.zwp_linux_dmabuf_feedback_v1 = null,
+    dmabuf_fb_pending_reset: bool = false,
     dmabuf_main_dev: u64 = 0,
     dmabuf_tranche_dev: u64 = 0,
     dmabuf_tbl_ptr: ?[*]align(4096) const u8 = null,
@@ -202,7 +224,30 @@ pub const WaylandHost = struct {
         c.wl_output_destroy(out.wl_output);
         self.gpa.destroy(out);
     }
+    fn linkRelease(self: *WaylandHost, rel: *BufferRelease) void {
+        rel.prev = null;
+        rel.next = self.active_releases;
+        if (self.active_releases) |head| head.prev = rel;
+        self.active_releases = rel;
+    }
+    fn unlinkRelease(self: *WaylandHost, rel: *BufferRelease) void {
+        if (rel.prev) |p| p.next = rel.next else if (self.active_releases == rel) self.active_releases = rel.next;
+        if (rel.next) |n| n.prev = rel.prev;
+        rel.prev = null;
+        rel.next = null;
+    }
     pub fn deinit(self: *WaylandHost) void {
+        while (self.active_releases) |rel| {
+            self.unlinkRelease(rel);
+            if (rel.buf) |b| c.wl_buffer_destroy(b);
+            if (rel.av_frame) |f| {
+                self.dmabuf_releases_pending -|= 1;
+                media.freeAvFrame(f);
+            }
+            if (rel.shm_pool) |p| c.wl_shm_pool_destroy(p);
+            if (rel.shm_fd >= 0) _ = linux.close(rel.shm_fd);
+            rel.gpa.destroy(rel);
+        }
         for (self.toplevels.items) |tr| {
             if (tr.handle) |h| c.zwlr_foreign_toplevel_handle_v1_destroy(h);
             self.gpa.destroy(tr);
@@ -346,6 +391,7 @@ pub const WaylandHost = struct {
             if (out.sub_obj != null and out.prev_surface != null) {
                 c.wl_subsurface_place_above(out.sub_obj.?, out.prev_surface.?);
             }
+            out.applied_geom = null;
             out.has_prev = true;
         }
     }
@@ -362,14 +408,18 @@ pub const WaylandHost = struct {
     }
     pub fn applyGeometry(self: *WaylandHost, out: *WlOutput) void {
         if (!out.configured or out.logical_w <= 0 or out.logical_h <= 0) return;
-        if (out.parent_surface) |ps| {
-            if (self.black_buf) |bb| {
-                c.wl_surface_attach(ps, bb, 0, 0);
-                if (out.parent_viewport) |pv| {
-                    c.wp_viewport_set_destination(pv, out.logical_w, out.logical_h);
+        if (out.parent_committed_w != out.logical_w or out.parent_committed_h != out.logical_h) {
+            if (out.parent_surface) |ps| {
+                if (self.black_buf) |bb| {
+                    c.wl_surface_attach(ps, bb, 0, 0);
+                    if (out.parent_viewport) |pv| {
+                        c.wp_viewport_set_destination(pv, out.logical_w, out.logical_h);
+                    }
+                    c.wl_surface_damage_buffer(ps, 0, 0, 1, 1);
+                    c.wl_surface_commit(ps);
+                    out.parent_committed_w = out.logical_w;
+                    out.parent_committed_h = out.logical_h;
                 }
-                c.wl_surface_damage_buffer(ps, 0, 0, 1, 1);
-                c.wl_surface_commit(ps);
             }
         }
         const sub_s = out.sub_surface orelse return;
@@ -380,7 +430,6 @@ pub const WaylandHost = struct {
             .r180 => c.WL_OUTPUT_TRANSFORM_180,
             .r270 => c.WL_OUTPUT_TRANSFORM_90,
         };
-        c.wl_surface_set_buffer_transform(sub_s, wl_tr);
         const rotated = out.transform.rotation == .r90 or out.transform.rotation == .r270;
         const bw = @max(out.src_w, out.buf_w);
         const bh = @max(out.src_h, out.buf_h);
@@ -503,21 +552,37 @@ pub const WaylandHost = struct {
         const dst_y: i32 = @intFromFloat(@round(std.math.clamp(dst_yf, 0.0, lh - 1.0)));
         const dst_w: i32 = @max(1, @as(i32, @intFromFloat(@round(@max(1.0, dst_wf)))));
         const dst_h: i32 = @max(1, @as(i32, @intFromFloat(@round(@max(1.0, dst_hf)))));
-        if (out.sub_obj) |so| c.wl_subsurface_set_position(so, dst_x, dst_y);
-        if (out.sub_viewport) |vp| {
-            c.wp_viewport_set_source(
-                vp,
-                c.wl_fixed_from_double(base_x + std.math.clamp(src_x, 0.0, eff_sw - 1.0)),
-                c.wl_fixed_from_double(base_y + std.math.clamp(src_y, 0.0, eff_sh - 1.0)),
-                c.wl_fixed_from_double(std.math.clamp(src_w, 1.0, eff_sw)),
-                c.wl_fixed_from_double(std.math.clamp(src_h, 1.0, eff_sh)),
-            );
-            c.wp_viewport_set_destination(vp, dst_w, dst_h);
-        }
-        if (out.sub_alpha) |am| {
-            const mult = std.math.clamp(out.transform.brightness * fade_mult, 0.0, 1.0);
-            const u32_val: u32 = @intFromFloat(@round(mult * @as(f64, 0xffff_ffff)));
-            c.wp_alpha_modifier_surface_v1_set_multiplier(am, u32_val);
+        const src_x_fix = c.wl_fixed_from_double(base_x + std.math.clamp(src_x, 0.0, eff_sw - 1.0));
+        const src_y_fix = c.wl_fixed_from_double(base_y + std.math.clamp(src_y, 0.0, eff_sh - 1.0));
+        const src_w_fix = c.wl_fixed_from_double(std.math.clamp(src_w, 1.0, eff_sw));
+        const src_h_fix = c.wl_fixed_from_double(std.math.clamp(src_h, 1.0, eff_sh));
+        const mult = std.math.clamp(out.transform.brightness * fade_mult, 0.0, 1.0);
+        const alpha_u32: u32 = @intFromFloat(@round(mult * @as(f64, 0xffff_ffff)));
+        const geom: AppliedGeom = .{
+            .sub_s = sub_s,
+            .wl_tr = wl_tr,
+            .dst_x = dst_x,
+            .dst_y = dst_y,
+            .dst_w = dst_w,
+            .dst_h = dst_h,
+            .src_x = src_x_fix,
+            .src_y = src_y_fix,
+            .src_w = src_w_fix,
+            .src_h = src_h_fix,
+            .alpha_u32 = alpha_u32,
+        };
+        const dirty_geom = if (out.applied_geom) |prev| !std.meta.eql(prev, geom) else true;
+        if (dirty_geom) {
+            c.wl_surface_set_buffer_transform(sub_s, wl_tr);
+            if (out.sub_obj) |so| c.wl_subsurface_set_position(so, dst_x, dst_y);
+            if (out.sub_viewport) |vp| {
+                c.wp_viewport_set_source(vp, src_x_fix, src_y_fix, src_w_fix, src_h_fix);
+                c.wp_viewport_set_destination(vp, dst_w, dst_h);
+            }
+            if (out.sub_alpha) |am| {
+                c.wp_alpha_modifier_surface_v1_set_multiplier(am, alpha_u32);
+            }
+            out.applied_geom = geom;
         }
         c.wl_surface_commit(sub_s);
     }
@@ -611,7 +676,8 @@ pub const WaylandHost = struct {
             c.wl_shm_pool_destroy(pool);
             return false;
         };
-        rel.* = .{ .gpa = self.gpa, .shm_pool = pool, .shm_fd = img.fd };
+        rel.* = .{ .gpa = self.gpa, .host = self, .buf = buf, .shm_pool = pool, .shm_fd = img.fd };
+        self.linkRelease(rel);
         _ = c.wl_buffer_add_listener(buf, &buffer_listener, rel);
         out.src_w = img.width;
         out.src_h = img.height;
@@ -636,6 +702,7 @@ pub const WaylandHost = struct {
         defer desc.closeFds();
         const dmabuf = self.dmabuf orelse return false;
         const sub_s = out.sub_surface orelse return false;
+        if (self.dmabuf_releases_pending >= 6) return false;
         if (!self.supportsDmabufDesc(&desc)) {
             if (!self.dmabuf_warned_reject) {
                 self.dmabuf_warned_reject = true;
@@ -684,7 +751,8 @@ pub const WaylandHost = struct {
             c.wl_buffer_destroy(buf);
             return false;
         };
-        rel.* = .{ .gpa = self.gpa, .av_frame = av_frame };
+        rel.* = .{ .gpa = self.gpa, .host = self, .buf = buf, .av_frame = av_frame };
+        self.linkRelease(rel);
         _ = c.wl_buffer_add_listener(buf, &buffer_listener, rel);
         self.dmabuf_releases_pending += 1;
         out.src_w = visible_w;
@@ -708,7 +776,7 @@ pub const WaylandHost = struct {
                 if (tr.maximized) mx = true;
             }
         }
-        return .{ .fullscreen = fs, .maximized = mx, .dpms_off = !wo.dpms_on };
+        return .{ .fullscreen = fs, .maximized = mx, .dpms_off = if (wo.output_power != null) !wo.dpms_on else null };
     }
     pub fn firstFullscreenInfo(self: *const WaylandHost) ?struct { app_id: []const u8, title: []const u8 } {
         for (self.toplevels.items) |tr| {
@@ -730,8 +798,12 @@ pub const WaylandHost = struct {
 };
 fn onBufferRelease(data: ?*anyopaque, buf: ?*c.wl_buffer) callconv(.c) void {
     const rel: *BufferRelease = @ptrCast(@alignCast(data orelse return));
-    if (buf) |b| c.wl_buffer_destroy(b);
-    if (rel.av_frame) |f| media.freeAvFrame(f);
+    rel.host.unlinkRelease(rel);
+    if (buf) |b| c.wl_buffer_destroy(b) else if (rel.buf) |b| c.wl_buffer_destroy(b);
+    if (rel.av_frame) |f| {
+        rel.host.dmabuf_releases_pending -|= 1;
+        media.freeAvFrame(f);
+    }
     if (rel.shm_pool) |p| c.wl_shm_pool_destroy(p);
     if (rel.shm_fd >= 0) _ = linux.close(rel.shm_fd);
     rel.gpa.destroy(rel);
@@ -769,17 +841,10 @@ fn onDbMod(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_v1, fmt: u32, hi: u32, lo:
     addDmabufMod(self, fmt, (@as(u64, hi) << 32) | lo);
 }
 const dmabuf_v3_listener: c.zwp_linux_dmabuf_v1_listener = .{ .format = onDbFmt, .modifier = onDbMod };
-fn onDbFbDone(data: ?*anyopaque, fb: ?*c.zwp_linux_dmabuf_feedback_v1) callconv(.c) void {
+fn onDbFbDone(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1) callconv(.c) void {
     const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
-    if (self.dmabuf_tbl_ptr) |p| {
-        _ = linux.munmap(p, self.dmabuf_tbl_sz);
-        self.dmabuf_tbl_ptr = null;
-        self.dmabuf_tbl_sz = 0;
-    }
-    if (fb) |p| {
-        c.zwp_linux_dmabuf_feedback_v1_destroy(p);
-        if (self.dmabuf_fb == p) self.dmabuf_fb = null;
-    }
+    // Keep dmabuf_fb and dmabuf_tbl_ptr alive so future compositor tranche/GPU hotplug updates are received.
+    self.dmabuf_fb_pending_reset = true;
 }
 fn onDbFbTable(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, fd: i32, size: u32) callconv(.c) void {
     const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
@@ -817,6 +882,11 @@ fn onDbFbTrDev(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, arr: ?*c.
 fn onDbFbTrFlags(_: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, _: u32) callconv(.c) void {}
 fn onDbFbTrFmts(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, arr: ?*c.wl_array) callconv(.c) void {
     const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (self.dmabuf_fb_pending_reset) {
+        self.dmabuf_xrgb_cnt = 0;
+        self.dmabuf_nv12_cnt = 0;
+        self.dmabuf_fb_pending_reset = false;
+    }
     if (self.dmabuf_main_dev != 0 and self.dmabuf_tranche_dev != 0 and self.dmabuf_tranche_dev != self.dmabuf_main_dev) return;
     const tbl = self.dmabuf_tbl_ptr orelse return;
     const a = arr orelse return;
@@ -867,6 +937,7 @@ fn onLayerConfigure(data: ?*anyopaque, lsurf: ?*c.zwlr_layer_surface_v1, serial:
     if (w > 0) out.logical_w = @intCast(w);
     if (h > 0) out.logical_h = @intCast(h);
     out.configured = true;
+    out.applied_geom = null;
     out.parent.applyGeometry(out);
 }
 fn onLayerClosed(_: ?*anyopaque, _: ?*c.zwlr_layer_surface_v1) callconv(.c) void {}

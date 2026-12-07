@@ -16,6 +16,7 @@ const GlyphEntry = struct {
     top: i16,
 };
 const RunGlyph = struct {
+    page: u32,
     pen_x: f32,
     dx: f32,
     dy: f32,
@@ -37,12 +38,13 @@ const FontSlot = struct {
     face: c.FT_Face = null,
     hb: ?*c.hb_font_t = null,
     active_px: u16 = 0,
+    alias: ?u8 = null,
 };
 const patterns = [_][:0]const u8{
     "Inter:weight=regular",
     "Noto Sans CJK SC:weight=regular",
     "Inter:weight=medium",
-    "Noto Sans CJK SC:weight=medium",
+    "Noto Sans CJK SC:weight=regular",
     "Inter:weight=bold",
     "Noto Sans CJK SC:weight=bold",
 };
@@ -54,7 +56,9 @@ pub const TextEngine = struct {
     hb_buf: ?*c.hb_buffer_t = null,
     tnum: c.hb_feature_t = undefined,
     scale: f32 = 1.0,
-    page: ?u32 = null,
+    pages: [4]?u32 = @splat(null),
+    page_idx: u8 = 0,
+    needs_reset: bool = false,
     shelf_x: u32 = 1,
     shelf_y: u32 = 1,
     shelf_h: u32 = 0,
@@ -77,24 +81,35 @@ pub const TextEngine = struct {
         self.run_glyphs.deinit(self.gpa);
         self.quads.deinit(self.gpa);
         for (&self.slots) |*s| {
+            if (s.alias != null) continue;
             if (s.hb) |hb| c.hb_font_destroy(hb);
             if (s.face != null) _ = c.FT_Done_Face(s.face);
         }
         if (self.hb_buf) |b| c.hb_buffer_destroy(b);
         if (self.ft != null) _ = c.FT_Done_FreeType(self.ft);
     }
-    pub fn setScale(self: *TextEngine, atlas: *zui.Atlas, scale: f32) void {
-        if (@abs(self.scale - scale) < 0.01) return;
-        self.scale = scale;
-        if (self.page) |p| {
-            atlas.glyphDrop(p);
-            self.page = null;
+    fn dropAllPages(self: *TextEngine, atlas: *zui.Atlas) void {
+        for (&self.pages) |*p| {
+            if (p.*) |id| {
+                atlas.glyphDrop(id);
+                p.* = null;
+            }
         }
+        self.page_idx = 0;
+        self.needs_reset = false;
         self.cache.clearRetainingCapacity();
         self.clearRuns();
         self.shelf_x = 1;
         self.shelf_y = 1;
         self.shelf_h = 0;
+    }
+    pub fn beginFrame(self: *TextEngine, atlas: *zui.Atlas) void {
+        if (self.needs_reset) self.dropAllPages(atlas);
+    }
+    pub fn setScale(self: *TextEngine, atlas: *zui.Atlas, scale: f32) void {
+        if (@abs(self.scale - scale) < 0.01) return;
+        self.scale = scale;
+        self.dropAllPages(atlas);
     }
     pub fn clearRuns(self: *TextEngine) void {
         self.runs.clearRetainingCapacity();
@@ -104,17 +119,43 @@ pub const TextEngine = struct {
         if (self.runs.count() > 256) self.clearRuns();
     }
     fn loadFonts(self: *TextEngine) void {
+        var matched_paths: [patterns.len][512]u8 = undefined;
+        var matched_lens: [patterns.len]usize = @splat(0);
+        var matched_indices: [patterns.len]c_int = @splat(0);
         var path_buf: [512]u8 = undefined;
         for (patterns, 0..) |pat_str, idx| {
             const m = matchFont(&path_buf, pat_str) orelse matchFont(&path_buf, if (idx % 2 == 1) "sans-serif:charset=4e2d" else "sans-serif") orelse continue;
+            // Deduplicate identical (path, index) faces so large CJK .ttc collections are not mmap'd multiple times.
+            var dup_slot: ?u8 = null;
+            for (0..idx) |prev| {
+                if (matched_lens[prev] == m.path.len and matched_indices[prev] == m.index and
+                    std.mem.eql(u8, matched_paths[prev][0..matched_lens[prev]], m.path))
+                {
+                    dup_slot = self.slots[prev].alias orelse @as(u8, @intCast(prev));
+                    break;
+                }
+            }
+            if (dup_slot) |ds| {
+                self.slots[idx].alias = ds;
+                self.slots[idx].face = self.slots[ds].face;
+                self.slots[idx].hb = self.slots[ds].hb;
+                continue;
+            }
             var face: c.FT_Face = null;
             if (c.FT_New_Face(self.ft, m.path.ptr, @intCast(m.index), &face) != 0 or face == null) continue;
             self.slots[idx].face = face;
             self.slots[idx].hb = c.hb_ft_font_create_referenced(face);
+            const n = @min(matched_paths[idx].len, m.path.len);
+            matched_lens[idx] = if (std.fmt.bufPrint(matched_paths[idx][0..n], "{s}", .{m.path[0..n]})) |s| s.len else |_| 0;
+            matched_indices[idx] = m.index;
         }
         c.FcFini();
     }
-    fn activate(self: *TextEngine, slot_idx: u8, px: u16) bool {
+    fn resolveSlot(self: *const TextEngine, slot_idx: u8) u8 {
+        return self.slots[slot_idx].alias orelse slot_idx;
+    }
+    fn activate(self: *TextEngine, slot_in: u8, px: u16) bool {
+        const slot_idx = self.resolveSlot(slot_in);
         var s = &self.slots[slot_idx];
         if (s.face == null or s.hb == null) return false;
         if (s.active_px == px) return true;
@@ -129,14 +170,17 @@ pub const TextEngine = struct {
             .medium => 2,
             .bold => 4,
         };
-        if (self.slots[base].face != null and c.FT_Get_Char_Index(self.slots[base].face, cp) != 0) {
-            return base;
+        const r_base = self.resolveSlot(base);
+        if (self.slots[r_base].face != null and c.FT_Get_Char_Index(self.slots[r_base].face, cp) != 0) {
+            return r_base;
         }
-        if (self.slots[base + 1].face != null and c.FT_Get_Char_Index(self.slots[base + 1].face, cp) != 0) {
-            return base + 1;
+        const r_cjk = self.resolveSlot(base + 1);
+        if (self.slots[r_cjk].face != null and c.FT_Get_Char_Index(self.slots[r_cjk].face, cp) != 0) {
+            return r_cjk;
         }
-        if (self.slots[1].face != null and c.FT_Get_Char_Index(self.slots[1].face, cp) != 0) return 1;
-        return base;
+        const r_fb = self.resolveSlot(1);
+        if (self.slots[r_fb].face != null and c.FT_Get_Char_Index(self.slots[r_fb].face, cp) != 0) return r_fb;
+        return r_base;
     }
     fn runKey(text: []const u8, px: u16, weight: Weight) u64 {
         var h = std.hash.Wyhash.init((@as(u64, px) << 8) | @backingInt(weight));
@@ -238,6 +282,7 @@ pub const TextEngine = struct {
             const adv = @as(f32, @floatFromInt(pos[i].x_advance)) / 64.0 * inv_s;
             if (self.rasterGlyph(atlas, slot, px, gid)) |g| {
                 self.run_glyphs.append(self.gpa, .{
+                    .page = g.page,
                     .pen_x = pen_x.*,
                     .dx = @as(f32, @floatFromInt(pos[i].x_offset)) / 64.0 * inv_s + @as(f32, @floatFromInt(g.left)) * inv_s,
                     .dy = -@as(f32, @floatFromInt(pos[i].y_offset)) / 64.0 * inv_s - @as(f32, @floatFromInt(g.top)) * inv_s,
@@ -280,6 +325,7 @@ pub const TextEngine = struct {
         const max_adv = if (overflows and rect.w > ell_run.width + 6.0) rect.w - ell_run.width else rect.w;
         const inv_s = 1.0 / self.scale;
         self.quads.clearRetainingCapacity();
+        var cur_page: ?u32 = null;
         var pen_end: f32 = 0.0;
         var truncated = false;
         const glyphs = self.run_glyphs.items[run.start .. run.start + run.len];
@@ -289,6 +335,11 @@ pub const TextEngine = struct {
                 break;
             }
             if (g.sw > 0 and g.sh > 0) {
+                if (cur_page != null and cur_page.? != g.page and self.quads.items.len > 0) {
+                    scene.item(0, .{ .glyphs = .{ .page = cur_page.?, .quads = self.quads.items, .color = color } });
+                    self.quads.clearRetainingCapacity();
+                }
+                cur_page = g.page;
                 const gx = @round((start_x + g.pen_x + g.dx) * self.scale) * inv_s;
                 const gy = @round((baseline_y + g.dy) * self.scale) * inv_s;
                 self.quads.append(self.gpa, .{
@@ -301,6 +352,11 @@ pub const TextEngine = struct {
         if (truncated and overflows and rect.w > ell_run.width + 6.0 and ell_run.start + ell_run.len <= self.run_glyphs.items.len) {
             for (self.run_glyphs.items[ell_run.start .. ell_run.start + ell_run.len]) |g| {
                 if (g.sw > 0 and g.sh > 0) {
+                    if (cur_page != null and cur_page.? != g.page and self.quads.items.len > 0) {
+                        scene.item(0, .{ .glyphs = .{ .page = cur_page.?, .quads = self.quads.items, .color = color } });
+                        self.quads.clearRetainingCapacity();
+                    }
+                    cur_page = g.page;
                     const gx = @round((start_x + pen_end + g.pen_x + g.dx) * self.scale) * inv_s;
                     const gy = @round((baseline_y + g.dy) * self.scale) * inv_s;
                     self.quads.append(self.gpa, .{
@@ -311,12 +367,13 @@ pub const TextEngine = struct {
             }
         }
         if (self.quads.items.len > 0) {
-            if (self.page) |pg_id| {
+            if (cur_page) |pg_id| {
                 scene.item(0, .{ .glyphs = .{ .page = pg_id, .quads = self.quads.items, .color = color } });
             }
         }
     }
-    fn rasterGlyph(self: *TextEngine, atlas: *zui.Atlas, slot: u8, px: u16, gid: u32) ?GlyphEntry {
+    fn rasterGlyph(self: *TextEngine, atlas: *zui.Atlas, slot_in: u8, px: u16, gid: u32) ?GlyphEntry {
+        const slot = self.resolveSlot(slot_in);
         const key: GlyphKey = .{ .slot = slot, .px = px, .glyph_id = gid };
         if (self.cache.get(key)) |hit| return hit;
         const face = self.slots[slot].face orelse return null;
@@ -326,28 +383,36 @@ pub const TextEngine = struct {
         const bw: u32 = bm.width;
         const bh: u32 = bm.rows;
         if (bw == 0 or bh == 0 or bm.buffer == null) {
-            const empty: GlyphEntry = .{ .page = self.page orelse 0, .sx = 0, .sy = 0, .w = 0, .h = 0, .left = 0, .top = 0 };
+            const empty: GlyphEntry = .{ .page = self.pages[self.page_idx] orelse 0, .sx = 0, .sy = 0, .w = 0, .h = 0, .left = 0, .top = 0 };
             self.cache.put(self.gpa, key, empty) catch {};
             return empty;
         }
-        const pg_id = self.page orelse blk: {
-            const p = atlas.glyphPage(false) orelse return null;
-            self.page = p;
-            break :blk p;
-        };
+        if (self.pages[self.page_idx] == null) {
+            self.pages[self.page_idx] = atlas.glyphPage(false) orelse return null;
+        }
         if (self.shelf_x + bw + 1 >= zui.glyph_side) {
             self.shelf_x = 1;
             self.shelf_y += self.shelf_h + 1;
             self.shelf_h = 0;
         }
         if (self.shelf_y + bh + 1 >= zui.glyph_side) {
-            // Reset glyph page cleanly if full
-            self.cache.clearRetainingCapacity();
-            self.clearRuns();
-            self.shelf_x = 1;
-            self.shelf_y = 1;
-            self.shelf_h = 0;
+            // Advance to next free layer inside ZUI's existing 4-layer glyph array (0 extra VRAM);
+            // never clear cache/runs mid-frame (prevents quad corruption & u32 underflow).
+            if (self.page_idx + 1 < self.pages.len) {
+                self.page_idx += 1;
+                self.pages[self.page_idx] = atlas.glyphPage(false) orelse {
+                    self.needs_reset = true;
+                    return null;
+                };
+                self.shelf_x = 1;
+                self.shelf_y = 1;
+                self.shelf_h = 0;
+            } else {
+                self.needs_reset = true;
+                return null;
+            }
         }
+        const pg_id = self.pages[self.page_idx] orelse return null;
         const sx = self.shelf_x;
         const sy = self.shelf_y;
         const pitch: u32 = @intCast(@abs(bm.pitch));

@@ -639,7 +639,13 @@ pub const Target = struct {
             if (self.stale and !try self.rebuild()) return false;
             var index: u32 = 0;
             const acquire = device.d.vkAcquireNextImageKHR;
-            const result = acquire(device.handle, self.swapchain, 0, slot.acquired, null, &index);
+            var result = acquire(device.handle, self.swapchain, 0, slot.acquired, null, &index);
+            if (result == vk.VK_NOT_READY or result == vk.VK_TIMEOUT) {
+                // On NVIDIA Wayland WSI, timeout=0 does not pump the driver's internal
+                // wl_event_queue (wl_buffer.release), locking up after 3 frames. A brief
+                // 2ms wait lets WSI pump releases while keeping openShared (pure Graphic).
+                result = acquire(device.handle, self.swapchain, 2 * std.time.ns_per_ms, slot.acquired, null, &index);
+            }
             if (result == vk.VK_ERROR_OUT_OF_DATE_KHR) {
                 self.stale = true;
                 continue;

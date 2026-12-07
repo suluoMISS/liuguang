@@ -116,6 +116,11 @@ pub const ID_CTX_FAV: u32 = 134;
 pub const ID_CTX_OPEN_DIR: u32 = 135;
 pub const ID_CTX_DELETE: u32 = 136;
 pub const ID_SET_LOCALE: u32 = 137;
+pub const ID_SET_HW_DECODE: u32 = 138;
+pub const ID_SET_PREF_DECODER: u32 = 139;
+pub const ID_PL_CONFIRM_DELETE: u32 = 140;
+pub const ID_LIB_EMPTY_ACTION: u32 = 141;
+pub const ID_SET_MAXIMIZED: u32 = 142;
 pub const ID_PL_ROW_BASE: u32 = 500;
 pub const ID_SET_SRC_REFRESH_BASE: u32 = 1300;
 pub const ID_SET_SRC_DELETE_BASE: u32 = 1400;
@@ -162,9 +167,13 @@ pub fn buildAll(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, now_ns: u
     }
     if (st.show_telemetry) buildTelemetryPopover(ui, st, content_x);
     if (st.ctx_menu_idx != null) buildContextMenu(ui, st, w, h);
-    if (st.offline_notice) buildNoticeBar(ui, st, content_x, content_w, h);
+    if (st.offline_notice or st.error_notice_len > 0) buildNoticeBar(ui, st, content_x, content_w, h);
     if (st.open_dropdown != 0) buildDropdownPopover(ui, st, w, h);
-    if (st.toast_kind) |tk| if (core.loop.monoNs() < st.toast_until_ns) buildToast(ui, content_x, content_w, h, tk.text(st.lang));
+    if (st.toast_kind) |tk| if (core.loop.monoNs() < st.toast_until_ns) {
+        const msg = if (tk == .custom_error and st.custom_toast_len > 0) st.custom_toast_buf[0..st.custom_toast_len] else tk.text(st.lang);
+        buildToast(ui, content_x, content_w, h, msg);
+    };
+    if (st.confirm_delete_playlist) buildConfirmDeletePlaylistModal(ui, st, w, h);
     if (st.show_shortcuts) buildShortcutsModal(ui, st, w, h);
     if (st.show_about_modal) buildAboutModal(ui, st, w, h);
 }
@@ -338,8 +347,11 @@ fn buildLibraryPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: f
     const wall: zui.Rect = .{ .x = cx, .y = 118, .w = left_w, .h = h - 118 };
     ui.rectFill(wall, 0, st.pal.tileWallBg());
     if (st.filtered.items.len == 0) {
-        ui.label(.{ .x = wall.x, .y = wall.y + wall.h * 0.42, .w = wall.w, .h = 28 }, st.t("媒体库是空的", "Library is empty"), 18, .bold, .center, theme.Palette.textPrimary());
-        ui.label(.{ .x = wall.x, .y = wall.y + wall.h * 0.42 + 34, .w = wall.w, .h = 20 }, st.t("把图片或视频放进壁纸目录，然后点“重新扫描”。", "Add images or videos to your wallpaper folder, then click Rescan."), 12.5, .regular, .center, theme.Palette.textMuted());
+        const has_any = st.media.items.len > 0;
+        ui.label(.{ .x = wall.x, .y = wall.y + wall.h * 0.40, .w = wall.w, .h = 28 }, if (has_any) st.t("没有匹配的壁纸", "No matching wallpapers") else st.t("媒体库是空的", "Library is empty"), 18, .bold, .center, theme.Palette.textPrimary());
+        ui.label(.{ .x = wall.x, .y = wall.y + wall.h * 0.40 + 34, .w = wall.w, .h = 20 }, if (has_any) st.t("尝试调整搜索词或筛选条件。", "Try clearing your search query or filters.") else st.t("把图片或视频放进壁纸目录，然后点“重新扫描”。", "Add images or videos to your wallpaper folder, then click Rescan."), 12.5, .regular, .center, theme.Palette.textMuted());
+        const act_lbl = if (has_any) st.t("清空搜索与筛选", "Clear Search & Filters") else st.t("前往设置添加目录", "Add Folder in Settings");
+        ui.primaryButton(ID_LIB_EMPTY_ACTION, .{ .x = wall.x + wall.w * 0.5 - 92, .y = wall.y + wall.h * 0.40 + 68, .w = 184, .h = 36 }, act_lbl, 8.0);
     } else if (is_grid) {
         buildMondrianGrid(ui, st, worker, wall, now_ns);
     } else {
@@ -388,14 +400,15 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
         const has_main = tkey.len > 0 and ui.picture(tkey, rect, .cover, 3.0);
         if (!has_main) {
             if (want_at > 0 and fb_key.len > 0) _ = ui.picture(fb_key, rect, .cover, 3.0);
-            if (want_at > 0 or (t.y + t.height >= pref_lo and t.y <= pref_hi)) {
-                ensureThumbRequested(st, worker, tkey, item.id, want_at, if (rect.w > 500) 880 else 480, 320, want_at > 0, now_ns);
+            if (!ui.hasPicture(tkey) and (want_at > 0 or (t.y + t.height >= pref_lo and t.y <= pref_hi))) {
+                ensureThumbRequested(st, worker, tkey, item.id, want_at, if (rect.w > 500) 512 else 480, 320, want_at > 0, now_ns);
             }
         }
         const in_use = active_path != null and std.mem.eql(u8, active_path.?, item.path);
         const is_sel = sel != null and std.mem.eql(u8, sel.?.id, item.id);
         const card_id = ID_CARD_BASE + @as(u32, @intCast(item_idx));
-        const hov = ui.isHovered(card_id);
+        const fav_id = ID_CARD_FAV_BASE + @as(u32, @intCast(item_idx));
+        const hov = ui.isHovered(card_id) or ui.isHovered(fav_id);
         const veil_a: f32 = if (in_use or hov) 0.04 else 0.20;
         const edge_col = if (in_use)
             theme.rgba(0x72e6aa, 0.92)
@@ -417,19 +430,27 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
         ui.rectFill(.{ .x = rect.x + 8, .y = rect.y + 8, .w = 25, .h = 19 }, 5, theme.rgba(0x090c12, 0.72));
         ui.label(.{ .x = rect.x + 8, .y = rect.y + 8, .w = 25, .h = 19 }, idx_txt, 10.0, .bold, .center, theme.rgba(0xf3f6fc, 0.95));
         const fav = st.isFavorite(item.id);
-        const fav_id = ID_CARD_FAV_BASE + @as(u32, @intCast(item_idx));
-        if (fav or hov or ui.isHovered(fav_id)) {
-            const fr: zui.Rect = .{ .x = rect.x + 37, .y = rect.y + 7, .w = 22, .h = 22 };
-            ui.rectFill(fr, 11, theme.rgba(0x090c12, 0.72));
-            ui.label(fr, if (fav) "★" else "☆", 11.5, .bold, .center, if (fav) theme.rgba(0xffd166, 1.0) else theme.rgba(0xe0e6f5, 0.85));
-            ui.registerHit(fav_id, "fav_star", st.t("收藏", "Favorite"), fr);
-        }
         var rx = rect.x + rect.w - 8;
         if (in_use) {
             rx -= 66;
             ui.rectFill(.{ .x = rx, .y = rect.y + 8, .w = 66, .h = 20 }, 10, theme.rgba(0x090c12, 0.74));
             ui.rectBorder(.{ .x = rx, .y = rect.y + 8, .w = 66, .h = 20 }, 10, theme.rgba(0x1cb272, 0.28), theme.rgba(0x72e6aa, 0.55), 1.0);
             ui.label(.{ .x = rx, .y = rect.y + 8, .w = 66, .h = 20 }, st.t("● 正在使用", "● Active"), 10.0, .bold, .center, theme.rgba(0x82f0b8, 1.0));
+            rx -= 6;
+        }
+        if (std.mem.eql(u8, item.compat, "needs_conversion")) {
+            const cw_p: f32 = if (st.lang == .zh) 48 else 56;
+            rx -= cw_p;
+            ui.rectFill(.{ .x = rx, .y = rect.y + 8, .w = cw_p, .h = 20 }, 6, theme.rgba(0x090c12, 0.78));
+            ui.rectBorder(.{ .x = rx, .y = rect.y + 8, .w = cw_p, .h = 20 }, 6, theme.rgba(0xe8a838, 0.28), theme.rgba(0xf5c469, 0.60), 1.0);
+            ui.label(.{ .x = rx, .y = rect.y + 8, .w = cw_p, .h = 20 }, st.t("需转码", "Convert"), 9.5, .bold, .center, theme.rgba(0xffd580, 1.0));
+            rx -= 6;
+        } else if (std.mem.eql(u8, item.compat, "unsupported")) {
+            const cw_p: f32 = if (st.lang == .zh) 48 else 72;
+            rx -= cw_p;
+            ui.rectFill(.{ .x = rx, .y = rect.y + 8, .w = cw_p, .h = 20 }, 6, theme.rgba(0x090c12, 0.78));
+            ui.rectBorder(.{ .x = rx, .y = rect.y + 8, .w = cw_p, .h = 20 }, 6, theme.rgba(0xe05561, 0.30), theme.rgba(0xff7a86, 0.65), 1.0);
+            ui.label(.{ .x = rx, .y = rect.y + 8, .w = cw_p, .h = 20 }, st.t("不支持", "Unsupported"), 9.5, .bold, .center, theme.rgba(0xffadb5, 1.0));
             rx -= 6;
         }
         if (item.isVideo()) {
@@ -449,7 +470,14 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
         var mbuf: [64]u8 = undefined;
         const mtxt = formatCardMeta(&mbuf, item);
         ui.label(.{ .x = rect.x + 10, .y = rect.y + rect.h - 19, .w = rect.w - 20, .h = 14 }, mtxt, 10.5, .regular, .start, theme.rgba(0xc8d2e8, 0.80));
+        // Register card_id BEFORE fav_id: hitTest scans hits in reverse so fav_id stays clickable on top!
         ui.registerHit(card_id, "media_card", item.name, rect);
+        if (fav or hov) {
+            const fr: zui.Rect = .{ .x = rect.x + 37, .y = rect.y + 7, .w = 22, .h = 22 };
+            ui.rectFill(fr, 11, theme.rgba(0x090c12, 0.72));
+            ui.label(fr, if (fav) "★" else "☆", 11.5, .bold, .center, if (fav) theme.rgba(0xffd166, 1.0) else theme.rgba(0xe0e6f5, 0.85));
+            ui.registerHit(fav_id, "fav_star", st.t("收藏", "Favorite"), fr);
+        }
     }
     ui.popScroll(spec.base);
     ui.drawScrollbar(.lib, sc, st.scrollbar_drag_slot == .lib);
@@ -472,21 +500,56 @@ fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zu
         const ry = wall.y + row_y;
         const rect: zui.Rect = .{ .x = wall.x + 12, .y = ry, .w = wall.w - 24, .h = row_h - 6 };
         const cid = ID_CARD_BASE + @as(u32, @intCast(midx));
+        const fav_id = ID_CARD_FAV_BASE + @as(u32, @intCast(midx));
         const in_use = active_path != null and std.mem.eql(u8, active_path.?, item.path);
-        ui.rectBorder(rect, 10, theme.rgba(0x121520, if (ui.isHovered(cid)) 0.96 else 0.85), if (in_use) theme.rgba(0x72e6aa, 0.7) else theme.rgba(0xffffff, 0.08), 1.0);
+        const fav = st.isFavorite(item.id);
+        ui.rectBorder(rect, 10, theme.rgba(0x121520, if (ui.isHovered(cid) or ui.isHovered(fav_id)) 0.96 else 0.85), if (in_use) theme.rgba(0x72e6aa, 0.7) else theme.rgba(0xffffff, 0.08), 1.0);
         var kb: [512]u8 = undefined;
         const tk = formatThumbKey(item.id, 0, &kb);
         const tr: zui.Rect = .{ .x = rect.x + 8, .y = rect.y + 4, .w = 104, .h = 64 };
         ui.rectFill(tr, 6, theme.rgba(0x0a0d14, 1.0));
         if (tk.len > 0 and !ui.picture(tk, tr, .cover, 6)) {
-            if (row_y + row_h >= pref_lo and row_y <= pref_hi) {
+            if (!ui.hasPicture(tk) and row_y + row_h >= pref_lo and row_y <= pref_hi) {
                 ensureThumbRequested(st, worker, tk, item.id, 0, 240, 150, false, now_ns);
             }
         }
-        ui.label(.{ .x = rect.x + 124, .y = rect.y + 12, .w = rect.w - 240, .h = 22 }, item.name, 13.5, .bold, .start, theme.Palette.textPrimary());
+        var rx = rect.x + rect.w - 12;
+        const fr: zui.Rect = .{ .x = rx - 26, .y = rect.y + 23, .w = 26, .h = 26 };
+        rx -= 34;
+        if (in_use) {
+            rx -= 66;
+            ui.rectBorder(.{ .x = rx, .y = rect.y + 26, .w = 66, .h = 20 }, 10, theme.rgba(0x1cb272, 0.25), theme.rgba(0x72e6aa, 0.55), 1.0);
+            ui.label(.{ .x = rx, .y = rect.y + 26, .w = 66, .h = 20 }, st.t("● 正在使用", "● Active"), 10.0, .bold, .center, theme.rgba(0x82f0b8, 1.0));
+            rx -= 6;
+        }
+        if (std.mem.eql(u8, item.compat, "needs_conversion")) {
+            const cw_p: f32 = if (st.lang == .zh) 50 else 58;
+            rx -= cw_p;
+            ui.rectBorder(.{ .x = rx, .y = rect.y + 26, .w = cw_p, .h = 20 }, 6, theme.rgba(0xe8a838, 0.25), theme.rgba(0xf5c469, 0.55), 1.0);
+            ui.label(.{ .x = rx, .y = rect.y + 26, .w = cw_p, .h = 20 }, st.t("需转码", "Convert"), 9.5, .bold, .center, theme.rgba(0xffd580, 1.0));
+            rx -= 6;
+        } else if (std.mem.eql(u8, item.compat, "unsupported")) {
+            const cw_p: f32 = if (st.lang == .zh) 50 else 72;
+            rx -= cw_p;
+            ui.rectBorder(.{ .x = rx, .y = rect.y + 26, .w = cw_p, .h = 20 }, 6, theme.rgba(0xe05561, 0.28), theme.rgba(0xff7a86, 0.65), 1.0);
+            ui.label(.{ .x = rx, .y = rect.y + 26, .w = cw_p, .h = 20 }, st.t("不支持", "Unsupported"), 9.5, .bold, .center, theme.rgba(0xffadb5, 1.0));
+            rx -= 6;
+        }
+        if (item.isVideo()) {
+            const vw: f32 = 46;
+            rx -= vw;
+            ui.rectFill(.{ .x = rx, .y = rect.y + 26, .w = vw, .h = 20 }, 6, theme.rgba(0x202534, 0.90));
+            ui.label(.{ .x = rx, .y = rect.y + 26, .w = vw, .h = 20 }, st.t("▶ 视频", "▶ Vid"), 10.0, .bold, .center, theme.rgba(0xf3f6fc, 0.95));
+            rx -= 6;
+        }
+        const txt_w = @max(60.0, rx - (rect.x + 124));
+        ui.label(.{ .x = rect.x + 124, .y = rect.y + 12, .w = txt_w, .h = 22 }, item.name, 13.5, .bold, .start, theme.Palette.textPrimary());
         var mb: [64]u8 = undefined;
-        ui.label(.{ .x = rect.x + 124, .y = rect.y + 38, .w = rect.w - 240, .h = 18 }, formatCardMeta(&mb, item), 11.5, .regular, .start, theme.Palette.textMuted());
+        ui.label(.{ .x = rect.x + 124, .y = rect.y + 38, .w = txt_w, .h = 18 }, formatCardMeta(&mb, item), 11.5, .regular, .start, theme.Palette.textMuted());
         ui.registerHit(cid, "media_row", item.name, rect);
+        ui.rectFill(fr, 13, theme.rgba(0x1c202e, if (ui.isHovered(fav_id)) 0.95 else 0.72));
+        ui.label(fr, if (fav) "★" else "☆", 12.0, .bold, .center, if (fav) theme.rgba(0xffd166, 1.0) else theme.rgba(0xc8d2e8, 0.85));
+        ui.registerHit(fav_id, "fav_star", st.t("收藏", "Favorite"), fr);
     }
     ui.popScroll(spec.base);
     ui.drawScrollbar(.lib, sc, st.scrollbar_drag_slot == .lib);
@@ -503,7 +566,12 @@ fn buildDetailsPane(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, dx: f
         ui.label(.{ .x = px, .y = 290, .w = pw, .h = 20 }, st.t("从库里点一张图片或视频，这里会显示它的属性。", "Click an image or video to view its details."), 12, .regular, .center, theme.Palette.textMuted());
         return;
     };
-    const det_total_h: f32 = if (st.details_expanded) 1140.0 else 865.0;
+    const is_unsupported = std.mem.eql(u8, item.compat, "unsupported");
+    const needs_conv = std.mem.eql(u8, item.compat, "needs_conversion");
+    const active_prep_this = st.prepare_active and (st.prepare_path_len == 0 or std.mem.eql(u8, st.preparePath(), item.path));
+    const show_compat_card = needs_conv or is_unsupported or active_prep_this;
+    const extra_compat_h: f32 = if (show_compat_card) 92.0 else 0.0;
+    const det_total_h: f32 = (if (st.details_expanded) @as(f32, 1180.0) else @as(f32, 910.0)) + extra_compat_h;
     const sc = st.scrollPtr(.details);
     const spec = sc.prepareBuild(dvp, det_total_h, now_ns);
     ui.pushScroll(.details, dvp, 0, spec);
@@ -517,67 +585,134 @@ fn buildDetailsPane(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, dx: f
         ui.rectBorder(hero, 9, theme.rgba(0x07090e, 0.90), theme.rgba(0xffffff, 0.11), 1.0);
         var kb: [512]u8 = undefined;
         const tk = formatThumbKey(item.id, 0, &kb);
-        if (tk.len > 0 and !ui.picture(tk, hero, .cover, 9)) {
-            ensureThumbRequested(st, worker, tk, item.id, 0, 600, 360, true, now_ns);
+        if (tk.len > 0 and !ui.picture(tk, hero, .cover, 9) and !ui.hasPicture(tk)) {
+            ensureThumbRequested(st, worker, tk, item.id, 0, 512, 320, true, now_ns);
         }
     }
-    ui.label(.{ .x = px, .y = 280, .w = pw, .h = 28 }, item.name, 19.0, .bold, .start, theme.Palette.textPrimary());
-    ui.primaryButton(ID_DET_APPLY, .{ .x = px, .y = 317, .w = pw, .h = 40 }, st.t("应用壁纸", "Apply Wallpaper"), 10.0);
+    ui.label(.{ .x = px, .y = 278, .w = pw, .h = 26 }, item.name, 18.0, .bold, .start, theme.Palette.textPrimary());
+    // Status & compatibility pills outside details_expanded
+    var pill_x = px;
+    const pill_y: f32 = 307;
+    const is_active = if (st.currentMediaPath()) |cp| std.mem.eql(u8, cp, item.path) else false;
+    if (is_active) {
+        const w_act: f32 = 72;
+        ui.rectBorder(.{ .x = pill_x, .y = pill_y, .w = w_act, .h = 20 }, 10, theme.rgba(0x1cb272, 0.25), theme.rgba(0x72e6aa, 0.55), 1.0);
+        ui.label(.{ .x = pill_x, .y = pill_y, .w = w_act, .h = 20 }, st.t("● 正在使用", "● Active"), 10.0, .bold, .center, theme.rgba(0x82f0b8, 1.0));
+        pill_x += w_act + 6;
+    }
+    const kind_w: f32 = 52;
+    ui.rectBorder(.{ .x = pill_x, .y = pill_y, .w = kind_w, .h = 20 }, 10, theme.rgba(0x1f2433, 0.85), theme.rgba(0xffffff, 0.12), 1.0);
+    ui.label(.{ .x = pill_x, .y = pill_y, .w = kind_w, .h = 20 }, if (item.isVideo()) st.t("视频", "Video") else st.t("图片", "Image"), 10.0, .medium, .center, theme.Palette.textPrimary());
+    pill_x += kind_w + 6;
+    if (is_unsupported) {
+        const cw_p: f32 = 74;
+        ui.rectBorder(.{ .x = pill_x, .y = pill_y, .w = cw_p, .h = 20 }, 10, theme.rgba(0xe05561, 0.26), theme.rgba(0xff7a86, 0.60), 1.0);
+        ui.label(.{ .x = pill_x, .y = pill_y, .w = cw_p, .h = 20 }, st.t("不支持", "Unsupported"), 10.0, .bold, .center, theme.rgba(0xffadb5, 1.0));
+    } else if (needs_conv) {
+        const cw_p: f32 = 84;
+        ui.rectBorder(.{ .x = pill_x, .y = pill_y, .w = cw_p, .h = 20 }, 10, theme.rgba(0xe8a838, 0.24), theme.rgba(0xf5c469, 0.55), 1.0);
+        ui.label(.{ .x = pill_x, .y = pill_y, .w = cw_p, .h = 20 }, st.t("需后台转码", "Needs Convert"), 10.0, .bold, .center, theme.rgba(0xffd580, 1.0));
+    } else {
+        const cw_p: f32 = 66;
+        ui.rectBorder(.{ .x = pill_x, .y = pill_y, .w = cw_p, .h = 20 }, 10, theme.rgba(0x1cb272, 0.18), theme.rgba(0x72e6aa, 0.42), 1.0);
+        ui.label(.{ .x = pill_x, .y = pill_y, .w = cw_p, .h = 20 }, st.t("可直接播", "Playable"), 10.0, .medium, .center, theme.rgba(0x82f0b8, 1.0));
+    }
+    var y: f32 = 336;
+    if (is_unsupported) {
+        ui.button(ID_DET_APPLY, .{ .x = px, .y = y, .w = pw, .h = 40 }, st.t("格式不受支持", "Unsupported Media"), 10.0, true);
+    } else {
+        ui.primaryButton(ID_DET_APPLY, .{ .x = px, .y = y, .w = pw, .h = 40 }, st.t("应用壁纸", "Apply Wallpaper"), 10.0);
+    }
+    y += 48;
     const fav_txt = if (st.isFavorite(item.id)) st.t("取消收藏", "Unfavorite") else st.t("收藏", "Favorite");
-    ui.button(ID_DET_FAV, .{ .x = px, .y = 367, .w = 148, .h = 39 }, fav_txt, 9.0, false);
-    ui.button(ID_DET_OPEN_DIR, .{ .x = px + 156, .y = 367, .w = 147, .h = 39 }, st.t("打开目录", "Open Folder"), 9.0, false);
-    ui.divider(px, 415, pw, 1, theme.Palette.divider());
-    ui.label(.{ .x = px, .y = 431, .w = pw, .h = 20 }, st.t("实时画质与适配", "Live Transform & Fit"), 13.0, .bold, .start, theme.Palette.textPrimary());
-    const r_out: zui.Rect = .{ .x = px, .y = 461, .w = pw, .h = 34 };
+    ui.button(ID_DET_FAV, .{ .x = px, .y = y, .w = 148, .h = 39 }, fav_txt, 9.0, false);
+    ui.button(ID_DET_OPEN_DIR, .{ .x = px + 156, .y = y, .w = 147, .h = 39 }, st.t("打开目录", "Open Folder"), 9.0, false);
+    y += 47;
+    if (show_compat_card) {
+        ui.rectBorder(.{ .x = px, .y = y, .w = pw, .h = 84 }, 9, theme.rgba(0x171b27, 0.92), if (is_unsupported) theme.rgba(0xe05561, 0.45) else theme.rgba(0xe8a838, 0.42), 1.0);
+        if (is_unsupported) {
+            ui.label(.{ .x = px + 12, .y = y + 10, .w = pw - 24, .h = 20 }, st.t("不兼容媒体", "Incompatible Media"), 12.5, .bold, .start, theme.rgba(0xff9aa5, 1.0));
+            drawWrappedLines(ui, .{ .x = px + 12, .y = y + 34, .w = pw - 24, .h = 38 }, st.t("无法解析视频轨道或编码不受支持。", "Unable to decode video stream or unsupported codec."), 11.0, 15.0, 2, theme.Palette.textMuted());
+        } else {
+            var ptxt: [40]u8 = undefined;
+            const title_p = if (active_prep_this) (if (st.lang == .zh)
+                std.fmt.bufPrint(&ptxt, "正在后台转码准备 ({d}%)", .{st.prepare_progress}) catch "正在后台转码…"
+            else
+                std.fmt.bufPrint(&ptxt, "Preparing transcode ({d}%)", .{st.prepare_progress}) catch "Preparing…") else st.t("需转码为 8-bit SDR 以流畅硬解", "Convert to 8-bit SDR for hardware decode");
+            ui.label(.{ .x = px + 12, .y = y + 8, .w = pw - 24, .h = 18 }, title_p, 11.5, .bold, .start, theme.rgba(0xffd580, 1.0));
+            if (active_prep_this) {
+                const bar_r: zui.Rect = .{ .x = px + 12, .y = y + 30, .w = pw - 24, .h = 6 };
+                ui.rectFill(bar_r, 3, theme.rgba(0xffffff, 0.12));
+                const frac = @as(f32, @floatFromInt(std.math.clamp(st.prepare_progress, 2, 100))) / 100.0;
+                ui.rectFill(.{ .x = bar_r.x, .y = bar_r.y, .w = bar_r.w * frac, .h = bar_r.h }, 3, st.pal.accent(1.0));
+            }
+            const btn_lbl = if (active_prep_this) st.t("转码进行中…", "Transcoding…") else st.t("立即准备（后台转码）", "Prepare Now (Transcode)");
+            ui.button(ID_DET_PREPARE, .{ .x = px + 12, .y = y + 44, .w = pw - 24, .h = 32 }, btn_lbl, 7, active_prep_this);
+        }
+        y += 92;
+    }
+    ui.divider(px, y, pw, 1, theme.Palette.divider());
+    y += 14;
+    ui.label(.{ .x = px, .y = y, .w = pw, .h = 20 }, st.t("实时画质与适配", "Live Transform & Fit"), 13.0, .bold, .start, theme.Palette.textPrimary());
+    y += 28;
+    const r_out: zui.Rect = .{ .x = px, .y = y, .w = pw, .h = 34 };
     const out_open = st.open_dropdown == ID_DET_OUTPUT;
     ui.rectBorder(r_out, 7, st.pal.inputFill(), if (out_open) st.pal.accent(0.85) else theme.rgba(0xffffff, 0.08), 1.0);
-    const out_lbl = if (st.active_output_idx == 0 or st.active_output_idx > st.channels.items.len)
-        st.t("全部输出", "All outputs")
-    else
-        st.channels.items[st.active_output_idx - 1].output;
-    ui.label(.{ .x = px + 12, .y = 461, .w = pw - 36, .h = 34 }, out_lbl, 12.5, .medium, .start, theme.Palette.textPrimary());
-    ui.icon(.chevron_down, .{ .x = px + pw - 22, .y = 472, .w = 12, .h = 12 }, theme.Palette.textMuted());
+    const out_lbl = st.targetOutput() orelse st.t("全部输出", "All outputs");
+    ui.label(.{ .x = px + 12, .y = y, .w = pw - 36, .h = 34 }, out_lbl, 12.5, .medium, .start, theme.Palette.textPrimary());
+    ui.icon(.chevron_down, .{ .x = px + pw - 22, .y = y + 11, .w = 12, .h = 12 }, theme.Palette.textMuted());
     ui.registerHit(ID_DET_OUTPUT, "dropdown", out_lbl, r_out);
     if (out_open) syncDropdownAnchor(ui, st, r_out);
-    ui.label(.{ .x = px, .y = 504, .w = 100, .h = 20 }, st.t("亮度", "Brightness"), 12.0, .regular, .start, theme.Palette.textMuted());
+    y += 43;
+    ui.label(.{ .x = px, .y = y, .w = 100, .h = 20 }, st.t("亮度", "Brightness"), 12.0, .regular, .start, theme.Palette.textMuted());
     var bbuf: [16]u8 = undefined;
     const btxt = std.fmt.bufPrint(&bbuf, "{d:.0}%", .{st.brightness * 100.0}) catch "100%";
-    ui.label(.{ .x = px + pw - 60, .y = 504, .w = 60, .h = 20 }, btxt, 12.0, .medium, .end, theme.Palette.textPrimary());
-    const bri_t: f32 = @floatCast((st.brightness - 0.10) / 0.90);
+    ui.label(.{ .x = px + pw - 60, .y = y, .w = 60, .h = 20 }, btxt, 12.0, .medium, .end, theme.Palette.textPrimary());
+    y += 32;
+    const bri_t: f32 = @floatCast(std.math.clamp((st.brightness - 0.10) / 1.40, 0.0, 1.0));
     st.bri_slider_x = px + 12;
     st.bri_slider_w = pw - 16;
-    ui.slider(ID_DET_BRI_SLIDER, .{ .x = px + 12, .y = 536, .w = pw - 16, .h = 20 }, bri_t, st.t("亮度滑杆", "Brightness slider"));
-    ui.rectBorder(.{ .x = px, .y = 569, .w = pw, .h = 32 }, 9, theme.rgba(0x131723, 0.92), theme.rgba(0x2b2e39, 1.0), 1.0);
+    ui.slider(ID_DET_BRI_SLIDER, .{ .x = px + 12, .y = y, .w = pw - 16, .h = 20 }, bri_t, st.t("亮度滑杆", "Brightness slider"));
+    y += 33;
+    ui.rectBorder(.{ .x = px, .y = y, .w = pw, .h = 32 }, 9, theme.rgba(0x131723, 0.92), theme.rgba(0x2b2e39, 1.0), 1.0);
     const presets = [_]struct { id: u32, txt: []const u8, val: f64 }{
         .{ .id = ID_DET_BRI_50, .txt = "50%", .val = 0.50 },   .{ .id = ID_DET_BRI_75, .txt = "75%", .val = 0.75 },
         .{ .id = ID_DET_BRI_100, .txt = "100%", .val = 1.00 },
     };
     for (presets, 0..) |pr, idx| {
-        const cr: zui.Rect = .{ .x = px + 3.0 + @as(f32, @floatFromInt(idx)) * 99.0, .y = 572, .w = 99.0, .h = 26 };
+        const cr: zui.Rect = .{ .x = px + 3.0 + @as(f32, @floatFromInt(idx)) * 99.0, .y = y + 3, .w = 99.0, .h = 26 };
         const act = @abs(st.brightness - pr.val) < 0.03;
         if (act) ui.rectFill(cr, 7, st.pal.accentBg(0.32));
         ui.label(cr, pr.txt, 12.0, .medium, .center, if (act) st.pal.accent(1.0) else theme.Palette.textMuted());
         ui.registerHit(pr.id, "segmented", pr.txt, cr);
     }
+    y += 42;
     const cx2 = px + 70;
     const cw2 = pw - 70;
-    drawDropdownRow(ui, st, st.t("适配", "Fit"), core.locale.fitLabel(st.lang, st.fit), ID_DET_FIT, px, cx2, 611, cw2);
+    drawDropdownRow(ui, st, st.t("适配", "Fit"), core.locale.fitLabel(st.lang, st.fit), ID_DET_FIT, px, cx2, y, cw2);
+    y += 42;
     var zb: [16]u8 = undefined;
-    drawSpinRow(ui, st, st.t("缩放", "Zoom"), std.fmt.bufPrint(&zb, "{d:.2}", .{st.zoom}) catch "1.00", ID_DET_ZOOM_DEC, ID_DET_ZOOM_INC, px, cx2, 653, cw2);
+    drawSpinRow(ui, st, st.t("缩放", "Zoom"), std.fmt.bufPrint(&zb, "{d:.2}", .{st.zoom}) catch "1.00", ID_DET_ZOOM_DEC, ID_DET_ZOOM_INC, px, cx2, y, cw2);
+    y += 42;
     var oxb: [16]u8 = undefined;
-    drawSpinRow(ui, st, st.t("水平偏移", "Offset X"), std.fmt.bufPrint(&oxb, "{d:.0}", .{st.offset_x}) catch "0", ID_DET_OX_DEC, ID_DET_OX_INC, px, cx2, 695, cw2);
+    drawSpinRow(ui, st, st.t("水平偏移", "Offset X"), std.fmt.bufPrint(&oxb, "{d:.0}", .{st.offset_x}) catch "0", ID_DET_OX_DEC, ID_DET_OX_INC, px, cx2, y, cw2);
+    y += 42;
     var oyb: [16]u8 = undefined;
-    drawSpinRow(ui, st, st.t("垂直偏移", "Offset Y"), std.fmt.bufPrint(&oyb, "{d:.0}", .{st.offset_y}) catch "0", ID_DET_OY_DEC, ID_DET_OY_INC, px, cx2, 737, cw2);
+    drawSpinRow(ui, st, st.t("垂直偏移", "Offset Y"), std.fmt.bufPrint(&oyb, "{d:.0}", .{st.offset_y}) catch "0", ID_DET_OY_DEC, ID_DET_OY_INC, px, cx2, y, cw2);
+    y += 42;
     var rb: [16]u8 = undefined;
-    drawDropdownRow(ui, st, st.t("旋转", "Rotation"), std.fmt.bufPrint(&rb, "{s}°", .{st.rotation.wire()}) catch "0°", ID_DET_ROT, px, cx2, 779, cw2);
-    ui.button(ID_DET_RESET, .{ .x = px, .y = 823, .w = pw, .h = 38 }, st.t("重置适配", "Reset Transform"), 9.0, false);
-    ui.divider(px, 871, pw, 1, theme.Palette.divider());
-    const r_exp: zui.Rect = .{ .x = px, .y = 880, .w = pw, .h = 28 };
-    ui.icon(if (st.details_expanded) .chevron_down else .chevron_right, .{ .x = px + 4, .y = 888, .w = 12, .h = 12 }, theme.Palette.textMuted());
-    ui.label(.{ .x = px + 18, .y = 880, .w = pw - 20, .h = 28 }, st.t("文件详情与路径", "File Details & Path"), 13.0, .medium, .start, theme.Palette.textPrimary());
+    drawDropdownRow(ui, st, st.t("旋转", "Rotation"), std.fmt.bufPrint(&rb, "{s}°", .{st.rotation.wire()}) catch "0°", ID_DET_ROT, px, cx2, y, cw2);
+    y += 44;
+    ui.button(ID_DET_RESET, .{ .x = px, .y = y, .w = pw, .h = 38 }, st.t("重置适配", "Reset Transform"), 9.0, false);
+    y += 48;
+    ui.divider(px, y, pw, 1, theme.Palette.divider());
+    y += 9;
+    const r_exp: zui.Rect = .{ .x = px, .y = y, .w = pw, .h = 28 };
+    ui.icon(if (st.details_expanded) .chevron_down else .chevron_right, .{ .x = px + 4, .y = y + 8, .w = 12, .h = 12 }, theme.Palette.textMuted());
+    ui.label(.{ .x = px + 18, .y = y, .w = pw - 20, .h = 28 }, st.t("文件详情与路径", "File Details & Path"), 13.0, .medium, .start, theme.Palette.textPrimary());
     ui.registerHit(ID_DET_EXPANDER, "expander", st.t("文件详情与路径", "File Details & Path"), r_exp);
     if (st.details_expanded) {
-        var ey: f32 = 914;
+        var ey: f32 = y + 34;
         drawWrappedLines(ui, .{ .x = px, .y = ey, .w = pw, .h = 34 }, item.path, 11.0, 15.0, 2, theme.Palette.textMuted());
         ey += 38;
         var rb1: [32]u8 = undefined;
@@ -602,7 +737,7 @@ fn buildDetailsPane(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, dx: f
             ui.label(.{ .x = px + 88, .y = ey, .w = pw - 88, .h = 20 }, r[1], 11.5, .regular, .end, theme.Palette.textPrimary());
             ey += 22;
         }
-        if (item.isVideo()) {
+        if (item.isVideo() and !show_compat_card) {
             var ptxt: [32]u8 = undefined;
             const lbl = if (st.prepare_active) (if (st.lang == .zh)
                 std.fmt.bufPrint(&ptxt, "准备中 {d}%…", .{st.prepare_progress}) catch "准备中…"
@@ -737,7 +872,7 @@ fn buildPlaylistsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: 
         drawDropdownRow(ui, st, st.t("顺序模式", "Order"), if (is_rand) st.t("随机播放", "Shuffle") else st.t("顺序播放", "Sequential"), ID_PL_MODE, ex + 14, ex + ew - 220, 483, 206);
         ui.divider(ex, 526, ew, 1, theme.Palette.cardDivider());
         var piv: [16]u8 = undefined;
-        drawSpinRow(ui, st, st.t("间隔(秒)", "Interval (s)"), std.fmt.bufPrint(&piv, "{d}", .{pl.interval_seconds}) catch "30", ID_PL_IV_DEC, ID_PL_IV_INC, ex + 14, ex + ew - 220, 535, 206);
+        drawSpinRow(ui, st, st.t("间隔(秒)", "Interval (s)"), std.fmt.bufPrint(&piv, "{d}", .{pl.interval_seconds}) catch "600", ID_PL_IV_DEC, ID_PL_IV_INC, ex + 14, ex + ew - 220, 535, 206);
         ui.divider(ex, 578, ew, 1, theme.Palette.cardDivider());
         drawDropdownRow(ui, st, st.t("视频结束", "On video end"), if (std.mem.eql(u8, pl.video_end, "loop")) st.t("单曲循环", "Loop video") else st.t("播完切下一个", "Advance to next"), ID_PL_VID_END, ex + 14, ex + ew - 220, 587, 206);
         ui.divider(ex, 630, ew, 1, theme.Palette.cardDivider());
@@ -770,19 +905,35 @@ fn buildDisplaysPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: 
     ui.rectBorder(r_ref, 7, theme.rgba(0x161a25, 0.94), theme.rgba(0x2e313b, 1.0), 1.0);
     ui.icon(.refresh, .{ .x = r_ref.x + 9, .y = r_ref.y + 14, .w = 16, .h = 15 }, theme.Palette.textPrimary());
     ui.registerHit(ID_DISP_REFRESH, "icon_btn", st.t("刷新显示器", "Refresh displays"), r_ref);
-    if (st.channels.items.len == 0) {
+    // Count extra unmanaged / disconnected outputs from `outputs` RPC not already in `channels`
+    var extra_outs: [16]usize = undefined;
+    var extra_cnt: usize = 0;
+    for (st.outputs.items, 0..) |o, oi| {
+        if (extra_cnt >= extra_outs.len) break;
+        var found_ch = false;
+        for (st.channels.items) |ch| if (std.mem.eql(u8, ch.output, o.name)) {
+            found_ch = true;
+            break;
+        };
+        if (!found_ch) {
+            extra_outs[extra_cnt] = oi;
+            extra_cnt += 1;
+        }
+    }
+    const total_cards = st.channels.items.len + extra_cnt;
+    if (total_cards == 0) {
         ui.label(.{ .x = cx, .y = 320, .w = cw, .h = 28 }, st.t("还没有输出通道", "No output channels yet"), 18, .bold, .center, theme.Palette.textPrimary());
         return;
     }
     const cols: usize = @max(1, @min(3, @as(usize, @intFromFloat(@max(1.0, (cw - 24.0) / 408.0)))));
-    const rows_n = (st.channels.items.len + cols - 1) / cols;
+    const rows_n = (total_cards + cols - 1) / cols;
     const total_h = @as(f32, @floatFromInt(rows_n)) * 408.0 + 16.0;
     const dvp: zui.Rect = .{ .x = cx, .y = 112, .w = cw, .h = @max(120.0, h - 112.0) };
     const sc = st.scrollPtr(.displays);
     const spec = sc.prepareBuild(dvp, total_h, now_ns);
     ui.pushScroll(.displays, dvp, 0, spec);
-    const drange = virtual.uniformRange(st.channels.items.len, 408.0, cols, @max(0.0, spec.vis_from - 7.0), spec.vis_to);
-    for (st.channels.items[drange.first..drange.end], drange.first..) |ch, idx| {
+    const drange = virtual.uniformRange(total_cards, 408.0, cols, @max(0.0, spec.vis_from - 7.0), spec.vis_to);
+    for (drange.first..drange.end) |idx| {
         const card_x = cx + 19.0 + @as(f32, @floatFromInt(idx % cols)) * 408.0;
         const card_y = 119.0 + @as(f32, @floatFromInt(idx / cols)) * 408.0;
         const card: zui.Rect = .{ .x = card_x, .y = card_y, .w = 394, .h = 394 };
@@ -791,10 +942,26 @@ fn buildDisplaysPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: 
         ui.rectBorder(bezel, 9, theme.rgba(0x090b10, 1.0), theme.rgba(0x2b2d31, 1.0), 2.0);
         const scr: zui.Rect = .{ .x = card_x + 22, .y = card_y + 22, .w = 350, .h = 180 };
         ui.rectFill(scr, 5, theme.rgba(0x0d1018, 1.0));
+        if (idx >= st.channels.items.len) {
+            const out_i = st.outputs.items[extra_outs[idx - st.channels.items.len]];
+            ui.rectFill(.{ .x = scr.x + 8, .y = scr.y + 8, .w = 72, .h = 22 }, 6, theme.rgba(0x090c12, 0.78));
+            ui.label(.{ .x = scr.x + 8, .y = scr.y + 8, .w = 72, .h = 22 }, out_i.name, 10.5, .bold, .center, theme.rgba(0xf3f6fc, 1.0));
+            const disc_lbl = if (out_i.connected) st.t("未接管", "Unmanaged") else st.t("未连接", "Disconnected");
+            ui.rectBorder(.{ .x = scr.x + scr.w - 80, .y = scr.y + 8, .w = 72, .h = 22 }, 11, theme.rgba(0x2a2d38, 0.55), theme.rgba(0xffffff, 0.18), 1.0);
+            ui.label(.{ .x = scr.x + scr.w - 80, .y = scr.y + 8, .w = 72, .h = 22 }, disc_lbl, 10.0, .bold, .center, theme.Palette.textMuted());
+            ui.rectBorder(.{ .x = card_x + 179, .y = card_y + 216, .w = 36, .h = 12 }, 2, theme.rgba(0x22252b, 1.0), theme.rgba(0x3d3f44, 1.0), 1.0);
+            ui.rectFill(.{ .x = card_x + 141, .y = card_y + 234, .w = 112, .h = 5 }, 2.5, theme.rgba(0x34363e, 1.0));
+            const mx = card_x + 14;
+            ui.label(.{ .x = mx, .y = card_y + 248, .w = 366, .h = 22 }, out_i.name, 14.5, .bold, .start, theme.Palette.textPrimary());
+            ui.label(.{ .x = mx, .y = card_y + 272, .w = 366, .h = 18 }, out_i.mode, 11.5, .regular, .start, theme.Palette.textMuted());
+            ui.label(.{ .x = mx, .y = card_y + 294, .w = 366, .h = 18 }, disc_lbl, 11.5, .regular, .start, theme.Palette.textDim());
+            continue;
+        }
+        const ch = st.channels.items[idx];
         if (ch.media) |mp| {
             var kb: [512]u8 = undefined;
             const tk = formatThumbKey(mp, 0, &kb);
-            if (tk.len > 0 and !ui.picture(tk, scr, .cover, 5)) {
+            if (tk.len > 0 and !ui.picture(tk, scr, .cover, 5) and !ui.hasPicture(tk)) {
                 ensureThumbRequested(st, worker, tk, mp, 0, 480, 270, true, now_ns);
             }
         }
@@ -835,46 +1002,56 @@ fn buildDisplaysPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: 
 
 fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u64) void {
     const vp: zui.Rect = .{ .x = cx, .y = 49, .w = cw, .h = @max(120.0, h - 49.0) };
-    const extra_src_h: f32 = if (st.sources.items.len > 1) @as(f32, @floatFromInt(st.sources.items.len - 1)) * 56.0 else 0.0;
-    const total_h: f32 = 2180.0 + extra_src_h;
+    const is_user = st.persona == .user;
+    const src_rows: usize = @max(1, st.sources.items.len);
+    const g1_h: f32 = if (is_user) 294.0 else 0.0;
+    const g2_h: f32 = 168.0 + @as(f32, @floatFromInt(src_rows)) * 56.0;
+    const perf_h: f32 = 10.0 * 56.0;
+    const decode_h: f32 = 7.0 * 56.0;
+    const desktop_h: f32 = if (is_user) 174.0 else 116.0;
+    const total_h: f32 = 75.0 + g1_h + (g2_h + 90.0) + 122.0 + (perf_h + 62.0) + (decode_h + 60.0) + (desktop_h + 58.0) + 190.0;
     const sc = st.scrollPtr(.settings);
     const spec = sc.prepareBuild(vp, total_h, now_ns);
     const col_w: f32 = 576.0;
     const col_x = cx + (cw - col_w) * 0.5;
     ui.pushScroll(.settings, vp, 0, spec);
-    if (ui.isVisibleY(75.0, 276.0)) {
-        ui.label(.{ .x = col_x, .y = 75, .w = col_w, .h = 20 }, st.t("后台壁纸服务", "Background Service"), 14.0, .bold, .start, theme.Palette.textPrimary());
-        ui.label(.{ .x = col_x, .y = 101, .w = col_w, .h = 20 }, st.t("桌面版默认通过 systemd --user 管理后台壁纸守护进程，无需手动切命令行。", "Managed via systemd --user so the live wallpaper runs cleanly in the background."), 12.0, .regular, .start, theme.Palette.textMuted());
-        ui.rectBorder(.{ .x = col_x, .y = 134, .w = col_w, .h = 209 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
-        ui.divider(col_x, 193, col_w, 1, theme.Palette.cardDivider());
-        ui.divider(col_x, 253, col_w, 1, theme.Palette.cardDivider());
-        ui.label(.{ .x = col_x + 14, .y = 144, .w = 240, .h = 20 }, st.t("后台服务状态", "Service status"), 13.0, .medium, .start, theme.Palette.textPrimary());
-        ui.label(.{ .x = col_x + 14, .y = 166, .w = 340, .h = 16 }, if (st.daemon_online) st.t("运行中（Wayland 零拷贝）", "Running (Wayland zero-copy)") else st.t("未运行", "Stopped"), 11.0, .regular, .start, theme.Palette.textMuted());
-        ui.primaryButton(ID_SET_SVC_START, .{ .x = col_x + 368, .y = 136, .w = 60, .h = 55 }, st.t("启动", "Start"), 8.0);
-        ui.button(ID_SET_SVC_RESTART, .{ .x = col_x + 434, .y = 136, .w = 66, .h = 55 }, st.t("重启", "Restart"), 8.0, !st.daemon_online);
-        ui.button(ID_SET_SVC_STOP, .{ .x = col_x + 506, .y = 136, .w = 56, .h = 55 }, st.t("停止", "Stop"), 8.0, !st.daemon_online);
-        ui.label(.{ .x = col_x + 14, .y = 205, .w = 360, .h = 20 }, st.t("登录时自动启动壁纸服务", "Start daemon at login"), 13.0, .medium, .start, theme.Palette.textPrimary());
-        ui.label(.{ .x = col_x + 14, .y = 227, .w = 420, .h = 16 }, st.t("启用或禁用用户服务自启", "Enable or disable the systemd user unit"), 11.0, .regular, .start, theme.Palette.textMuted());
-        ui.toggleSwitch(ID_SET_SVC_AUTO, col_x + 516, 210, st.svc_enabled, st.t("登录时自动启动壁纸服务", "Start daemon at login"));
-        ui.label(.{ .x = col_x + 14, .y = 262, .w = 360, .h = 18 }, st.t("桌面配置文件与默认目录", "Config file & default directories"), 13.0, .medium, .start, theme.Palette.textPrimary());
-        var cfg_sub_buf: [512]u8 = undefined;
-        const cfg_sub = if (st.lang == .zh)
-            std.fmt.bufPrint(&cfg_sub_buf, "配置已就绪：{s}", .{st.config_path}) catch st.config_path
-        else
-            std.fmt.bufPrint(&cfg_sub_buf, "Config ready: {s}", .{st.config_path}) catch st.config_path;
-        drawWrappedLines(ui, .{ .x = col_x + 14, .y = 283, .w = 415, .h = 54 }, cfg_sub, 11.0, 16.0, 3, theme.Palette.textMuted());
-        ui.button(ID_SET_SVC_INIT, .{ .x = col_x + 441, .y = 256, .w = 121, .h = 85 }, st.t("确认目录与环境", "Verify Setup"), 8.0, false);
+    var y: f32 = 75.0;
+    if (is_user) {
+        if (ui.isVisibleY(y, 276.0)) {
+            ui.label(.{ .x = col_x, .y = y, .w = col_w, .h = 20 }, st.t("后台壁纸服务", "Background Service"), 14.0, .bold, .start, theme.Palette.textPrimary());
+            ui.label(.{ .x = col_x, .y = y + 26, .w = col_w, .h = 20 }, st.t("桌面版默认通过 systemd --user 管理后台壁纸守护进程，无需手动切命令行。", "Managed via systemd --user so the live wallpaper runs cleanly in the background."), 12.0, .regular, .start, theme.Palette.textMuted());
+            const cy = y + 59.0;
+            ui.rectBorder(.{ .x = col_x, .y = cy, .w = col_w, .h = 209 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
+            ui.divider(col_x, cy + 59, col_w, 1, theme.Palette.cardDivider());
+            ui.divider(col_x, cy + 119, col_w, 1, theme.Palette.cardDivider());
+            ui.label(.{ .x = col_x + 14, .y = cy + 10, .w = 240, .h = 20 }, st.t("后台服务状态", "Service status"), 13.0, .medium, .start, theme.Palette.textPrimary());
+            ui.label(.{ .x = col_x + 14, .y = cy + 32, .w = 340, .h = 16 }, if (st.daemon_online) st.t("运行中（Wayland 零拷贝）", "Running (Wayland zero-copy)") else st.t("未运行", "Stopped"), 11.0, .regular, .start, theme.Palette.textMuted());
+            ui.primaryButton(ID_SET_SVC_START, .{ .x = col_x + 368, .y = cy + 2, .w = 60, .h = 55 }, st.t("启动", "Start"), 8.0);
+            ui.button(ID_SET_SVC_RESTART, .{ .x = col_x + 434, .y = cy + 2, .w = 66, .h = 55 }, st.t("重启", "Restart"), 8.0, !st.daemon_online);
+            ui.button(ID_SET_SVC_STOP, .{ .x = col_x + 506, .y = cy + 2, .w = 56, .h = 55 }, st.t("停止", "Stop"), 8.0, !st.daemon_online);
+            ui.label(.{ .x = col_x + 14, .y = cy + 71, .w = 360, .h = 20 }, st.t("登录时自动启动壁纸服务", "Start daemon at login"), 13.0, .medium, .start, theme.Palette.textPrimary());
+            ui.label(.{ .x = col_x + 14, .y = cy + 93, .w = 420, .h = 16 }, st.t("启用或禁用用户服务自启", "Enable or disable the systemd user unit"), 11.0, .regular, .start, theme.Palette.textMuted());
+            ui.toggleSwitch(ID_SET_SVC_AUTO, col_x + 516, cy + 76, st.svc_enabled, st.t("登录时自动启动壁纸服务", "Start daemon at login"));
+            ui.label(.{ .x = col_x + 14, .y = cy + 128, .w = 360, .h = 18 }, st.t("桌面配置文件与默认目录", "Config file & default directories"), 13.0, .medium, .start, theme.Palette.textPrimary());
+            var cfg_sub_buf: [512]u8 = undefined;
+            const cfg_sub = if (st.lang == .zh)
+                std.fmt.bufPrint(&cfg_sub_buf, "配置已就绪：{s}", .{st.config_path}) catch st.config_path
+            else
+                std.fmt.bufPrint(&cfg_sub_buf, "Config ready: {s}", .{st.config_path}) catch st.config_path;
+            drawWrappedLines(ui, .{ .x = col_x + 14, .y = cy + 149, .w = 415, .h = 54 }, cfg_sub, 11.0, 16.0, 3, theme.Palette.textMuted());
+            ui.button(ID_SET_SVC_INIT, .{ .x = col_x + 441, .y = cy + 122, .w = 121, .h = 85 }, st.t("确认目录与环境", "Verify Setup"), 8.0, false);
+        }
+        y += 294.0;
     }
-    const src_count: usize = @max(1, st.sources.items.len);
-    const g2_h: f32 = 168.0 + @as(f32, @floatFromInt(src_count)) * 56.0;
-    if (ui.isVisibleY(369.0, g2_h + 64.0)) {
-        ui.label(.{ .x = col_x, .y = 369, .w = col_w, .h = 20 }, st.t("媒体来源", "Media Sources"), 14.0, .bold, .start, theme.Palette.textPrimary());
-        ui.label(.{ .x = col_x, .y = 395, .w = col_w, .h = 20 }, st.t("把壁纸文件夹加进来，支持多个图片和视频目录。", "Add wallpaper folders; supports multiple image and video directories."), 12.0, .regular, .start, theme.Palette.textMuted());
-        ui.rectBorder(.{ .x = col_x, .y = 428, .w = col_w, .h = g2_h }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
-        ui.divider(col_x, 482, col_w, 1, theme.Palette.cardDivider());
-        ui.divider(col_x, 537, col_w, 1, theme.Palette.cardDivider());
-        ui.divider(col_x, 596, col_w, 1, theme.Palette.cardDivider());
-        const r_spath: zui.Rect = .{ .x = col_x + 8, .y = 436, .w = 510, .h = 38 };
+    if (ui.isVisibleY(y, g2_h + 64.0)) {
+        ui.label(.{ .x = col_x, .y = y, .w = col_w, .h = 20 }, st.t("媒体来源", "Media Sources"), 14.0, .bold, .start, theme.Palette.textPrimary());
+        ui.label(.{ .x = col_x, .y = y + 26, .w = col_w, .h = 20 }, st.t("把壁纸文件夹加进来，支持多个图片和视频目录。", "Add wallpaper folders; supports multiple image and video directories."), 12.0, .regular, .start, theme.Palette.textMuted());
+        const c2 = y + 59.0;
+        ui.rectBorder(.{ .x = col_x, .y = c2, .w = col_w, .h = g2_h }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
+        ui.divider(col_x, c2 + 54, col_w, 1, theme.Palette.cardDivider());
+        ui.divider(col_x, c2 + 109, col_w, 1, theme.Palette.cardDivider());
+        ui.divider(col_x, c2 + 168, col_w, 1, theme.Palette.cardDivider());
+        const r_spath: zui.Rect = .{ .x = col_x + 8, .y = c2 + 8, .w = 510, .h = 38 };
         if (st.focused == .src_path) {
             ui.rectBorder(r_spath, 6, theme.rgba(0x1b1e28, 0.7), st.pal.accent(0.75), 1.0);
             st.ime_rect = .{ .x = r_spath.x, .y = r_spath.y + ui.offset_y, .w = r_spath.w, .h = r_spath.h };
@@ -882,73 +1059,73 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         var sp_buf: [384]u8 = undefined;
         const sp_val = st.formatInputWithPreedit(.src_path, st.src_path_buf[0..st.src_path_len], &sp_buf);
         const sp_txt = if (sp_val.len > 0) sp_val else st.t("媒体目录（绝对路径）", "Media folder (absolute path)");
-        ui.label(.{ .x = col_x + 14, .y = 445, .w = 472, .h = 20 }, sp_txt, 13.0, .regular, .start, if (sp_val.len > 0) theme.Palette.textPrimary() else theme.Palette.textMuted());
-        ui.icon(.pencil, .{ .x = col_x + 498, .y = 447, .w = 15, .h = 15 }, theme.Palette.textMuted());
+        ui.label(.{ .x = col_x + 14, .y = c2 + 17, .w = 472, .h = 20 }, sp_txt, 13.0, .regular, .start, if (sp_val.len > 0) theme.Palette.textPrimary() else theme.Palette.textMuted());
+        ui.icon(.pencil, .{ .x = col_x + 498, .y = c2 + 19, .w = 15, .h = 15 }, theme.Palette.textMuted());
         ui.registerHit(ID_SET_SRC_PATH, "text_input", st.t("媒体目录路径", "Media folder path"), r_spath);
-        const r_pick: zui.Rect = .{ .x = col_x + 528, .y = 438, .w = 34, .h = 34 };
+        const r_pick: zui.Rect = .{ .x = col_x + 528, .y = c2 + 10, .w = 34, .h = 34 };
         ui.rectBorder(r_pick, 7, theme.rgba(0x1f222a, 0.9), theme.rgba(0x363943, 1.0), 1.0);
         ui.icon(.folder, .{ .x = r_pick.x + 9, .y = r_pick.y + 9, .w = 16, .h = 16 }, theme.Palette.textPrimary());
         ui.registerHit(ID_SET_PICK_FOLDER, "icon_btn", st.t("选择目录", "Browse folder"), r_pick);
-        const r_kind: zui.Rect = .{ .x = col_x, .y = 483, .w = col_w, .h = 54 };
-        ui.label(.{ .x = col_x + 14, .y = 500, .w = 140, .h = 20 }, st.t("类型", "Kind"), 13.0, .medium, .start, theme.Palette.textPrimary());
+        const r_kind: zui.Rect = .{ .x = col_x, .y = c2 + 55, .w = col_w, .h = 54 };
+        ui.label(.{ .x = col_x + 14, .y = c2 + 72, .w = 140, .h = 20 }, st.t("类型", "Kind"), 13.0, .medium, .start, theme.Palette.textPrimary());
         const kind_lbl = core.locale.sourceKindDirLabel(st.lang, st.src_kind_idx);
-        ui.label(.{ .x = col_x + 410, .y = 500, .w = 130, .h = 20 }, kind_lbl, 13.0, .regular, .end, theme.Palette.textPrimary());
-        ui.icon(.chevron_down, .{ .x = col_x + 548, .y = 504, .w = 12, .h = 12 }, if (st.open_dropdown == ID_SET_SRC_KIND) st.pal.accent(1.0) else theme.Palette.textMuted());
+        ui.label(.{ .x = col_x + 410, .y = c2 + 72, .w = 130, .h = 20 }, kind_lbl, 13.0, .regular, .end, theme.Palette.textPrimary());
+        ui.icon(.chevron_down, .{ .x = col_x + 548, .y = c2 + 76, .w = 12, .h = 12 }, if (st.open_dropdown == ID_SET_SRC_KIND) st.pal.accent(1.0) else theme.Palette.textMuted());
         ui.registerHit(ID_SET_SRC_KIND, "dropdown", st.t("类型", "Kind"), r_kind);
-        if (st.open_dropdown == ID_SET_SRC_KIND) syncDropdownAnchor(ui, st, .{ .x = col_x + 356, .y = 493, .w = 206, .h = 34 });
-        ui.label(.{ .x = col_x + 14, .y = 547, .w = 240, .h = 20 }, st.t("来源操作", "Source actions"), 13.0, .medium, .start, theme.Palette.textPrimary());
-        ui.label(.{ .x = col_x + 14, .y = 569, .w = 360, .h = 16 }, st.t("添加后自动保存配置并扫描媒体目录", "Automatically saves config and scans after adding"), 11.0, .regular, .start, theme.Palette.textMuted());
-        ui.button(ID_SET_RESCAN, .{ .x = col_x + 392, .y = 540, .w = 82, .h = 55 }, st.t("重新扫描", "Rescan"), 8.0, false);
-        ui.button(ID_SET_ADD_SRC, .{ .x = col_x + 480, .y = 540, .w = 82, .h = 55 }, st.t("添加目录", "Add Dir"), 8.0, false);
-        for (0..src_count) |si| {
-            const sy = 596.0 + @as(f32, @floatFromInt(si)) * 56.0;
-            if (!ui.isVisibleY(sy, 56.0)) continue;
-            if (si > 0) ui.divider(col_x, sy, col_w, 1, theme.Palette.cardDivider());
-            const sp = if (si < st.sources.items.len and st.sources.items[si].path.len > 0)
-                st.sources.items[si].path
-            else
-                (st.config.library_root orelse "/home/bintis/Pictures/Wallpapers");
-            const sk = if (si < st.sources.items.len) st.sources.items[si].kind else "image";
-            const sk_lbl = core.locale.sourceKindLabel(st.lang, sk);
-            ui.label(.{ .x = col_x + 14, .y = sy + 9, .w = 380, .h = 20 }, std.fs.path.basename(sp), 13.0, .medium, .start, theme.Palette.textPrimary());
-            var sb: [512]u8 = undefined;
-            ui.label(.{ .x = col_x + 14, .y = sy + 31, .w = 458, .h = 16 }, std.fmt.bufPrint(&sb, "{s} · {s}", .{ sk_lbl, sp }) catch sp, 11.0, .regular, .start, theme.Palette.textMuted());
-            const r_sref: zui.Rect = .{ .x = col_x + 488, .y = sy + 3, .w = 34, .h = 51 };
-            const ref_id = ID_SET_SRC_REFRESH_BASE + @as(u32, @intCast(si));
-            ui.rectBorder(r_sref, 8, st.pal.btnFill(ui.isHovered(ref_id)), theme.Palette.btnBorder(), 1.0);
-            ui.icon(.refresh, .{ .x = r_sref.x + 9, .y = r_sref.y + 18, .w = 16, .h = 15 }, theme.Palette.textPrimary());
-            ui.registerHit(ref_id, "icon_btn", st.t("刷新来源", "Rescan source"), r_sref);
-            const r_sdel: zui.Rect = .{ .x = col_x + 528, .y = sy + 3, .w = 34, .h = 51 };
-            const del_id = ID_SET_SRC_DELETE_BASE + @as(u32, @intCast(si));
-            ui.rectBorder(r_sdel, 8, st.pal.btnFill(ui.isHovered(del_id)), theme.Palette.btnBorder(), 1.0);
-            ui.icon(.trash, .{ .x = r_sdel.x + 9, .y = r_sdel.y + 18, .w = 16, .h = 15 }, theme.Palette.textPrimary());
-            ui.registerHit(del_id, "icon_btn", st.t("删除来源", "Remove source"), r_sdel);
+        if (st.open_dropdown == ID_SET_SRC_KIND) syncDropdownAnchor(ui, st, .{ .x = col_x + 356, .y = c2 + 65, .w = 206, .h = 34 });
+        ui.label(.{ .x = col_x + 14, .y = c2 + 119, .w = 240, .h = 20 }, st.t("来源操作", "Source actions"), 13.0, .medium, .start, theme.Palette.textPrimary());
+        ui.label(.{ .x = col_x + 14, .y = c2 + 141, .w = 360, .h = 16 }, st.t("添加后自动保存配置并扫描媒体目录", "Automatically saves config and scans after adding"), 11.0, .regular, .start, theme.Palette.textMuted());
+        ui.button(ID_SET_RESCAN, .{ .x = col_x + 392, .y = c2 + 112, .w = 82, .h = 55 }, st.t("重新扫描", "Rescan"), 8.0, false);
+        ui.button(ID_SET_ADD_SRC, .{ .x = col_x + 480, .y = c2 + 112, .w = 82, .h = 55 }, st.t("添加目录", "Add Dir"), 8.0, false);
+        if (st.sources.items.len == 0) {
+            const sy = c2 + 168.0;
+            ui.label(.{ .x = col_x + 14, .y = sy + 18, .w = col_w - 28, .h = 20 }, st.t("尚未添加任何媒体目录，请点击上方按钮添加", "No media folders configured yet — add one above"), 12.0, .regular, .start, theme.Palette.textMuted());
+        } else {
+            for (st.sources.items, 0..) |src, si| {
+                const sy = c2 + 168.0 + @as(f32, @floatFromInt(si)) * 56.0;
+                if (!ui.isVisibleY(sy, 56.0)) continue;
+                if (si > 0) ui.divider(col_x, sy, col_w, 1, theme.Palette.cardDivider());
+                const sk_lbl = core.locale.sourceKindLabel(st.lang, src.kind);
+                ui.label(.{ .x = col_x + 14, .y = sy + 9, .w = 380, .h = 20 }, std.fs.path.basename(src.path), 13.0, .medium, .start, theme.Palette.textPrimary());
+                var sb: [512]u8 = undefined;
+                ui.label(.{ .x = col_x + 14, .y = sy + 31, .w = 458, .h = 16 }, std.fmt.bufPrint(&sb, "{s} · {s}", .{ sk_lbl, src.path }) catch src.path, 11.0, .regular, .start, theme.Palette.textMuted());
+                const r_sref: zui.Rect = .{ .x = col_x + 488, .y = sy + 3, .w = 34, .h = 51 };
+                const ref_id = ID_SET_SRC_REFRESH_BASE + @as(u32, @intCast(si));
+                ui.rectBorder(r_sref, 8, st.pal.btnFill(ui.isHovered(ref_id)), theme.Palette.btnBorder(), 1.0);
+                ui.icon(.refresh, .{ .x = r_sref.x + 9, .y = r_sref.y + 18, .w = 16, .h = 15 }, theme.Palette.textPrimary());
+                ui.registerHit(ref_id, "icon_btn", st.t("刷新来源", "Rescan source"), r_sref);
+                const r_sdel: zui.Rect = .{ .x = col_x + 528, .y = sy + 3, .w = 34, .h = 51 };
+                const del_id = ID_SET_SRC_DELETE_BASE + @as(u32, @intCast(si));
+                ui.rectBorder(r_sdel, 8, st.pal.btnFill(ui.isHovered(del_id)), theme.Palette.btnBorder(), 1.0);
+                ui.icon(.trash, .{ .x = r_sdel.x + 9, .y = r_sdel.y + 18, .w = 16, .h = 15 }, theme.Palette.textPrimary());
+                ui.registerHit(del_id, "icon_btn", st.t("删除来源", "Remove source"), r_sdel);
+            }
         }
     }
-    const g3_y = 684.0 + extra_src_h;
-    if (ui.isVisibleY(g3_y, 96.0)) {
-        ui.label(.{ .x = col_x, .y = g3_y, .w = col_w, .h = 20 }, st.t("播放", "Playback"), 14.0, .bold, .start, theme.Palette.textPrimary());
-        ui.rectBorder(.{ .x = col_x, .y = g3_y + 32, .w = col_w, .h = 59 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
-        ui.label(.{ .x = col_x + 14, .y = g3_y + 41, .w = 240, .h = 20 }, st.t("轮换间隔", "Slideshow interval"), 13.0, .medium, .start, theme.Palette.textPrimary());
-        ui.label(.{ .x = col_x + 14, .y = g3_y + 63, .w = 390, .h = 16 }, st.t("秒；输出自己的 interval_seconds 会覆盖这个值", "Seconds; per-output interval_seconds overrides this"), 11.0, .regular, .start, theme.Palette.textMuted());
+    y += 59.0 + g2_h + 32.0;
+    if (ui.isVisibleY(y, 96.0)) {
+        ui.label(.{ .x = col_x, .y = y, .w = col_w, .h = 20 }, st.t("播放", "Playback"), 14.0, .bold, .start, theme.Palette.textPrimary());
+        ui.rectBorder(.{ .x = col_x, .y = y + 32, .w = col_w, .h = 59 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
+        ui.label(.{ .x = col_x + 14, .y = y + 41, .w = 240, .h = 20 }, st.t("轮换间隔", "Slideshow interval"), 13.0, .medium, .start, theme.Palette.textPrimary());
+        ui.label(.{ .x = col_x + 14, .y = y + 63, .w = 390, .h = 16 }, st.t("秒；输出自己的 interval_seconds 会覆盖这个值", "Seconds; per-output interval_seconds overrides this"), 11.0, .regular, .start, theme.Palette.textMuted());
         var ivb: [16]u8 = undefined;
-        ui.label(.{ .x = col_x + 420, .y = g3_y + 51, .w = 56, .h = 20 }, std.fmt.bufPrint(&ivb, "{d}", .{st.config.slideshow_interval_seconds}) catch "600", 13.0, .regular, .end, theme.Palette.textPrimary());
-        const r_iv_dec: zui.Rect = .{ .x = col_x + 490, .y = g3_y + 46, .w = 30, .h = 30 };
+        ui.label(.{ .x = col_x + 420, .y = y + 51, .w = 56, .h = 20 }, std.fmt.bufPrint(&ivb, "{d}", .{st.config.slideshow_interval_seconds}) catch "600", 13.0, .regular, .end, theme.Palette.textPrimary());
+        const r_iv_dec: zui.Rect = .{ .x = col_x + 490, .y = y + 46, .w = 30, .h = 30 };
         ui.rectBorder(r_iv_dec, 15, theme.rgba(0x3a3a3d, 1.0), theme.rgba(0xffffff, 0.08), 1.0);
         ui.label(r_iv_dec, "−", 14.0, .medium, .center, theme.Palette.textPrimary());
         ui.registerHit(ID_SET_IV_DEC, "spin_dec", st.t("轮换间隔减", "Decrease interval"), r_iv_dec);
-        const r_iv_inc: zui.Rect = .{ .x = col_x + 530, .y = g3_y + 46, .w = 30, .h = 30 };
+        const r_iv_inc: zui.Rect = .{ .x = col_x + 530, .y = y + 46, .w = 30, .h = 30 };
         ui.rectBorder(r_iv_inc, 15, theme.rgba(0x3a3a3d, 1.0), theme.rgba(0xffffff, 0.08), 1.0);
         ui.label(r_iv_inc, "+", 14.0, .medium, .center, theme.Palette.textPrimary());
         ui.registerHit(ID_SET_IV_INC, "spin_inc", st.t("轮换间隔加", "Increase interval"), r_iv_inc);
     }
-    const g4_y = 807.0 + extra_src_h;
-    const perf_y = g4_y + 32.0;
-    const perf_h: f32 = 9.0 * 56.0;
-    if (ui.isVisibleY(g4_y, perf_h + 36.0)) {
-        ui.label(.{ .x = col_x, .y = g4_y, .w = col_w, .h = 20 }, st.t("性能", "Performance"), 14.0, .bold, .start, theme.Palette.textPrimary());
+    y += 122.0;
+    const perf_y = y + 32.0;
+    if (ui.isVisibleY(y, perf_h + 36.0)) {
+        ui.label(.{ .x = col_x, .y = y, .w = col_w, .h = 20 }, st.t("性能", "Performance"), 14.0, .bold, .start, theme.Palette.textPrimary());
         const perf_rows = [_]struct { id: u32, title: []const u8, sub: []const u8, on: bool }{
             .{ .id = ID_SET_FULLSCREEN, .title = st.t("全屏时让路", "Pause on fullscreen"), .sub = st.t("检测到全屏窗口时自动暂停动态壁纸", "Automatically pause wallpaper when a fullscreen app is active"), .on = st.config.pause_on_fullscreen },
+            .{ .id = ID_SET_MAXIMIZED, .title = st.t("最大化窗口时让路", "Pause on maximized"), .sub = st.t("有窗口最大化遮挡桌面时自动暂停动态壁纸", "Pause wallpaper while a maximized window covers the desktop"), .on = st.config.pause_on_maximized },
             .{ .id = ID_SET_DPMS, .title = st.t("熄屏时暂停", "Pause when display off"), .sub = st.t("显示器关闭时停止渲染并释放功耗", "Stop rendering while monitors are asleep to save power"), .on = st.config.pause_when_display_off },
             .{ .id = ID_SET_GAMES, .title = st.t("游戏运行时让路", "Pause while gaming"), .sub = st.t("运行游戏时自动让出显存和帧时间", "Yield VRAM and GPU time when games are running"), .on = st.config.detect_games },
             .{ .id = ID_SET_BATTERY, .title = st.t("电池供电时自动暂停", "Pause on battery"), .sub = st.t("脱离交流电后自动节省续航", "Conserve battery life when unplugged"), .on = st.config.pause_on_battery },
@@ -963,7 +1140,7 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
             ui.label(.{ .x = col_x + 14, .y = ry + 32, .w = 460, .h = 16 }, pr.sub, 11.0, .regular, .start, theme.Palette.textMuted());
             ui.toggleSwitch(pr.id, col_x + 516, ry + 15, pr.on, pr.title);
         }
-        const p_ex = perf_y + 5.0 * 56.0;
+        const p_ex = perf_y + 6.0 * 56.0;
         ui.divider(col_x, p_ex, col_w, 1, theme.Palette.cardDivider());
         drawSettingsTextRow(ui, st, .game_procs, st.t("附加游戏特征", "Game processes"), st.games_buf[0..st.games_len], st.t("逗号分隔进程名", "Comma-separated process names"), ID_SET_GAMES_INPUT, col_x, p_ex, col_w);
         ui.divider(col_x, p_ex + 56, col_w, 1, theme.Palette.cardDivider());
@@ -975,37 +1152,45 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         var vb2: [16]u8 = undefined;
         drawSpinRow(ui, st, st.t("显存低于%", "Resume VRAM below"), std.fmt.bufPrint(&vb2, "{d}%", .{st.config.resume_when_gpu_memory_below}) catch "75%", ID_SET_VRAM_BELOW_DEC, ID_SET_VRAM_BELOW_INC, col_x + 14, col_x + 356, p_ex + 179, 206);
     }
-    const g5_y = perf_y + perf_h + 28.0;
-    const d0 = g5_y + 30.0;
-    if (ui.isVisibleY(g5_y, 314.0)) {
-        ui.label(.{ .x = col_x, .y = g5_y, .w = col_w, .h = 20 }, st.t("解码与 HDR", "Decode & HDR"), 14.0, .bold, .start, theme.Palette.textPrimary());
-        ui.rectBorder(.{ .x = col_x, .y = d0, .w = col_w, .h = 280 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
-        drawDropdownRow(ui, st, st.t("RGB策略", "RGB strategy"), st.config.video_dmabuf_rgb, ID_SET_DMABUF_RGB, col_x + 14, col_x + 356, d0 + 11, 206);
+    y = perf_y + perf_h + 28.0;
+    const d0 = y + 30.0;
+    if (ui.isVisibleY(y, decode_h + 34.0)) {
+        ui.label(.{ .x = col_x, .y = y, .w = col_w, .h = 20 }, st.t("解码与 HDR", "Decode & HDR"), 14.0, .bold, .start, theme.Palette.textPrimary());
+        ui.rectBorder(.{ .x = col_x, .y = d0, .w = col_w, .h = decode_h }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
+        drawDropdownRow(ui, st, st.t("硬件解码", "Hardware decode"), core.locale.hardwareDecodeLabel(st.lang, st.config.hardware_decode), ID_SET_HW_DECODE, col_x + 14, col_x + 356, d0 + 11, 206);
         ui.divider(col_x, d0 + 56, col_w, 1, theme.Palette.cardDivider());
-        drawSettingsTextRow(ui, st, .vaapi_node, st.t("VA-API 节点", "VA-API node"), st.vaapi_buf[0..st.vaapi_len], "auto / /dev/dri/renderD128", ID_SET_VAAPI_INPUT, col_x, d0 + 56, col_w);
+        drawDropdownRow(ui, st, st.t("首选解码器", "Preferred decoder"), core.locale.preferredDecoderLabel(st.lang, st.config.preferred_decoder), ID_SET_PREF_DECODER, col_x + 14, col_x + 356, d0 + 67, 206);
         ui.divider(col_x, d0 + 112, col_w, 1, theme.Palette.cardDivider());
-        drawDropdownRow(ui, st, st.t("HDR映射", "HDR tonemap"), st.config.hdr_tonemap, ID_SET_TONEMAP, col_x + 14, col_x + 356, d0 + 123, 206);
+        drawDropdownRow(ui, st, st.t("RGB策略", "RGB strategy"), core.locale.dmabufRgbLabel(st.lang, st.config.video_dmabuf_rgb), ID_SET_DMABUF_RGB, col_x + 14, col_x + 356, d0 + 123, 206);
         ui.divider(col_x, d0 + 168, col_w, 1, theme.Palette.cardDivider());
-        var nb_pk: [16]u8 = undefined;
-        drawSpinRow(ui, st, st.t("峰值亮度", "Peak luminance"), std.fmt.bufPrint(&nb_pk, "{d} nit", .{st.config.hdr_peak_nits}) catch "1000", ID_SET_PEAK_DEC, ID_SET_PEAK_INC, col_x + 14, col_x + 356, d0 + 179, 206);
+        drawSettingsTextRow(ui, st, .vaapi_node, st.t("VA-API 节点", "VA-API node"), st.vaapi_buf[0..st.vaapi_len], "auto / /dev/dri/renderD128", ID_SET_VAAPI_INPUT, col_x, d0 + 168, col_w);
         ui.divider(col_x, d0 + 224, col_w, 1, theme.Palette.cardDivider());
-        drawDropdownRow(ui, st, st.t("转码编码", "Transcode encoder"), st.config.transcode_encoder, ID_SET_ENCODER, col_x + 14, col_x + 356, d0 + 235, 206);
+        drawDropdownRow(ui, st, st.t("HDR映射", "HDR tonemap"), core.locale.hdrTonemapLabel(st.lang, st.config.hdr_tonemap), ID_SET_TONEMAP, col_x + 14, col_x + 356, d0 + 235, 206);
+        ui.divider(col_x, d0 + 280, col_w, 1, theme.Palette.cardDivider());
+        var nb_pk: [16]u8 = undefined;
+        drawSpinRow(ui, st, st.t("峰值亮度", "Peak luminance"), std.fmt.bufPrint(&nb_pk, "{d} nit", .{st.config.hdr_peak_nits}) catch "1000", ID_SET_PEAK_DEC, ID_SET_PEAK_INC, col_x + 14, col_x + 356, d0 + 291, 206);
+        ui.divider(col_x, d0 + 336, col_w, 1, theme.Palette.cardDivider());
+        drawDropdownRow(ui, st, st.t("转码编码", "Transcode encoder"), core.locale.transcodeEncoderLabel(st.lang, st.config.transcode_encoder), ID_SET_ENCODER, col_x + 14, col_x + 356, d0 + 347, 206);
     }
-    const g6_y = d0 + 280.0 + 28.0;
-    if (ui.isVisibleY(g6_y, 208.0)) {
+    const g6_y = d0 + decode_h + 28.0;
+    if (ui.isVisibleY(g6_y, desktop_h + 36.0)) {
         ui.label(.{ .x = col_x, .y = g6_y, .w = col_w, .h = 20 }, st.t("界面与桌面集成", "Interface & Desktop"), 14.0, .bold, .start, theme.Palette.textPrimary());
-        ui.rectBorder(.{ .x = col_x, .y = g6_y + 30, .w = col_w, .h = 174 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
+        ui.rectBorder(.{ .x = col_x, .y = g6_y + 30, .w = col_w, .h = desktop_h }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
         drawDropdownRow(ui, st, st.t("界面语言", "Interface language"), st.lang_pref.label(st.lang), ID_SET_LOCALE, col_x + 14, col_x + 356, g6_y + 42, 206);
-        ui.divider(col_x, g6_y + 88, col_w, 1, theme.Palette.cardDivider());
-        ui.label(.{ .x = col_x + 14, .y = g6_y + 98, .w = 340, .h = 20 }, st.t("开机自启", "Launch at login"), 13.0, .medium, .start, theme.Palette.textPrimary());
-        ui.label(.{ .x = col_x + 14, .y = g6_y + 120, .w = 420, .h = 16 }, st.t("登录桌面后自动启动流光控制面板", "Open Liuguang control panel automatically after login"), 11.0, .regular, .start, theme.Palette.textMuted());
-        ui.toggleSwitch(ID_SET_AUTOSTART, col_x + 516, g6_y + 104, st.autostart_enabled, st.t("开机自启", "Launch at login"));
-        ui.divider(col_x, g6_y + 146, col_w, 1, theme.Palette.cardDivider());
-        ui.label(.{ .x = col_x + 14, .y = g6_y + 156, .w = 340, .h = 20 }, st.t("毛玻璃效果", "Frosted glass"), 13.0, .medium, .start, theme.Palette.textPrimary());
-        ui.label(.{ .x = col_x + 14, .y = g6_y + 178, .w = 440, .h = 16 }, st.t("启用半透明窗口背景与 Wayland 合成器毛玻璃模糊", "Enable translucent window backdrop with Wayland compositor blur"), 11.0, .regular, .start, theme.Palette.textMuted());
-        ui.toggleSwitch(ID_SET_FROSTED_GLASS, col_x + 516, g6_y + 162, st.prefs.frosted_glass, st.t("毛玻璃效果", "Frosted glass"));
+        var dy6 = g6_y + 88.0;
+        if (is_user) {
+            ui.divider(col_x, dy6, col_w, 1, theme.Palette.cardDivider());
+            ui.label(.{ .x = col_x + 14, .y = dy6 + 10, .w = 340, .h = 20 }, st.t("开机自启", "Launch at login"), 13.0, .medium, .start, theme.Palette.textPrimary());
+            ui.label(.{ .x = col_x + 14, .y = dy6 + 32, .w = 420, .h = 16 }, st.t("登录桌面后自动启动流光控制面板", "Open Liuguang control panel automatically after login"), 11.0, .regular, .start, theme.Palette.textMuted());
+            ui.toggleSwitch(ID_SET_AUTOSTART, col_x + 516, dy6 + 16, st.autostart_enabled, st.t("开机自启", "Launch at login"));
+            dy6 += 58.0;
+        }
+        ui.divider(col_x, dy6, col_w, 1, theme.Palette.cardDivider());
+        ui.label(.{ .x = col_x + 14, .y = dy6 + 10, .w = 340, .h = 20 }, st.t("毛玻璃效果", "Frosted glass"), 13.0, .medium, .start, theme.Palette.textPrimary());
+        ui.label(.{ .x = col_x + 14, .y = dy6 + 32, .w = 440, .h = 16 }, st.t("启用半透明窗口背景与 Wayland 合成器毛玻璃模糊", "Enable translucent window backdrop with Wayland compositor blur"), 11.0, .regular, .start, theme.Palette.textMuted());
+        ui.toggleSwitch(ID_SET_FROSTED_GLASS, col_x + 516, dy6 + 16, st.prefs.frosted_glass, st.t("毛玻璃效果", "Frosted glass"));
     }
-    const g7_y = g6_y + 232.0;
+    const g7_y = g6_y + desktop_h + 58.0;
     if (ui.isVisibleY(g7_y, 152.0)) {
         ui.label(.{ .x = col_x, .y = g7_y, .w = col_w, .h = 20 }, st.t("其他", "Other"), 14.0, .bold, .start, theme.Palette.textPrimary());
         ui.rectBorder(.{ .x = col_x, .y = g7_y + 30, .w = col_w, .h = 116 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
@@ -1111,10 +1296,26 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
             count = core.locale.Pref.ALL.len;
             selected = @backingInt(st.lang_pref);
         },
+        ID_SET_HW_DECODE => {
+            const opts = [_][]const u8{ "auto", "required", "off" };
+            for (opts, 0..) |o, i| {
+                labels[i] = core.locale.hardwareDecodeLabel(st.lang, o);
+                if (std.mem.eql(u8, st.config.hardware_decode, o) or (std.mem.eql(u8, o, "off") and std.mem.eql(u8, st.config.hardware_decode, "disabled"))) selected = i;
+            }
+            count = opts.len;
+        },
+        ID_SET_PREF_DECODER => {
+            const opts = [_][]const u8{ "auto", "vulkan", "vaapi", "software" };
+            for (opts, 0..) |o, i| {
+                labels[i] = core.locale.preferredDecoderLabel(st.lang, o);
+                if (std.mem.eql(u8, st.config.preferred_decoder, o)) selected = i;
+            }
+            count = opts.len;
+        },
         ID_SET_DMABUF_RGB => {
             const opts = [_][]const u8{ "auto", "always", "never" };
             for (opts, 0..) |o, i| {
-                labels[i] = o;
+                labels[i] = core.locale.dmabufRgbLabel(st.lang, o);
                 if (std.mem.eql(u8, st.config.video_dmabuf_rgb, o)) selected = i;
             }
             count = opts.len;
@@ -1122,7 +1323,7 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
         ID_SET_TONEMAP => {
             const opts = [_][]const u8{ "auto", "hable", "mobius", "reinhard", "none" };
             for (opts, 0..) |o, i| {
-                labels[i] = o;
+                labels[i] = core.locale.hdrTonemapLabel(st.lang, o);
                 if (std.mem.eql(u8, st.config.hdr_tonemap, o)) selected = i;
             }
             count = opts.len;
@@ -1130,7 +1331,7 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
         ID_SET_ENCODER => {
             const opts = [_][]const u8{ "auto", "gpu", "cpu" };
             for (opts, 0..) |o, i| {
-                labels[i] = o;
+                labels[i] = core.locale.transcodeEncoderLabel(st.lang, o);
                 if (std.mem.eql(u8, st.config.transcode_encoder, o)) selected = i;
             }
             count = opts.len;
@@ -1159,10 +1360,13 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
         ID_DET_OUTPUT => {
             labels[0] = st.t("全部输出", "All outputs");
             count = 1;
-            for (st.channels.items) |ch| {
+            const out_n = st.connectedOutputCount();
+            for (0..out_n) |oi| {
                 if (count >= labels.len) break;
-                labels[count] = ch.output;
-                count += 1;
+                if (st.connectedOutputNameAt(oi)) |nm| {
+                    labels[count] = nm;
+                    count += 1;
+                }
             }
             selected = if (st.active_output_idx < count) st.active_output_idx else 0;
         },
@@ -1204,13 +1408,16 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
             labels[0] = st.t("不绑定（跟随默认）", "Unbound (default)");
             count = 1;
             const cur = if (st.selected_playlist_idx) |pi| (if (pi < st.playlists.items.len) st.playlists.items[pi].output else null) else null;
-            for (st.channels.items) |ch| {
+            const out_n = st.connectedOutputCount();
+            for (0..out_n) |oi| {
                 if (count >= labels.len) break;
-                labels[count] = ch.output;
-                if (cur) |co| if (std.mem.eql(u8, co, ch.output)) {
-                    selected = count;
-                };
-                count += 1;
+                if (st.connectedOutputNameAt(oi)) |nm| {
+                    labels[count] = nm;
+                    if (cur) |co| if (std.mem.eql(u8, co, nm)) {
+                        selected = count;
+                    };
+                    count += 1;
+                }
             }
         },
         else => return,
@@ -1280,14 +1487,44 @@ fn buildNoticeBar(ui: *Ui, st: *const AppState, cx: f32, cw: f32, h: f32) void {
     const r: zui.Rect = .{ .x = cx, .y = h - 42, .w = cw, .h = 42 };
     ui.rectFill(r, 0, theme.rgba(0x28131a, 0.94));
     ui.divider(cx, h - 42, cw, 1, theme.rgba(0xe05561, 0.45));
-    const msg = st.t("后台壁纸服务尚未运行，可前往「设置 → 后台壁纸服务」启动。", "Background wallpaper service is not running. Start it in Settings -> Background Service.");
-    ui.label(.{ .x = cx + 16, .y = h - 42, .w = cw - 260, .h = 42 }, msg, 12.0, .medium, .start, theme.rgba(0xffb3bd, 1.0));
-    const act_lbl = if (!st.daemon_online and st.persona == .user) st.t("一键启动并启用服务", "Start & Enable Service") else st.t("前往设置", "Open Settings");
-    ui.primaryButton(ID_NOTICE_ACTION, .{ .x = cx + cw - 224, .y = h - 35, .w = 176, .h = 28 }, act_lbl, 6);
+    if (st.error_notice_len > 0) {
+        ui.label(.{ .x = cx + 16, .y = h - 42, .w = cw - 68, .h = 42 }, st.errorNotice(), 12.0, .medium, .start, theme.rgba(0xffb3bd, 1.0));
+    } else {
+        const msg = st.t("后台壁纸服务尚未运行，可前往「设置 → 后台壁纸服务」启动。", "Background wallpaper service is not running. Start it in Settings -> Background Service.");
+        ui.label(.{ .x = cx + 16, .y = h - 42, .w = cw - 260, .h = 42 }, msg, 12.0, .medium, .start, theme.rgba(0xffb3bd, 1.0));
+        const act_lbl = if (!st.daemon_online and st.persona == .user) st.t("一键启动并启用服务", "Start & Enable Service") else st.t("前往设置", "Open Settings");
+        ui.primaryButton(ID_NOTICE_ACTION, .{ .x = cx + cw - 224, .y = h - 35, .w = 176, .h = 28 }, act_lbl, 6);
+    }
     const cr: zui.Rect = .{ .x = cx + cw - 38, .y = h - 34, .w = 26, .h = 26 };
     ui.rectFill(cr, 13, theme.rgba(0xffffff, 0.10));
     ui.icon(.close, .{ .x = cr.x + 7, .y = cr.y + 7, .w = 12, .h = 12 }, theme.Palette.textPrimary());
     ui.registerHit(ID_NOTICE_CLOSE, "icon_btn", st.t("关闭提示", "Dismiss"), cr);
+}
+
+fn buildConfirmDeletePlaylistModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
+    ui.rectFill(.{ .x = 0, .y = 0, .w = w, .h = h }, 0, theme.rgba(0x05070c, 0.58));
+    ui.registerHit(ID_MODAL_CLOSE, "scrim", st.t("取消删除", "Cancel delete"), .{ .x = 0, .y = 0, .w = w, .h = h });
+    const mw: f32 = 380;
+    const mh: f32 = 176;
+    const mx = (w - mw) * 0.5;
+    const my = (h - mh) * 0.5;
+    const modal: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
+    ui.registerHit(ID_MODAL_BACKDROP, "modal", st.t("删除确认", "Confirm delete"), modal);
+    ui.scene.item(0, .{ .shadow = .{ .rect = modal, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.6), .offset = .{ 0, 14 }, .blur = 32, .spread = 0 } } });
+    ui.rectBorder(modal, 14, theme.rgba(0x161924, 0.98), theme.rgba(0xe05561, 0.38), 1.0);
+    ui.label(.{ .x = mx + 22, .y = my + 20, .w = mw - 44, .h = 24 }, st.t("删除播放列表？", "Delete playlist?"), 16.5, .bold, .start, theme.Palette.textPrimary());
+    const pl_name = if (st.selected_playlist_idx) |pi| (if (pi < st.playlists.items.len) st.playlists.items[pi].name else "") else "";
+    var mbuf: [192]u8 = undefined;
+    const msg = if (st.lang == .zh)
+        std.fmt.bufPrint(&mbuf, "确定要删除「{s}」吗？源文件不会被删除。", .{pl_name}) catch "确定要删除该播放列表吗？"
+    else
+        std.fmt.bufPrint(&mbuf, "Delete \"{s}\"? Source media files will not be deleted.", .{pl_name}) catch "Delete this playlist?";
+    drawWrappedLines(ui, .{ .x = mx + 22, .y = my + 54, .w = mw - 44, .h = 44 }, msg, 12.5, 18.0, 2, theme.Palette.textMuted());
+    ui.button(ID_MODAL_CLOSE, .{ .x = mx + mw - 196, .y = my + mh - 52, .w = 82, .h = 34 }, st.t("取消", "Cancel"), 8, false);
+    const del_r: zui.Rect = .{ .x = mx + mw - 104, .y = my + mh - 52, .w = 82, .h = 34 };
+    ui.rectBorder(del_r, 8, theme.rgba(0xd94452, if (ui.isHovered(ID_PL_CONFIRM_DELETE)) 0.96 else 0.85), theme.rgba(0xff8e99, 0.55), 1.0);
+    ui.label(del_r, st.t("删除", "Delete"), 13.0, .bold, .center, theme.rgba(0xffffff, 1.0));
+    ui.registerHit(ID_PL_CONFIRM_DELETE, "danger_button", st.t("确认删除", "Confirm delete"), del_r);
 }
 
 fn buildAboutModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
@@ -1330,11 +1567,13 @@ fn buildToast(ui: *Ui, cx: f32, cw: f32, h: f32, msg: []const u8) void {
 
 fn buildShortcutsModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     ui.rectFill(.{ .x = 0, .y = 0, .w = w, .h = h }, 0, theme.rgba(0x05070c, 0.58));
+    ui.registerHit(ID_MODAL_CLOSE, "scrim", st.t("关闭快捷键", "Close shortcuts"), .{ .x = 0, .y = 0, .w = w, .h = h });
     const mw: f32 = 520;
     const mh: f32 = 480;
     const mx = (w - mw) * 0.5;
     const my = (h - mh) * 0.5;
     const modal: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
+    ui.registerHit(ID_MODAL_BACKDROP, "modal", st.t("快捷键", "Keyboard Shortcuts"), modal);
     ui.scene.item(0, .{ .shadow = .{ .rect = modal, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.6), .offset = .{ 0, 14 }, .blur = 32, .spread = 0 } } });
     ui.rectBorder(modal, 14, theme.rgba(0x161924, if (st.pal.frosted) 0.88 else 0.98), theme.rgba(0xffffff, 0.12), 1.0);
     ui.label(.{ .x = mx + 24, .y = my + 20, .w = 240, .h = 26 }, st.t("快捷键", "Keyboard Shortcuts"), 18.0, .bold, .start, theme.Palette.textPrimary());

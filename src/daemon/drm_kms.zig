@@ -9,6 +9,7 @@ const linux = std.os.linux;
 const c = @import("c");
 const core = @import("core");
 const cfg = core.config;
+const vk_video = @import("vk_video.zig");
 extern "c" fn opendir(name: [*:0]const u8) ?*anyopaque;
 extern "c" fn readdir(dirp: *anyopaque) ?*Dirent;
 extern "c" fn closedir(dirp: *anyopaque) c_int;
@@ -280,6 +281,10 @@ const PropIds = struct {
     pl_cy: u32 = 0,
     pl_cw: u32 = 0,
     pl_ch: u32 = 0,
+    pl_rotation: u32 = 0,
+    pl_alpha: u32 = 0,
+    pl_in_formats: u32 = 0,
+    rot_mask: u64 = 0,
     pub fn ready(self: PropIds) bool {
         return self.conn_crtc != 0 and self.crtc_mode != 0 and self.crtc_active != 0 and
             self.pl_fb != 0 and self.pl_crtc != 0 and self.pl_sw != 0 and self.pl_sh != 0 and self.pl_cw != 0 and self.pl_ch != 0;
@@ -298,6 +303,10 @@ pub const DrmOutput = struct {
     committed_w: u32 = 0,
     committed_h: u32 = 0,
     props: PropIds = .{},
+    xrgb_mods: [32]u64 = @splat(0),
+    xrgb_cnt: usize = 0,
+    nv12_mods: [32]u64 = @splat(0),
+    nv12_cnt: usize = 0,
     pool: ScanoutPool = .{},
     transform: OutputTransform = .{},
     pub fn nameSlice(self: *const DrmOutput) []const u8 {
@@ -543,6 +552,95 @@ pub const DrmHost = struct {
         out.props.pl_cy = self.findObjPropId(out.plane_id, c.DRM_MODE_OBJECT_PLANE, "CRTC_Y") orelse 0;
         out.props.pl_cw = self.findObjPropId(out.plane_id, c.DRM_MODE_OBJECT_PLANE, "CRTC_W") orelse 0;
         out.props.pl_ch = self.findObjPropId(out.plane_id, c.DRM_MODE_OBJECT_PLANE, "CRTC_H") orelse 0;
+        out.props.pl_rotation = self.findObjPropId(out.plane_id, c.DRM_MODE_OBJECT_PLANE, "rotation") orelse 0;
+        out.props.pl_alpha = self.findObjPropId(out.plane_id, c.DRM_MODE_OBJECT_PLANE, "alpha") orelse 0;
+        out.props.pl_in_formats = self.findObjPropId(out.plane_id, c.DRM_MODE_OBJECT_PLANE, "IN_FORMATS") orelse 0;
+        if (out.props.pl_rotation != 0) {
+            out.props.rot_mask = self.readPropBitmask(out.props.pl_rotation);
+        }
+        if (out.props.pl_in_formats != 0) {
+            self.loadInFormats(out);
+        }
+    }
+    fn readPropBitmask(self: *DrmHost, prop_id: u32) u64 {
+        var p: c.drm_mode_get_property = std.mem.zeroes(c.drm_mode_get_property);
+        p.prop_id = prop_id;
+        if (drmIoctl(self.fd, c.DRM_IOCTL_MODE_GETPROPERTY, &p) != .SUCCESS or p.count_enum_blobs == 0) return 0;
+        const enums = self.gpa.alloc(c.drm_mode_property_enum, p.count_enum_blobs) catch return 0;
+        defer self.gpa.free(enums);
+        p.enum_blob_ptr = @intFromPtr(enums.ptr);
+        if (drmIoctl(self.fd, c.DRM_IOCTL_MODE_GETPROPERTY, &p) != .SUCCESS) return 0;
+        var mask: u64 = 0;
+        for (enums[0..@min(enums.len, p.count_enum_blobs)]) |ev| {
+            if (ev.value < 64) mask |= @as(u64, 1) << @intCast(ev.value);
+        }
+        return mask;
+    }
+    fn loadInFormats(self: *DrmHost, out: *DrmOutput) void {
+        const blob_id = self.readObjPropVal(out.plane_id, c.DRM_MODE_OBJECT_PLANE, "IN_FORMATS") orelse return;
+        if (blob_id == 0) return;
+        var gb: c.drm_mode_get_blob = std.mem.zeroes(c.drm_mode_get_blob);
+        gb.blob_id = @intCast(blob_id);
+        if (drmIoctl(self.fd, c.DRM_IOCTL_MODE_GETPROPBLOB, &gb) != .SUCCESS or gb.length == 0 or gb.length > 262_144) return;
+        const data = self.gpa.alloc(u8, gb.length) catch return;
+        defer self.gpa.free(data);
+        gb.data = @intFromPtr(data.ptr);
+        if (drmIoctl(self.fd, c.DRM_IOCTL_MODE_GETPROPBLOB, &gb) != .SUCCESS) return;
+        const pairs = parseInFormatsBlob(self.gpa, data) catch return;
+        defer self.gpa.free(pairs);
+        out.xrgb_cnt = 0;
+        out.nv12_cnt = 0;
+        for (pairs) |fm| {
+            if (fm.modifier == vk_video.DRM_FORMAT_MOD_INVALID) continue;
+            if (fm.fourcc == vk_video.DRM_FORMAT_XRGB8888 or fm.fourcc == vk_video.DRM_FORMAT_ARGB8888) {
+                if (out.xrgb_cnt < out.xrgb_mods.len) {
+                    var seen = false;
+                    for (out.xrgb_mods[0..out.xrgb_cnt]) |m| if (m == fm.modifier) {
+                        seen = true;
+                        break;
+                    };
+                    if (!seen) {
+                        out.xrgb_mods[out.xrgb_cnt] = fm.modifier;
+                        out.xrgb_cnt += 1;
+                    }
+                }
+            } else if (fm.fourcc == vk_video.DRM_FORMAT_NV12) {
+                if (out.nv12_cnt < out.nv12_mods.len) {
+                    var seen = false;
+                    for (out.nv12_mods[0..out.nv12_cnt]) |m| if (m == fm.modifier) {
+                        seen = true;
+                        break;
+                    };
+                    if (!seen) {
+                        out.nv12_mods[out.nv12_cnt] = fm.modifier;
+                        out.nv12_cnt += 1;
+                    }
+                }
+            }
+        }
+    }
+    pub fn dmabufHints(self: *const DrmHost) vk_video.DmabufHints {
+        var main_dev: u64 = 0;
+        if (self.path_len > 0) {
+            var pbuf: [80]u8 = undefined;
+            if (std.fmt.bufPrintSentinel(&pbuf, "{s}", .{self.pathSlice()}, 0)) |pz| {
+                var st: linux.Statx = undefined;
+                if (linux.errno(linux.statx(linux.AT.FDCWD, pz.ptr, 0, .{ .INO = true }, &st)) == .SUCCESS) {
+                    main_dev = vk_video.linuxMakedev(@intCast(st.rdev_major), @intCast(st.rdev_minor));
+                }
+            } else |_| {}
+        }
+        for (self.outputs.items) |o| {
+            if (o.connected and (o.xrgb_cnt > 0 or o.nv12_cnt > 0)) {
+                return .{
+                    .main_dev = main_dev,
+                    .xrgb_mods = o.xrgb_mods[0..o.xrgb_cnt],
+                    .nv12_mods = o.nv12_mods[0..o.nv12_cnt],
+                    .has_feedback = true,
+                };
+            }
+        }
+        return .{ .main_dev = main_dev };
     }
     fn findObjPropId(self: *DrmHost, obj_id: u32, obj_type: u32, want: []const u8) ?u32 {
         var gp: c.drm_mode_obj_get_properties = .{ .props_ptr = 0, .prop_values_ptr = 0, .count_props = 0, .obj_id = obj_id, .obj_type = obj_type };
@@ -798,23 +896,54 @@ pub const DrmHost = struct {
             }
             out.mode_blob_id = cb.blob_id;
         }
-        const pr = computePlaneRects(slot.width, slot.height, mw, mh, out.transform);
+        const rot_bit: u64 = switch (out.transform.rotation) {
+            .r0 => 1 << 0,
+            .r90 => 1 << 1,
+            .r180 => 1 << 2,
+            .r270 => 1 << 3,
+        };
+        const use_rot = out.props.pl_rotation != 0 and (out.props.rot_mask & rot_bit) != 0;
+        const rot_swap = use_rot and (out.transform.rotation == .r90 or out.transform.rotation == .r270);
+        const eff_w = if (rot_swap) slot.height else slot.width;
+        const eff_h = if (rot_swap) slot.width else slot.height;
+        const pr = computePlaneRects(eff_w, eff_h, mw, mh, out.transform);
         var objs = [_]u32{ out.conn_id, out.crtc_id, out.plane_id };
-        var cnts = [_]u32{ 1, 2, 10 };
-        var pids = [_]u32{
+        var pl_cnt: u32 = 10;
+        var pids: [15]u32 = @splat(0);
+        var pvals: [15]u64 = @splat(0);
+        const base_pids = [_]u32{
             out.props.conn_crtc, out.props.crtc_mode, out.props.crtc_active,
             out.props.pl_fb,     out.props.pl_crtc,   out.props.pl_sx,
             out.props.pl_sy,     out.props.pl_sw,     out.props.pl_sh,
             out.props.pl_cx,     out.props.pl_cy,     out.props.pl_cw,
             out.props.pl_ch,
         };
-        var pvals = [_]u64{
+        const base_pvals = [_]u64{
             out.crtc_id,                  out.mode_blob_id,             1,
             slot.fb_id,                   out.crtc_id,                  pr.src_x,
             pr.src_y,                     pr.src_w,                     pr.src_h,
             @bitCast(@as(i64, pr.dst_x)), @bitCast(@as(i64, pr.dst_y)), pr.dst_w,
             pr.dst_h,
         };
+        for (base_pids, base_pvals, 0..) |pid, pv, bi| {
+            pids[bi] = pid;
+            pvals[bi] = pv;
+        }
+        var p_idx: usize = base_pids.len;
+        if (use_rot) {
+            pids[p_idx] = out.props.pl_rotation;
+            pvals[p_idx] = rot_bit;
+            p_idx += 1;
+            pl_cnt += 1;
+        }
+        if (out.props.pl_alpha != 0) {
+            const b_clamped = std.math.clamp(out.transform.brightness, 0.1, 1.0);
+            pids[p_idx] = out.props.pl_alpha;
+            pvals[p_idx] = @intFromFloat(@round(b_clamped * 65535.0));
+            p_idx += 1;
+            pl_cnt += 1;
+        }
+        var cnts = [_]u32{ 1, 2, pl_cnt };
         var req: c.drm_mode_atomic = .{
             .flags = if (mode_changed) c.DRM_MODE_ATOMIC_ALLOW_MODESET else 0,
             .count_objs = objs.len,

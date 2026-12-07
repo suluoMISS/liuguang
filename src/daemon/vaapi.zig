@@ -266,10 +266,20 @@ pub const VaRuntime = struct {
             if (self.fn_destroy_cfg) |f| _ = f(dpy, self.vpp_cfg);
         };
         self.vpp_dpy = null;
+        self.vpp_cfg = 0;
+        self.vpp_ctx = 0;
+        self.vpp_surfs = @splat(0);
         self.vpp_ready = false;
         self.vpp_failed = false;
         self.vpp_w = 0;
         self.vpp_h = 0;
+    }
+    fn markVppFailed(self: *VaRuntime, dpy: *anyopaque, w: u32, h: u32) void {
+        self.destroyVpp();
+        self.vpp_dpy = dpy;
+        self.vpp_w = w;
+        self.vpp_h = h;
+        self.vpp_failed = true;
     }
     fn ensureVpp(self: *VaRuntime, dpy: *anyopaque, w: u32, h: u32) bool {
         if (self.vpp_ready and self.vpp_dpy == dpy and self.vpp_w == w and self.vpp_h == h) return true;
@@ -334,10 +344,8 @@ pub const VaRuntime = struct {
     }
     pub fn deinit(self: *VaRuntime) void {
         self.unload();
-        if (self.lib_va) |*l| {
-            l.close();
-            self.lib_va = null;
-        }
+        // Keep libva.so.2 / nvidia_drv_video.so mapped until process _exit to avoid SIGSEGV in detached CUDA threads.
+        self.lib_va = null;
     }
     fn probeProfiles(self: *VaRuntime, dpy: *anyopaque) void {
         if (self.fn_max_profiles.?(dpy) <= 0) return;
@@ -403,23 +411,32 @@ pub const VaRuntime = struct {
             .output_color_properties = .{ .color_range = 2 },
         };
         var buf_id: c_uint = 0;
-        if (self.fn_begin_pic.?(dpy, self.vpp_ctx, dst) != VA_STATUS_SUCCESS) return error.VppFailed;
+        if (self.fn_begin_pic.?(dpy, self.vpp_ctx, dst) != VA_STATUS_SUCCESS) {
+            self.markVppFailed(dpy, fw, fh);
+            return error.VppFailed;
+        }
         if (self.fn_create_buf.?(dpy, self.vpp_ctx, 41, @sizeOf(VaProcPipelineParam), 1, &param, &buf_id) != VA_STATUS_SUCCESS) {
             _ = self.fn_end_pic.?(dpy, self.vpp_ctx);
+            self.markVppFailed(dpy, fw, fh);
             return error.VppFailed;
         }
         const r1 = self.fn_render_pic.?(dpy, self.vpp_ctx, @ptrCast(&buf_id), 1);
         const r2 = self.fn_end_pic.?(dpy, self.vpp_ctx);
         if (self.fn_destroy_buf) |fb| _ = fb(dpy, buf_id);
-        if (r1 != VA_STATUS_SUCCESS or r2 != VA_STATUS_SUCCESS or fn_sync(dpy, dst) != VA_STATUS_SUCCESS) return error.VppFailed;
+        if (r1 != VA_STATUS_SUCCESS or r2 != VA_STATUS_SUCCESS or fn_sync(dpy, dst) != VA_STATUS_SUCCESS) {
+            self.markVppFailed(dpy, fw, fh);
+            return error.VppFailed;
+        }
         var rdesc: VaDrmPrimeDescriptor = .{};
         if (fn_export(dpy, dst, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &rdesc) != VA_STATUS_SUCCESS) {
             rdesc.closeFds();
+            self.markVppFailed(dpy, fw, fh);
             return error.VaExportFailed;
         }
         rdesc.fourcc = if (rdesc.num_layers > 0 and rdesc.layers[0].drm_format != 0) rdesc.layers[0].drm_format else vk_video.DRM_FORMAT_XRGB8888;
         if (!descModsSupported(&rdesc, rdesc.fourcc, hints)) {
             rdesc.closeFds();
+            self.markVppFailed(dpy, fw, fh);
             return error.ModifierUnsupported;
         }
         return rdesc;
@@ -487,13 +504,17 @@ fn selectRenderNode(buf: *[64]u8, hint: []const u8) ?[:0]const u8 {
     if (hint.len > 0 and !std.ascii.eqlIgnoreCase(hint, "auto") and !std.ascii.eqlIgnoreCase(hint, "on") and !std.ascii.eqlIgnoreCase(hint, "force")) {
         return std.fmt.bufPrintSentinel(buf, "{s}", .{hint}, 0) catch null;
     }
-    var n: u32 = 128;
-    while (n < 136) : (n += 1) {
-        const p = std.fmt.bufPrintSentinel(buf, "/dev/dri/renderD{d}", .{n}, 0) catch continue;
-        const rc = linux.open(p.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
-        if (linux.errno(rc) == .SUCCESS) {
-            _ = linux.close(@intCast(rc));
-            return p;
+    var pass: u8 = 0;
+    while (pass < 2) : (pass += 1) {
+        var n: u32 = 128;
+        while (n < 136) : (n += 1) {
+            const p = std.fmt.bufPrintSentinel(buf, "/dev/dri/renderD{d}", .{n}, 0) catch continue;
+            if (pass == 0 and !vk_video.drmNodeMatchesConnectedCard(p.ptr)) continue;
+            const rc = linux.open(p.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+            if (linux.errno(rc) == .SUCCESS) {
+                _ = linux.close(@intCast(rc));
+                return p;
+            }
         }
     }
     return null;

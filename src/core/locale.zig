@@ -212,6 +212,40 @@ pub fn pauseReason(lang: Lang, r: ?[]const u8) []const u8 {
     return s;
 }
 
+pub fn hardwareDecodeLabel(lang: Lang, v: []const u8) []const u8 {
+    if (eqlAsciiFold(v, "required")) return pick(lang, "强制硬解（禁用软解）", "Required (No SW)");
+    if (eqlAsciiFold(v, "off") or eqlAsciiFold(v, "disabled")) return pick(lang, "关闭（仅软解）", "Off (Software only)");
+    return pick(lang, "自动（推荐）", "Auto (Recommended)");
+}
+
+pub fn preferredDecoderLabel(lang: Lang, v: []const u8) []const u8 {
+    if (eqlAsciiFold(v, "vulkan")) return pick(lang, "Vulkan Video（推荐）", "Vulkan Video");
+    if (eqlAsciiFold(v, "vaapi") or eqlAsciiFold(v, "vaapi-force")) return "VA-API";
+    if (eqlAsciiFold(v, "software")) return pick(lang, "CPU 软解", "Software (CPU)");
+    return pick(lang, "自动（按显卡选择）", "Auto (By GPU)");
+}
+
+pub fn dmabufRgbLabel(lang: Lang, v: []const u8) []const u8 {
+    if (eqlAsciiFold(v, "always") or eqlAsciiFold(v, "on") or eqlAsciiFold(v, "true")) return pick(lang, "始终转 RGB", "Always RGB");
+    if (eqlAsciiFold(v, "never") or eqlAsciiFold(v, "off") or eqlAsciiFold(v, "false")) return pick(lang, "保持 NV12", "Keep NV12");
+    return pick(lang, "自动", "Auto");
+}
+
+pub fn hdrTonemapLabel(lang: Lang, v: []const u8) []const u8 {
+    if (eqlAsciiFold(v, "hable")) return pick(lang, "Hable（自然高光）", "Hable (Filmic)");
+    if (eqlAsciiFold(v, "mobius")) return pick(lang, "Mobius（保色相）", "Mobius (Preserve hue)");
+    if (eqlAsciiFold(v, "reinhard")) return pick(lang, "Reinhard（明亮）", "Reinhard (Bright)");
+    if (eqlAsciiFold(v, "none") or eqlAsciiFold(v, "off")) return pick(lang, "不映射", "None");
+    return pick(lang, "自动（推荐）", "Auto (Recommended)");
+}
+
+pub fn transcodeEncoderLabel(lang: Lang, v: []const u8) []const u8 {
+    if (eqlAsciiFold(v, "gpu")) return pick(lang, "只用 GPU", "GPU only");
+    if (eqlAsciiFold(v, "cpu")) return pick(lang, "只用 CPU", "CPU only");
+    if (eqlAsciiFold(v, "off") or eqlAsciiFold(v, "disabled")) return pick(lang, "关闭自动转码", "Off");
+    return pick(lang, "自动（GPU 优先）", "Auto (GPU first)");
+}
+
 fn eqlAsciiFold(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
 }

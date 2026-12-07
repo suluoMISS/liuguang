@@ -5,6 +5,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const core = @import("core");
 const pg = core.pathguard;
+const h264 = @import("h264.zig");
 pub const ColorInfo = struct {
     primaries: u16 = 1,
     transfer: u16 = 1,
@@ -29,6 +30,9 @@ pub const Mp4Track = struct {
     pps_cnt: usize = 0,
     samples: std.ArrayList(Sample) = .empty,
     color: ColorInfo = .{},
+    has_colr: bool = false,
+    bit_depth: u8 = 8,
+    chroma_idc: u8 = 1,
     has_b_frames: bool = false,
     pub fn spsSlice(self: *const Mp4Track, idx: usize) []const u8 {
         const sp = self.sps_spans[idx];
@@ -222,7 +226,34 @@ fn parseStsd(moov_base: usize, moov_file_off: u64, data: []const u8, trk: *Mp4Tr
                         p += l;
                     }
                 }
+                if (trk.sps_cnt > 0) {
+                    if (h264.parseSps(trk.spsSlice(0))) |sps| {
+                        trk.bit_depth = 8 + @max(sps.std_sps.bit_depth_luma_minus8, sps.std_sps.bit_depth_chroma_minus8);
+                        trk.chroma_idc = @intCast(sps.std_sps.chroma_format_idc);
+                        if (!trk.has_colr and sps.has_vui and (sps.transfer == 16 or sps.transfer == 18)) {
+                            trk.color.transfer = sps.transfer;
+                        }
+                    } else |_| {}
+                }
+            } else if (std.mem.eql(u8, &cb.typ, "hvcC") and cd.len >= 19) {
+                trk.chroma_idc = cd[16] & 0x03;
+                trk.bit_depth = 8 + @max(cd[17] & 0x07, cd[18] & 0x07);
+            } else if (std.mem.eql(u8, &cb.typ, "av1C") and cd.len >= 2) {
+                const hi = (cd[1] & 0x40) != 0;
+                const twelve = (cd[1] & 0x20) != 0;
+                trk.bit_depth = if (hi and twelve) 12 else if (hi) 10 else 8;
+                const mono = (cd[1] & 0x10) != 0;
+                const sx = (cd[1] & 0x08) != 0;
+                const sy = (cd[1] & 0x04) != 0;
+                trk.chroma_idc = if (mono) 0 else if (sx and sy) 1 else if (sx and !sy) 2 else 3;
+            } else if (std.mem.eql(u8, &cb.typ, "vpcC") and cd.len >= 7) {
+                const bd = cd[4] >> 4;
+                if (bd >= 8) trk.bit_depth = bd;
+                const sub = (cd[4] >> 1) & 0x07;
+                trk.chroma_idc = if (sub <= 1) 1 else if (sub == 2) 2 else 3;
+                if (!trk.has_colr and (cd[6] == 16 or cd[6] == 18)) trk.color.transfer = cd[6];
             } else if (std.mem.eql(u8, &cb.typ, "colr") and cd.len >= 10 and std.mem.eql(u8, cd[0..4], "nclx")) {
+                trk.has_colr = true;
                 trk.color.primaries = rdU16(cd[4..6]);
                 trk.color.transfer = rdU16(cd[6..8]);
                 trk.color.matrix = rdU16(cd[8..10]);

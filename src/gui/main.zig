@@ -23,6 +23,231 @@ const TAG_RETRY: u64 = 3;
 const TAG_SIGNAL: u64 = 4;
 const TAG_LIVE: u64 = 5;
 const TAG_IDLE: u64 = 6;
+const TAG_SUB: u64 = 7;
+extern "c" fn setenv(name: [*:0]const u8, val: [*:0]const u8, overwrite: c_int) c_int;
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+extern "c" fn flock(fd: c_int, op: c_int) c_int;
+extern "c" fn opendir(name: [*:0]const u8) ?*anyopaque;
+const Dirent = extern struct { d_ino: u64, d_off: i64, d_reclen: u16, d_type: u8, d_name: [256]u8 };
+extern "c" fn readdir(dirp: *anyopaque) ?*const Dirent;
+extern "c" fn closedir(dirp: *anyopaque) c_int;
+const LOCK_EX: c_int = 2;
+const LOCK_NB: c_int = 4;
+
+/// Filters out software Vulkan ICDs (lavapipe/swiftshader) and non-display GPU ICDs
+/// before zui/Vulkan loader initialization so libLLVM/Mesa software drivers are not loaded (~22 MiB RSS saved).
+fn filterGuiVulkanIcds() void {
+    if (getenv("VK_LOADER_DRIVERS_DISABLE") == null) {
+        _ = setenv("VK_LOADER_DRIVERS_DISABLE", "*lvp*,*lavapipe*,*swiftshader*,*gfxstream*", 0);
+    }
+    if (getenv("VK_DRIVER_FILES") != null or getenv("VK_ICD_FILENAMES") != null) return;
+    const target_vendor = readConnectedDisplayVendorGui();
+    if (target_vendor == 0) return;
+    const dirs = [_][:0]const u8{
+        "/usr/share/vulkan/icd.d",
+        "/etc/vulkan/icd.d",
+        "/run/opengl-driver/share/vulkan/icd.d",
+    };
+    var out: [4096]u8 = @splat(0);
+    var out_len: usize = 0;
+    var seen_names: [32][64]u8 = undefined;
+    var seen_lens: [32]usize = @splat(0);
+    var seen_cnt: usize = 0;
+    for (dirs) |dir| {
+        const dp = opendir(dir.ptr) orelse continue;
+        defer _ = closedir(dp);
+        while (readdir(dp)) |ent| {
+            const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
+            if (!std.mem.endsWith(u8, name, ".json")) continue;
+            if (icdHas(name, "lvp") or icdHas(name, "lavapipe") or icdHas(name, "swiftshader") or icdHas(name, "virtio") or icdHas(name, "gfxstream")) continue;
+            const match = switch (target_vendor) {
+                0x10de => icdHas(name, "nvidia") or icdHas(name, "nouveau") or icdHas(name, "nvk"),
+                0x1002 => icdHas(name, "radeon") or icdHas(name, "amd"),
+                0x8086 => icdHas(name, "intel"),
+                else => false,
+            };
+            if (!match) continue;
+            var dup = false;
+            for (0..seen_cnt) |si| {
+                if (seen_lens[si] == name.len and std.mem.eql(u8, seen_names[si][0..seen_lens[si]], name)) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (dup) continue;
+            if (seen_cnt < seen_names.len) {
+                seen_lens[seen_cnt] = core.pathguard.copyToBuf(&seen_names[seen_cnt], name);
+                seen_cnt += 1;
+            }
+            const sep: []const u8 = if (out_len > 0) ":" else "";
+            if (std.fmt.bufPrint(out[out_len..], "{s}{s}/{s}", .{ sep, dir, name })) |s| {
+                out_len += s.len;
+            } else |_| break;
+        }
+    }
+    if (out_len > 0 and out_len < out.len) {
+        out[out_len] = 0;
+        _ = setenv("VK_DRIVER_FILES", @ptrCast(&out[0]), 0);
+    }
+}
+
+fn icdHas(hay: []const u8, ned: []const u8) bool {
+    if (ned.len > hay.len) return false;
+    var i: usize = 0;
+    while (i + ned.len <= hay.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(hay[i .. i + ned.len], ned)) return true;
+    }
+    return false;
+}
+
+fn readConnectedDisplayVendorGui() u32 {
+    const dp = opendir("/sys/class/drm") orelse return 0;
+    defer _ = closedir(dp);
+    var pbuf: [256]u8 = undefined;
+    var vbuf: [64]u8 = undefined;
+    while (readdir(dp)) |ent| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
+        if (!std.mem.startsWith(u8, name, "card")) continue;
+        const dash = std.mem.indexOfScalar(u8, name, '-') orelse continue;
+        const card = name[0..dash];
+        const status_path = std.fmt.bufPrint(&pbuf, "/sys/class/drm/{s}/status", .{name}) catch continue;
+        const status_txt = core.pathguard.readFileBuf(&vbuf, status_path) catch continue;
+        if (!std.mem.eql(u8, std.mem.trim(u8, status_txt, " \t\r\n"), "connected")) continue;
+        const vend_path = std.fmt.bufPrint(&pbuf, "/sys/class/drm/{s}/device/vendor", .{card}) catch continue;
+        const vend_txt = core.pathguard.readFileBuf(&vbuf, vend_path) catch continue;
+        const trimmed = std.mem.trim(u8, vend_txt, " \t\r\n");
+        const hex = if (std.mem.startsWith(u8, trimmed, "0x") or std.mem.startsWith(u8, trimmed, "0X")) trimmed[2..] else trimmed;
+        if (std.fmt.parseInt(u32, hex, 16)) |vid| {
+            if (vid != 0) return vid;
+        } else |_| {}
+    }
+    return 0;
+}
+
+fn acquireSingleInstanceLock(sock_path: []const u8) enum { ok, already_running, unavailable } {
+    const dir = std.fs.path.dirname(sock_path) orelse return .unavailable;
+    core.pathguard.mkdirAll(dir) catch return .unavailable;
+    var lbuf: [4096]u8 = undefined;
+    const lz = core.pathguard.fmtZ(&lbuf, "{s}/gui.lock", .{dir}) catch return .unavailable;
+    const rc = linux.open(lz.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .CLOEXEC = true }, 0o600);
+    if (linux.errno(rc) != .SUCCESS) return .unavailable;
+    const fd: i32 = @intCast(rc);
+    if (flock(fd, LOCK_EX | LOCK_NB) != 0) {
+        _ = linux.close(fd);
+        return .already_running;
+    }
+    // Intentionally keep fd open for process lifetime so kernel releases flock atomically on exit.
+    return .ok;
+}
+
+const SubClient = struct {
+    fd: i32 = -1,
+    subscribed: bool = false,
+    last_try_ns: u64 = 0,
+    buf: [4096]u8 = undefined,
+    len: usize = 0,
+
+    fn close(self: *SubClient, lp: *loop.Loop) void {
+        if (self.fd >= 0) {
+            lp.remove(self.fd);
+            _ = linux.close(self.fd);
+            self.fd = -1;
+        }
+        self.subscribed = false;
+        self.len = 0;
+    }
+
+    fn tryConnect(self: *SubClient, lp: *loop.Loop, sock_path: []const u8, now_ns: u64) void {
+        if (self.fd >= 0) return;
+        if (self.last_try_ns > 0 and now_ns -| self.last_try_ns < 5 * std.time.ns_per_s) return;
+        self.last_try_ns = now_ns;
+        var addr: linux.sockaddr.un = .{ .family = linux.AF.UNIX, .path = @splat(0) };
+        _ = std.fmt.bufPrintSentinel(&addr.path, "{s}", .{sock_path}, 0) catch return;
+        const rc = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+        if (linux.errno(rc) != .SUCCESS) return;
+        const fd: i32 = @intCast(rc);
+        const cr = linux.connect(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un));
+        const ce = linux.errno(cr);
+        if (ce != .SUCCESS and ce != .INPROGRESS) {
+            _ = linux.close(fd);
+            return;
+        }
+        const req = "{\"v\":1,\"id\":\"gui-sub\",\"method\":\"subscribe\",\"params\":{}}\n";
+        _ = linux.write(fd, req.ptr, req.len);
+        lp.add(fd, linux.EPOLL.IN, TAG_SUB) catch {
+            _ = linux.close(fd);
+            return;
+        };
+        self.fd = fd;
+        self.len = 0;
+        self.subscribed = false;
+    }
+
+    fn onReadable(self: *SubClient, gpa: std.mem.Allocator, lp: *loop.Loop, st: *state_mod.AppState, worker: *ipc_worker.IpcWorker, win: *window_mod.Window, now_ns: u64) void {
+        if (self.fd < 0) return;
+        while (true) {
+            if (self.len >= self.buf.len) self.len = 0;
+            const n = linux.read(self.fd, self.buf[self.len..].ptr, self.buf.len - self.len);
+            const e = linux.errno(n);
+            if (e == .AGAIN) break;
+            if (e != .SUCCESS or n == 0) {
+                self.close(lp);
+                return;
+            }
+            self.len += n;
+            var start: usize = 0;
+            while (std.mem.indexOfScalarPos(u8, self.buf[0..self.len], start, '\n')) |nl| {
+                const line = self.buf[start..nl];
+                start = nl + 1;
+                self.handleLine(gpa, st, worker, win, line, now_ns);
+            }
+            if (start > 0) {
+                const rem = self.len - start;
+                for (0..rem) |ri| self.buf[ri] = self.buf[start + ri];
+                self.len = rem;
+            }
+        }
+    }
+
+    fn handleLine(self: *SubClient, gpa: std.mem.Allocator, st: *state_mod.AppState, worker: *ipc_worker.IpcWorker, win: *window_mod.Window, line: []const u8, now_ns: u64) void {
+        if (line.len == 0) return;
+        const parsed = std.json.parseFromSlice(std.json.Value, gpa, line, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        const obj = parsed.value.object;
+        if (obj.get("ok")) |ok_v| if (ok_v == .bool and ok_v.bool) {
+            self.subscribed = true;
+            return;
+        };
+        const kind = ju.getOptStr(obj, "kind") orelse return;
+        if (std.mem.eql(u8, kind, "OUTPUT_CHANGED")) {
+            worker.enqueue(.{ .kind = .refresh_outputs, .urgent = false });
+        } else if (std.mem.eql(u8, kind, "STATE_CHANGED") or std.mem.eql(u8, kind, "MEDIA_CHANGED") or std.mem.eql(u8, kind, "WALLPAPER_APPLIED")) {
+            worker.enqueue(.{ .kind = .poll_live, .urgent = false });
+        } else if (std.mem.eql(u8, kind, "SCAN_FINISHED")) {
+            worker.enqueue(.{ .kind = .refresh_media, .urgent = false });
+        } else if (std.mem.eql(u8, kind, "MEDIA_PREPARED")) {
+            st.prepare_active = false;
+            st.prepare_progress = 100;
+            setToast(st, .prepare_ready);
+            if (ju.getOptStr(obj, "media")) |mp| {
+                if (st.pending_apply_len > 0 and std.mem.eql(u8, st.pendingApplyPath(), mp)) {
+                    st.pending_apply_len = 0;
+                    worker.enqueueArgs(.apply_wallpaper, mp, st.targetOutput(), .{ .urgent = true });
+                }
+            }
+            win.dirty = true;
+        } else if (std.mem.eql(u8, kind, "ERROR")) {
+            const msg = ju.getOptStr(obj, "message") orelse "daemon error";
+            if (ju.getOptStr(obj, "media")) |mp| {
+                if (st.prepare_path_len > 0 and std.mem.eql(u8, st.preparePath(), mp)) st.prepare_active = false;
+                if (st.pending_apply_len > 0 and std.mem.eql(u8, st.pendingApplyPath(), mp)) st.pending_apply_len = 0;
+            }
+            recordErrorFeedback(st, msg, now_ns);
+            win.dirty = true;
+        }
+    }
+};
 const help_text_zh =
     \\liuguang-gui 0.4.0 — 流光控制面板 (ZUI / Vulkan 1.3)
     \\
@@ -128,6 +353,15 @@ pub fn main(init: std.process.Init) !u8 {
     if (run_self_test) {
         return try self_test.run(gpa, sock_path, cfg_path, prefs_path);
     }
+    if (dump_layout_path == null) {
+        if (acquireSingleInstanceLock(sock_path) == .already_running) {
+            const l = core.locale.resolve(lang_arg, "system", init.environ_map);
+            const em = core.locale.pick(l, "liuguang-gui: 已有实例正在运行\n", "liuguang-gui: another instance is already running\n");
+            _ = linux.write(2, em.ptr, em.len);
+            return 0;
+        }
+    }
+    filterGuiVulkanIcds();
     var st = try state_mod.AppState.init(gpa, persona, sock_path, cfg_path, prefs_path, lang_arg, init.environ_map);
     defer st.deinit();
     st.syncTextBuffersFromConfig();
@@ -189,6 +423,9 @@ pub fn main(init: std.process.Init) !u8 {
     try lp.add(idle_tfd, linux.EPOLL.IN, TAG_IDLE);
     try lp.add(sig_fd, linux.EPOLL.IN, TAG_SIGNAL);
     if (dump_layout_path == null) loop.timerArmOnceMs(live_tfd, 2000);
+    var sub: SubClient = .{};
+    defer sub.close(&lp);
+    if (dump_layout_path == null) sub.tryConnect(&lp, st.socket_path, loop.monoNs());
     var icon_uploaded = false;
     var layout_dumped = false;
     var replies: std.ArrayList(ipc_worker.WorkerReply) = .empty;
@@ -219,7 +456,9 @@ pub fn main(init: std.process.Init) !u8 {
                 }
                 const scene = cv.scene(0);
                 var ui_dumped: ?ui_mod.Ui = null;
+                var ui_deferred = false;
                 if (win.dirty) {
+                    win.text.beginFrame(at);
                     var ui: ui_mod.Ui = .{
                         .gpa = gpa,
                         .atlas = at,
@@ -235,6 +474,7 @@ pub fn main(init: std.process.Init) !u8 {
                     ui.begin();
                     pages.buildAll(&ui, &st, worker, frame_ns);
                     ui.end();
+                    ui_deferred = ui.deferred_picture;
                     if (st.focused != .none) if (st.ime_rect) |ir| {
                         win.setImeCursorRect(@intFromFloat(@max(0.0, ir.x)), @intFromFloat(@max(0.0, ir.y)), @intFromFloat(@max(1.0, ir.w)), @intFromFloat(@max(1.0, ir.h)));
                     };
@@ -244,6 +484,7 @@ pub fn main(init: std.process.Init) !u8 {
                 syncWindowScrollDrifts(&st, win, frame_ns);
                 const was_more = win.more;
                 const drawn = win.presentFrame(frame_ns, st.pal.windowBg());
+                if (ui_deferred) win.dirty = true;
                 if (dump_layout_path) |dp| {
                     if (drawn and !layout_dumped and st.daemon_online) {
                         if (ui_dumped) |*u| u.dumpLayoutJson(dp) catch {};
@@ -266,10 +507,13 @@ pub fn main(init: std.process.Init) !u8 {
                         loop.timerDisarm(idle_tfd);
                     }
                 }
-                if (!drawn) {
+                const hover_video = if (st.hover_card_idx) |hidx| (hidx < st.media.items.len and st.media.items[hidx].isVideo()) else false;
+                if (!drawn and (win.dirty or win.gpu_dirty)) {
                     loop.timerArmOnceMs(retry_tfd, 4);
-                } else if (st.hover_card_idx != null and st.hover_preview_at_ms == 0) {
-                    loop.timerArmOnceMs(retry_tfd, 320);
+                } else if (st.transform_pending) {
+                    loop.timerArmOnceMs(retry_tfd, 65);
+                } else if (hover_video) {
+                    loop.timerArmOnceMs(retry_tfd, if (st.hover_preview_at_ms == 0) 320 else 900);
                 } else if (st.toast_kind != null and frame_ns < st.toast_until_ns) {
                     loop.timerArmOnceMs(retry_tfd, 1000);
                 } else {
@@ -277,22 +521,59 @@ pub fn main(init: std.process.Init) !u8 {
                 }
             }
         }
-        win.flush();
+        if (!win.prepareRead()) {
+            win.open = false;
+            break;
+        }
+        if (win.pending_events.items.len > 0 or (win.configured and win.frame_cb == null and (win.dirty or win.gpu_dirty or win.more))) {
+            win.cancelRead();
+            continue;
+        }
         const ready = lp.wait(&evs, -1);
+        var wl_read = false;
+        for (ready) |ev| {
+            if (ev.data.u64 == TAG_WAYLAND) {
+                wl_read = true;
+                if (!win.readAndDispatch()) win.open = false;
+                break;
+            }
+        }
+        if (!wl_read) win.cancelRead();
+        const wake_ns = loop.monoNs();
         for (ready) |ev| {
             switch (ev.data.u64) {
-                TAG_WAYLAND => {
-                    if (!win.dispatch()) win.open = false;
-                },
+                TAG_WAYLAND => {},
                 TAG_IPC => {},
+                TAG_SUB => {
+                    if ((ev.events & (linux.EPOLL.HUP | linux.EPOLL.ERR)) != 0) {
+                        sub.close(&lp);
+                    } else {
+                        sub.onReadable(gpa, &lp, &st, worker, win, wake_ns);
+                    }
+                },
                 TAG_RETRY => {
                     _ = loop.timerDrain(retry_tfd);
+                    if (st.transform_pending and wake_ns -| st.transform_last_send_ns >= 60 * std.time.ns_per_ms) {
+                        flushPendingTransform(&st, worker, wake_ns);
+                    }
                     if (st.hover_card_idx) |hidx| {
-                        if (hidx < st.media.items.len and st.media.items[hidx].isVideo() and loop.monoNs() -| st.hover_since_ns >= 300 * std.time.ns_per_ms) {
-                            st.hover_preview_at_ms = if (st.hover_preview_at_ms == 1000) 2000 else 1000;
-                            win.dirty = true;
+                        if (hidx < st.media.items.len and st.media.items[hidx].isVideo()) {
+                            const wait_ns: u64 = if (st.hover_preview_at_ms == 0) 300 * std.time.ns_per_ms else 880 * std.time.ns_per_ms;
+                            const ref_ns = if (st.hover_preview_at_ms == 0) st.hover_since_ns else st.hover_last_step_ns;
+                            if (wake_ns -| ref_ns >= wait_ns) {
+                                st.hover_preview_at_ms = switch (st.hover_preview_at_ms) {
+                                    0 => 1000,
+                                    1000 => 2000,
+                                    2000 => 3000,
+                                    else => 1000,
+                                };
+                                st.hover_last_step_ns = wake_ns;
+                                win.dirty = true;
+                            } else {
+                                loop.timerArmOnceMs(retry_tfd, 120);
+                            }
                         }
-                    } else if (st.toast_kind != null and loop.monoNs() >= st.toast_until_ns) {
+                    } else if (st.toast_kind != null and wake_ns >= st.toast_until_ns) {
                         st.toast_kind = null;
                         win.dirty = true;
                     } else if (!win.dirty and !win.gpu_dirty and win.more) {
@@ -301,11 +582,13 @@ pub fn main(init: std.process.Init) !u8 {
                 },
                 TAG_LIVE => {
                     _ = loop.timerDrain(live_tfd);
+                    if (dump_layout_path == null and sub.fd < 0) sub.tryConnect(&lp, st.socket_path, wake_ns);
                     worker.enqueue(.{ .kind = .poll_live, .urgent = false });
                     if (st.prepare_active) {
-                        if (st.selectedItem()) |it| worker.enqueueArgs(.prepare_media, it.path, null, .{ .urgent = false });
+                        const pp = if (st.prepare_path_len > 0) st.preparePath() else if (st.selectedItem()) |it| it.path else null;
+                        if (pp) |path| worker.enqueueArgs(.prepare_media, path, null, .{ .urgent = false });
                     }
-                    loop.timerArmOnceMs(live_tfd, if (st.prepare_active) 500 else 2000);
+                    loop.timerArmOnceMs(live_tfd, if (st.prepare_active) 500 else if (sub.subscribed) 5000 else 2000);
                 },
                 TAG_IDLE => {
                     _ = loop.timerDrain(idle_tfd);
@@ -445,8 +728,11 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 if (st.hover_card_idx == null or st.hover_card_idx.? != idx) {
                     st.hover_card_idx = idx;
                     st.hover_since_ns = now_ns;
+                    st.hover_last_step_ns = now_ns;
                     st.hover_preview_at_ms = 0;
                 }
+            } else if (hid >= pages.ID_CARD_FAV_BASE and hid < pages.ID_PL_ENT_UP_BASE) {
+                // Keep parent card hovered when moving onto its favorite star.
             } else {
                 st.hover_card_idx = null;
                 st.hover_preview_at_ms = 0;
@@ -468,12 +754,14 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 }
             } else if (st.dragging_id == pages.ID_DET_BRI_SLIDER) {
                 const t = std.math.clamp((m.x - st.bri_slider_x) / @max(1.0, st.bri_slider_w), 0.0, 1.0);
-                pushTransform(st, worker, .{ .brightness = @round((0.10 + t * 0.90) * 20.0) / 20.0 });
+                const val = std.math.clamp(@round((0.10 + t * 1.40) * 20.0) / 20.0, core.config.MIN_BRIGHTNESS, core.config.MAX_BRIGHTNESS);
+                pushTransformDebounced(st, worker, .{ .brightness = val }, now_ns);
                 win.dirty = true;
             }
         },
         .release => {
             if (st.dragging_id == pages.ID_LIB_ZOOM) st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
+            if (st.dragging_id == pages.ID_DET_BRI_SLIDER and st.transform_pending) flushPendingTransform(st, worker, now_ns);
             if (st.scrollbar_drag_slot != .none or st.dragging_id != 0) win.dirty = true;
             st.dragging_id = 0;
             st.scrollbar_drag_slot = .none;
@@ -511,7 +799,7 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 return;
             }
             if (k.sym == 0xff1b) {
-                if (st.show_shortcuts) st.show_shortcuts = false else if (st.show_about_modal) st.show_about_modal = false else if (st.open_dropdown != 0) st.open_dropdown = 0 else if (st.ctx_menu_idx != null) st.ctx_menu_idx = null else if (st.show_telemetry) st.show_telemetry = false else if (st.search_len > 0) {
+                if (st.confirm_delete_playlist) st.confirm_delete_playlist = false else if (st.show_shortcuts) st.show_shortcuts = false else if (st.show_about_modal) st.show_about_modal = false else if (st.open_dropdown != 0) st.open_dropdown = 0 else if (st.ctx_menu_idx != null) st.ctx_menu_idx = null else if (st.show_telemetry) st.show_telemetry = false else if (st.search_len > 0) {
                     st.search_len = 0;
                     st.rebuildFiltered();
                 }
@@ -602,7 +890,10 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
             if (p.id >= pages.ID_PL_ENT_DEL_BASE) {
                 if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) {
                     const ei = p.id - pages.ID_PL_ENT_DEL_BASE;
-                    if (ei < st.playlists.items[pi].entries.items.len) _ = st.playlists.items[pi].entries.orderedRemove(ei);
+                    if (ei < st.playlists.items[pi].entries.items.len) {
+                        _ = st.playlists.items[pi].entries.orderedRemove(ei);
+                        st.playlist_dirty = true;
+                    }
                 };
                 return;
             }
@@ -610,7 +901,10 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) {
                     const ei = p.id - pages.ID_PL_ENT_DN_BASE;
                     const es = st.playlists.items[pi].entries.items;
-                    if (ei + 1 < es.len) std.mem.swap([]const u8, &es[ei], &es[ei + 1]);
+                    if (ei + 1 < es.len) {
+                        std.mem.swap([]const u8, &es[ei], &es[ei + 1]);
+                        st.playlist_dirty = true;
+                    }
                 };
                 return;
             }
@@ -618,7 +912,10 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) {
                     const ei = p.id - pages.ID_PL_ENT_UP_BASE;
                     const es = st.playlists.items[pi].entries.items;
-                    if (ei > 0 and ei < es.len) std.mem.swap([]const u8, &es[ei], &es[ei - 1]);
+                    if (ei > 0 and ei < es.len) {
+                        std.mem.swap([]const u8, &es[ei], &es[ei - 1]);
+                        st.playlist_dirty = true;
+                    }
                 };
                 return;
             }
@@ -631,8 +928,17 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 const idx = p.id - pages.ID_CARD_BASE;
                 if (idx < st.media.items.len) {
                     const item = &st.media.items[idx];
-                    if (st.currentMediaPath()) |cp| st.pushHistory(cp);
                     st.setSelected(item.id);
+                    if (st.last_card_click_idx != null and st.last_card_click_idx.? == idx and now_ns -| st.last_card_click_ns < 500 * std.time.ns_per_ms) {
+                        return;
+                    }
+                    st.last_card_click_idx = idx;
+                    st.last_card_click_ns = now_ns;
+                    if (std.mem.eql(u8, item.compat, "unsupported")) {
+                        setToast(st, .media_unsupported);
+                        return;
+                    }
+                    if (st.currentMediaPath()) |cp| st.pushHistory(cp);
                     worker.enqueueArgs(.apply_wallpaper, item.path, st.targetOutput(), .{ .urgent = true });
                 }
                 return;
@@ -641,6 +947,7 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 const idx = p.id - pages.ID_PL_ROW_BASE;
                 if (idx < st.playlists.items.len) {
                     st.selected_playlist_idx = idx;
+                    st.playlist_dirty = false;
                     st.scrollPtr(.playlist_entries).setImmediate(0);
                     st.syncPlaylistNameBuf();
                 }
@@ -665,8 +972,13 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 return;
             }
             if (p.id >= pages.ID_SET_SRC_REFRESH_BASE and p.id < pages.ID_SET_SRC_DELETE_BASE) {
+                const idx = p.id - pages.ID_SET_SRC_REFRESH_BASE;
                 st.invalidateThumbs();
-                worker.enqueue(.{ .kind = .rescan, .urgent = true });
+                if (idx < st.sources.items.len) {
+                    worker.enqueueArgs(.scan_source, st.sources.items[idx].id, null, .{ .urgent = true });
+                } else {
+                    worker.enqueue(.{ .kind = .rescan, .urgent = true });
+                }
                 return;
             }
             if (p.id >= pages.ID_SET_SRC_DELETE_BASE and p.id < pages.ID_DD_ITEM_BASE) {
@@ -701,10 +1013,24 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 pages.ID_WIN_MIN => win.minimize(),
                 pages.ID_WIN_MAX => win.toggleMaximize(),
                 pages.ID_WIN_CLOSE => win.open = false,
-                pages.ID_HDR_REFRESH, pages.ID_DISP_REFRESH, pages.ID_SET_RESCAN => {
+                pages.ID_HDR_REFRESH, pages.ID_SET_RESCAN => {
                     st.invalidateThumbs();
                     worker.enqueue(.{ .kind = .rescan, .urgent = true });
                     worker.enqueue(.{ .kind = .refresh_all, .urgent = true });
+                },
+                pages.ID_DISP_REFRESH => {
+                    worker.enqueue(.{ .kind = .refresh_outputs, .urgent = true });
+                },
+                pages.ID_LIB_EMPTY_ACTION => {
+                    if (st.media.items.len > 0) {
+                        st.search_len = 0;
+                        st.prefs.filter = "all";
+                        st.rebuildFiltered();
+                        st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
+                    } else {
+                        st.page = .settings;
+                        st.invalidateAllScrolls();
+                    }
                 },
                 pages.ID_HDR_PAUSE => worker.enqueue(.{ .kind = if (st.paused) .resume_play else .pause, .urgent = true }),
                 pages.ID_HDR_NEXT => worker.enqueue(.{ .kind = .next, .urgent = true }),
@@ -736,7 +1062,12 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 },
                 pages.ID_DET_APPLY => {
                     if (st.selectedItem()) |it| {
-                        worker.enqueueArgs(.apply_wallpaper, it.path, st.targetOutput(), .{ .urgent = true });
+                        if (std.mem.eql(u8, it.compat, "unsupported")) {
+                            setToast(st, .media_unsupported);
+                            return;
+                        }
+                        if (st.currentMediaPath()) |cp| st.pushHistory(cp);
+                        enqueueApplyWallpaperWithTransform(st, worker, it.path);
                     }
                 },
                 pages.ID_DET_FAV => {
@@ -754,7 +1085,8 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 pages.ID_DET_BRI_SLIDER => {
                     st.dragging_id = pages.ID_DET_BRI_SLIDER;
                     const t = std.math.clamp((p.x - st.bri_slider_x) / @max(1.0, st.bri_slider_w), 0.0, 1.0);
-                    pushTransform(st, worker, .{ .brightness = @round((0.10 + t * 0.90) * 20.0) / 20.0 });
+                    const val = std.math.clamp(@round((0.10 + t * 1.40) * 20.0) / 20.0, core.config.MIN_BRIGHTNESS, core.config.MAX_BRIGHTNESS);
+                    pushTransformDebounced(st, worker, .{ .brightness = val }, now_ns);
                 },
                 pages.ID_DET_ZOOM_DEC => pushTransform(st, worker, .{ .zoom = @max(0.25, st.zoom - 0.05) }),
                 pages.ID_DET_ZOOM_INC => pushTransform(st, worker, .{ .zoom = @min(4.0, st.zoom + 0.05) }),
@@ -767,6 +1099,8 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 pages.ID_DET_PREPARE => {
                     if (st.selectedItem()) |it| {
                         st.prepare_active = true;
+                        st.prepare_progress = 0;
+                        st.setPreparePath(it.path);
                         worker.enqueueArgs(.prepare_media, it.path, null, .{ .urgent = true });
                     }
                 },
@@ -774,9 +1108,16 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                     if (st.ctx_menu_idx) |cidx| if (cidx < st.media.items.len) {
                         const it = &st.media.items[cidx];
                         if (p.id == pages.ID_CTX_APPLY or p.id == pages.ID_CTX_PIN) {
-                            worker.enqueueArgs(.apply_wallpaper, it.path, null, .{ .pin = p.id == pages.ID_CTX_PIN, .urgent = true });
+                            if (std.mem.eql(u8, it.compat, "unsupported")) {
+                                setToast(st, .media_unsupported);
+                            } else {
+                                if (st.currentMediaPath()) |cp| st.pushHistory(cp);
+                                worker.enqueueArgs(.apply_wallpaper, it.path, st.targetOutput(), .{ .pin = p.id == pages.ID_CTX_PIN, .urgent = true });
+                            }
                         } else if (p.id == pages.ID_CTX_PREPARE) {
                             st.prepare_active = true;
+                            st.prepare_progress = 0;
+                            st.setPreparePath(it.path);
                             worker.enqueueArgs(.prepare_media, it.path, null, .{ .urgent = true });
                         } else if (p.id == pages.ID_CTX_FAV) {
                             st.toggleFavorite(it.id);
@@ -789,38 +1130,64 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                     st.ctx_menu_idx = null;
                 },
                 pages.ID_PL_NEW => {
+                    st.playlist_dirty = false;
                     worker.enqueue(.{ .kind = .create_playlist, .static_arg = st.t("新播放列表", "New Playlist"), .urgent = true });
                 },
                 pages.ID_PL_NAME_INPUT => st.focused = .pl_name,
                 pages.ID_PL_ADD_SEL => {
                     if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) if (st.selectedItem()) |it| {
+                        for (st.playlists.items[pi].entries.items) |ex| {
+                            if (std.mem.eql(u8, ex, it.path)) {
+                                setToast(st, .pl_dup_entry);
+                                return;
+                            }
+                        }
                         const stored = core.pathguard.fmtInto(st.playlists_snap.ensure(st.gpa), "{s}", .{it.path}) catch return;
                         st.playlists.items[pi].entries.append(st.gpa, stored) catch {};
+                        st.playlist_dirty = true;
                     };
                 },
                 pages.ID_PL_CLEAR => {
                     if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) {
                         st.playlists.items[pi].entries.clearRetainingCapacity();
+                        st.playlist_dirty = true;
                     };
                 },
                 pages.ID_PL_IV_DEC => {
                     if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) {
                         st.playlists.items[pi].interval_seconds = if (st.playlists.items[pi].interval_seconds > 30) st.playlists.items[pi].interval_seconds - 30 else 1;
+                        st.playlist_dirty = true;
                     };
                 },
                 pages.ID_PL_IV_INC => {
                     if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) {
                         st.playlists.items[pi].interval_seconds = @min(86400, st.playlists.items[pi].interval_seconds + 30);
+                        st.playlist_dirty = true;
                     };
                 },
                 pages.ID_PL_NO_REP => {
                     if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) {
                         st.playlists.items[pi].avoid_repeat = !st.playlists.items[pi].avoid_repeat;
+                        st.playlist_dirty = true;
                     };
                 },
-                pages.ID_PL_SAVE, pages.ID_PL_APPLY => saveSelectedPlaylist(st, worker),
+                pages.ID_PL_SAVE => {
+                    st.playlist_dirty = false;
+                    saveSelectedPlaylist(st, worker, false);
+                },
+                pages.ID_PL_APPLY => {
+                    st.playlist_dirty = false;
+                    saveSelectedPlaylist(st, worker, true);
+                },
                 pages.ID_PL_DELETE => {
                     if (st.selected_playlist_idx) |idx| if (idx < st.playlists.items.len) {
+                        st.confirm_delete_playlist = true;
+                    };
+                },
+                pages.ID_PL_CONFIRM_DELETE => {
+                    st.confirm_delete_playlist = false;
+                    if (st.selected_playlist_idx) |idx| if (idx < st.playlists.items.len) {
+                        st.playlist_dirty = false;
                         worker.enqueueArgs(.delete_playlist, st.playlists.items[idx].id, null, .{ .urgent = true });
                         st.selected_playlist_idx = null;
                     };
@@ -893,6 +1260,10 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                     st.config.pause_on_fullscreen = !st.config.pause_on_fullscreen;
                     st.settings_dirty = true;
                 },
+                pages.ID_SET_MAXIMIZED => {
+                    st.config.pause_on_maximized = !st.config.pause_on_maximized;
+                    st.settings_dirty = true;
+                },
                 pages.ID_SET_DPMS => {
                     st.config.pause_when_display_off = !st.config.pause_when_display_off;
                     st.settings_dirty = true;
@@ -910,6 +1281,10 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                     st.settings_dirty = true;
                 },
                 pages.ID_SET_APPLY => {
+                    if (st.config.pause_when_gpu_memory_above > 0 and st.config.pause_when_gpu_memory_above <= st.config.resume_when_gpu_memory_below) {
+                        setToast(st, .vram_invalid);
+                        return;
+                    }
                     applyTextBuffersToConfig(st);
                     st.settings_dirty = false;
                     enqueueApplySettings(st, worker);
@@ -928,10 +1303,12 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 pages.ID_MODAL_CLOSE => {
                     st.show_shortcuts = false;
                     st.show_about_modal = false;
+                    st.confirm_delete_playlist = false;
                     st.ctx_menu_idx = null;
                 },
                 pages.ID_NOTICE_CLOSE => {
                     st.offline_notice = false;
+                    st.clearErrorNotice();
                 },
                 pages.ID_NOTICE_ACTION => {
                     if (!st.daemon_online and st.persona == .user) {
@@ -948,6 +1325,8 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
 fn isDropdownId(id: u32) bool {
     return switch (id) {
         pages.ID_SET_LOCALE,
+        pages.ID_SET_HW_DECODE,
+        pages.ID_SET_PREF_DECODER,
         pages.ID_SET_DMABUF_RGB,
         pages.ID_SET_TONEMAP,
         pages.ID_SET_ENCODER,
@@ -982,6 +1361,20 @@ fn applyDropdownChoice(
                 .@"zh-Hans" => .locale_zh,
                 .@"en-US" => .locale_en,
             });
+        },
+        pages.ID_SET_HW_DECODE => {
+            const opts = [_][]const u8{ "auto", "required", "off" };
+            if (idx < opts.len) {
+                st.config.hardware_decode = opts[idx];
+                st.settings_dirty = true;
+            }
+        },
+        pages.ID_SET_PREF_DECODER => {
+            const opts = [_][]const u8{ "auto", "vulkan", "vaapi", "software" };
+            if (idx < opts.len) {
+                st.config.preferred_decoder = opts[idx];
+                st.settings_dirty = true;
+            }
         },
         pages.ID_SET_DMABUF_RGB => {
             const opts = [_][]const u8{ "auto", "always", "never" };
@@ -1023,7 +1416,7 @@ fn applyDropdownChoice(
                 st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
             }
         },
-        pages.ID_DET_OUTPUT => if (idx <= st.channels.items.len) {
+        pages.ID_DET_OUTPUT => if (idx <= st.connectedOutputCount()) {
             st.active_output_idx = idx;
             if (st.targetOutput()) |o| if (st.config.findOutput(o)) |oc| {
                 st.fit = oc.fit;
@@ -1044,17 +1437,20 @@ fn applyDropdownChoice(
         },
         pages.ID_PL_MODE => if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) {
             st.playlists.items[pi].order = if (idx == 1) "random" else "sequential";
+            st.playlist_dirty = true;
         },
         pages.ID_PL_VID_END => if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) {
             st.playlists.items[pi].video_end = if (idx == 1) "loop" else "next";
+            st.playlist_dirty = true;
         },
         pages.ID_PL_OUTPUT => if (st.selected_playlist_idx) |pi| if (pi < st.playlists.items.len) {
             const pl = &st.playlists.items[pi];
             if (idx == 0) {
                 pl.output = null;
-            } else if (idx - 1 < st.channels.items.len) {
-                const o = st.channels.items[idx - 1].output;
+                st.playlist_dirty = true;
+            } else if (st.connectedOutputNameAt(idx - 1)) |o| {
                 pl.output = core.pathguard.fmtInto(st.playlists_snap.ensure(st.gpa), "{s}", .{o}) catch null;
+                st.playlist_dirty = true;
             }
         },
         else => {},
@@ -1066,6 +1462,18 @@ fn enqueueSvc(worker: *ipc_worker.IpcWorker, act: []const u8) void {
 fn setToast(st: *state_mod.AppState, kind: state_mod.ToastKind) void {
     st.toast_kind = kind;
     st.toast_until_ns = loop.monoNs() + 4 * std.time.ns_per_s;
+}
+fn recordErrorFeedback(st: *state_mod.AppState, msg: []const u8, now_ns: u64) void {
+    st.setErrorNotice(msg);
+    const same_recent = st.last_err_toast_len == msg.len and
+        std.mem.eql(u8, st.last_err_toast_buf[0..st.last_err_toast_len], msg) and
+        now_ns -| st.last_err_toast_ns < 5 * std.time.ns_per_s;
+    if (!same_recent) {
+        st.last_err_toast_len = core.pathguard.copyToBuf(&st.last_err_toast_buf, msg);
+        st.last_err_toast_ns = now_ns;
+        st.custom_toast_len = core.pathguard.copyToBuf(&st.custom_toast_buf, msg);
+        setToast(st, .custom_error);
+    }
 }
 fn focusedBuf(st: *state_mod.AppState) ?struct { buf: []u8, len: *usize } {
     return switch (st.focused) {
@@ -1084,28 +1492,38 @@ fn appendFocusedText(st: *state_mod.AppState, txt: []const u8) void {
     const n = @min(room, txt.len);
     if (n == 0) return;
     fb.len.* += if (std.fmt.bufPrint(fb.buf[fb.len.*..][0..n], "{s}", .{txt[0..n]})) |s| s.len else |_| 0;
-    if (st.focused == .search) st.rebuildFiltered() else if (st.focused != .src_path and st.focused != .pl_name) {
+    if (st.focused == .search) st.rebuildFiltered() else if (st.focused == .pl_name) {
+        st.playlist_dirty = true;
+    } else if (st.focused != .src_path) {
         st.settings_dirty = true;
     }
 }
 fn popFocusedText(st: *state_mod.AppState) void {
     const fb = focusedBuf(st) orelse return;
     state_mod.popUtf8(fb.buf, fb.len);
-    if (st.focused == .search) st.rebuildFiltered() else if (st.focused != .src_path and st.focused != .pl_name) {
+    if (st.focused == .search) st.rebuildFiltered() else if (st.focused == .pl_name) {
+        st.playlist_dirty = true;
+    } else if (st.focused != .src_path) {
         st.settings_dirty = true;
     }
 }
 fn clearFocusedText(st: *state_mod.AppState) void {
     const fb = focusedBuf(st) orelse return;
     fb.len.* = 0;
-    if (st.focused == .search) st.rebuildFiltered();
+    if (st.focused == .search) st.rebuildFiltered() else if (st.focused == .pl_name) {
+        st.playlist_dirty = true;
+    } else if (st.focused != .src_path) {
+        st.settings_dirty = true;
+    }
 }
 fn applyTextBuffersToConfig(st: *state_mod.AppState) void {
-    if (st.vaapi_len > 0) {
-        if (st.config.intern(st.vaapi_buf[0..st.vaapi_len])) |v| {
-            st.config.video_vaapi = v;
-        } else |_| {}
-    }
+    const vt = std.mem.trim(u8, st.vaapi_buf[0..st.vaapi_len], " \t\r\n");
+    if (vt.len == 0) {
+        st.config.video_vaapi = "auto";
+        st.vaapi_len = core.pathguard.copyToBuf(&st.vaapi_buf, "auto");
+    } else if (st.config.intern(vt)) |v| {
+        st.config.video_vaapi = v;
+    } else |_| {}
     splitCsvInto(st.gpa, &st.config, &st.config.game_processes, st.games_buf[0..st.games_len]);
     splitCsvInto(st.gpa, &st.config, &st.config.game_ignore_processes, st.ignore_buf[0..st.ignore_len]);
 }
@@ -1123,12 +1541,16 @@ fn enqueueApplySettings(st: *const state_mod.AppState, worker: *ipc_worker.IpcWo
     const w = &sb.writer;
     const ok = blk: {
         w.print(
-            "{{\"slideshow_interval_seconds\":{d},\"pause_on_fullscreen\":{},\"pause_when_display_off\":{},\"detect_games\":{},\"pause_on_battery\":{},\"reduce_load_on_cpu_pressure\":{},\"pause_when_gpu_memory_above\":{d},\"resume_when_gpu_memory_below\":{d},\"hdr_peak_nits\":{d}",
+            "{{\"slideshow_interval_seconds\":{d},\"pause_on_fullscreen\":{},\"pause_on_maximized\":{},\"pause_when_display_off\":{},\"detect_games\":{},\"pause_on_battery\":{},\"reduce_load_on_cpu_pressure\":{},\"pause_when_gpu_memory_above\":{d},\"resume_when_gpu_memory_below\":{d},\"hdr_peak_nits\":{d}",
             .{
-                co.slideshow_interval_seconds,  co.pause_on_fullscreen,         co.pause_when_display_off,       co.detect_games,  co.pause_on_battery,
-                co.reduce_load_on_cpu_pressure, co.pause_when_gpu_memory_above, co.resume_when_gpu_memory_below, co.hdr_peak_nits,
+                co.slideshow_interval_seconds, co.pause_on_fullscreen,         co.pause_on_maximized,          co.pause_when_display_off,       co.detect_games,
+                co.pause_on_battery,           co.reduce_load_on_cpu_pressure, co.pause_when_gpu_memory_above, co.resume_when_gpu_memory_below, co.hdr_peak_nits,
             },
         ) catch break :blk false;
+        w.writeAll(",\"hardware_decode\":") catch break :blk false;
+        core.config.writeJsonStr(w, co.hardware_decode) catch break :blk false;
+        w.writeAll(",\"preferred_decoder\":") catch break :blk false;
+        core.config.writeJsonStr(w, co.preferred_decoder) catch break :blk false;
         w.writeAll(",\"video_dmabuf_rgb\":") catch break :blk false;
         core.config.writeJsonStr(w, co.video_dmabuf_rgb) catch break :blk false;
         w.writeAll(",\"video_vaapi\":") catch break :blk false;
@@ -1168,7 +1590,7 @@ fn enqueueApplySettings(st: *const state_mod.AppState, worker: *ipc_worker.IpcWo
     };
     worker.enqueue(.{ .kind = .apply_settings, .arg1 = settings_json, .arg2 = media_opts, .urgent = true });
 }
-fn saveSelectedPlaylist(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker) void {
+fn saveSelectedPlaylist(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker, apply_now: bool) void {
     const pi = st.selected_playlist_idx orelse return;
     if (pi >= st.playlists.items.len) return;
     const pl = &st.playlists.items[pi];
@@ -1203,7 +1625,14 @@ fn saveSelectedPlaylist(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker) 
         pb.deinit();
         return;
     }
-    if (pb.toOwnedSlice()) |pd| worker.enqueue(.{ .kind = .save_playlist, .arg1 = pd, .urgent = true }) else |_| pb.deinit();
+    if (pb.toOwnedSlice()) |pd| {
+        if (apply_now) {
+            const first: ?[]u8 = if (pl.entries.items.len > 0) (core.pathguard.fmtInto(st.gpa, "{s}", .{pl.entries.items[0]}) catch null) else null;
+            worker.enqueue(.{ .kind = .apply_playlist_start, .arg1 = pd, .arg2 = first, .urgent = true });
+        } else {
+            worker.enqueue(.{ .kind = .save_playlist, .arg1 = pd, .urgent = true });
+        }
+    } else |_| pb.deinit();
 }
 fn autostartPathBuf(buf: []u8, env: *const std.process.Environ.Map) ?[:0]const u8 {
     if (env.get("XDG_CONFIG_HOME")) |x| if (x.len > 0) return core.pathguard.fmtZ(buf, "{s}/autostart/liuguang-gui.desktop", .{x}) catch null;
@@ -1234,19 +1663,79 @@ const TransformPatch = struct {
     rotation: ?core.config.Rotation = null,
     brightness: ?f64 = null,
 };
-fn pushTransform(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker, patch: TransformPatch) void {
+fn applyTransformPatch(st: *state_mod.AppState, patch: TransformPatch) void {
     if (patch.fit) |v| st.fit = v;
     if (patch.zoom) |v| st.zoom = v;
     if (patch.offset_x) |v| st.offset_x = v;
     if (patch.offset_y) |v| st.offset_y = v;
     if (patch.rotation) |v| st.rotation = v;
-    if (patch.brightness) |v| st.brightness = v;
-    const json = core.pathguard.fmtInto(
-        st.gpa,
-        "{{\"fit\":\"{s}\",\"zoom\":{d:.2},\"offset_x\":{d:.1},\"offset_y\":{d:.1},\"rotation\":\"{s}\",\"brightness\":{d:.2}}}",
-        .{ st.fit.wire(), st.zoom, st.offset_x, st.offset_y, st.rotation.wire(), st.brightness },
-    ) catch return;
-    worker.enqueue(.{ .kind = .set_transform, .arg1 = json, .urgent = true });
+    if (patch.brightness) |v| st.brightness = std.math.clamp(v, core.config.MIN_BRIGHTNESS, core.config.MAX_BRIGHTNESS);
+}
+fn flushPendingTransform(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker, now_ns: u64) void {
+    st.transform_pending = false;
+    st.transform_last_send_ns = now_ns;
+    var pb: std.Io.Writer.Allocating = .init(st.gpa);
+    const w = &pb.writer;
+    const ok = blk: {
+        w.writeByte('{') catch break :blk false;
+        if (st.targetOutput()) |o| {
+            w.writeAll("\"output\":") catch break :blk false;
+            core.config.writeJsonStr(w, o) catch break :blk false;
+            w.writeByte(',') catch break :blk false;
+        }
+        w.print(
+            "\"fit\":\"{s}\",\"zoom\":{d:.2},\"offset_x\":{d:.1},\"offset_y\":{d:.1},\"rotation\":{d},\"brightness\":{d:.2}}}",
+            .{ st.fit.wire(), st.zoom, st.offset_x, st.offset_y, @backingInt(st.rotation), st.brightness },
+        ) catch break :blk false;
+        break :blk true;
+    };
+    if (!ok) {
+        pb.deinit();
+        return;
+    }
+    if (pb.toOwnedSlice()) |json| worker.enqueue(.{ .kind = .set_transform, .arg1 = json, .urgent = true }) else |_| pb.deinit();
+}
+fn pushTransform(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker, patch: TransformPatch) void {
+    applyTransformPatch(st, patch);
+    flushPendingTransform(st, worker, loop.monoNs());
+}
+fn pushTransformDebounced(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker, patch: TransformPatch, now_ns: u64) void {
+    applyTransformPatch(st, patch);
+    if (now_ns -| st.transform_last_send_ns >= 65 * std.time.ns_per_ms) {
+        flushPendingTransform(st, worker, now_ns);
+    } else {
+        st.transform_pending = true;
+    }
+}
+fn enqueueApplyWallpaperWithTransform(st: *const state_mod.AppState, worker: *ipc_worker.IpcWorker, path: []const u8) void {
+    var pb: std.Io.Writer.Allocating = .init(st.gpa);
+    const w = &pb.writer;
+    const ok = blk: {
+        w.writeAll("{\"path\":") catch break :blk false;
+        core.config.writeJsonStr(w, path) catch break :blk false;
+        if (st.targetOutput()) |o| {
+            w.writeAll(",\"output\":") catch break :blk false;
+            core.config.writeJsonStr(w, o) catch break :blk false;
+        }
+        w.print(
+            ",\"fit\":\"{s}\",\"zoom\":{d:.2},\"offset_x\":{d:.1},\"offset_y\":{d:.1},\"rotation\":{d},\"brightness\":{d:.2}}}",
+            .{ st.fit.wire(), st.zoom, st.offset_x, st.offset_y, @backingInt(st.rotation), st.brightness },
+        ) catch break :blk false;
+        break :blk true;
+    };
+    if (!ok) {
+        pb.deinit();
+        return;
+    }
+    const json = pb.toOwnedSlice() catch {
+        pb.deinit();
+        return;
+    };
+    const path_copy = core.pathguard.fmtInto(st.gpa, "{s}", .{path}) catch {
+        st.gpa.free(json);
+        return;
+    };
+    worker.enqueue(.{ .kind = .apply_wallpaper, .arg1 = json, .arg2 = path_copy, .urgent = true });
 }
 
 fn parseResObjArena(arena: std.mem.Allocator, raw: []const u8) ?std.json.ObjectMap {
@@ -1260,6 +1749,38 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
         .daemon_offline => {
             st.daemon_online = false;
             st.offline_notice = true;
+        },
+        .outputs_json => |raw| {
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            const res = parseResObjArena(arena.allocator(), raw) orelse {
+                arena.deinit();
+                gpa.free(raw);
+                return;
+            };
+            const arr = res.get("outputs") orelse {
+                arena.deinit();
+                gpa.free(raw);
+                return;
+            };
+            if (arr != .array) {
+                arena.deinit();
+                gpa.free(raw);
+                return;
+            }
+            st.outputs_snap.take(gpa, raw, arena);
+            st.outputs.clearRetainingCapacity();
+            for (arr.array.items) |it| {
+                if (it != .object) continue;
+                const oo = it.object;
+                st.outputs.append(gpa, .{
+                    .name = ju.getStr(oo, "name", ""),
+                    .connected = if (oo.get("connected") != null) ju.getBool(oo, "connected") else true,
+                    .mode = ju.getStr(oo, "mode", "preferred"),
+                    .width = @intCast(ju.getU64(oo, "width")),
+                    .height = @intCast(ju.getU64(oo, "height")),
+                    .state = ju.getStr(oo, "state", "Idle"),
+                }) catch {};
+            }
         },
         .status_json => |raw| {
             st.daemon_online = true;
@@ -1395,6 +1916,10 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
             }
         },
         .playlists_json => |raw| {
+            if (st.playlist_dirty) {
+                gpa.free(raw);
+                return;
+            }
             var arena = std.heap.ArenaAllocator.init(gpa);
             const res = parseResObjArena(arena.allocator(), raw) orelse {
                 arena.deinit();
@@ -1476,10 +2001,30 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
             if (ps.state == .ready) {
                 st.prepare_active = false;
                 setToast(st, .prepare_ready);
+                if (st.pending_apply_len > 0) {
+                    var pbuf: [4096]u8 = undefined;
+                    const pn = core.pathguard.copyToBuf(&pbuf, st.pendingApplyPath());
+                    st.pending_apply_len = 0;
+                    if (pn > 0) worker.enqueueArgs(.apply_wallpaper, pbuf[0..pn], st.targetOutput(), .{ .urgent = true });
+                }
             } else if (ps.state == .failed) {
                 st.prepare_active = false;
+                st.pending_apply_len = 0;
                 setToast(st, .prepare_failed);
             }
+        },
+        .needs_preparation => |mp| {
+            defer gpa.free(mp);
+            st.prepare_active = true;
+            st.prepare_progress = 0;
+            st.setPreparePath(mp);
+            st.setPendingApplyPath(mp);
+            setToast(st, .media_preparing);
+            worker.enqueueArgs(.prepare_media, mp, null, .{ .urgent = false });
+        },
+        .rpc_error => |msg| {
+            defer gpa.free(msg);
+            recordErrorFeedback(st, msg, now_ns);
         },
         .thumb => |t| {
             defer worker.freeReply(rep);
@@ -1499,5 +2044,6 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
 test {
     _ = grid_mod;
     _ = virtual;
+    _ = state_mod;
     _ = @import("theme.zig");
 }

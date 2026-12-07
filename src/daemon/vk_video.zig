@@ -97,54 +97,188 @@ pub fn drmNodeMatchesMainDev(node_z: [*:0]const u8, main_dev: u64) bool {
     }
     return false;
 }
+pub fn readSysfsVendor(path_z: [*:0]const u8) u32 {
+    const rc = linux.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return 0;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    var vb: [16]u8 = @splat(0);
+    const nr = linux.read(fd, &vb, vb.len);
+    if (linux.errno(nr) != .SUCCESS or nr == 0) return 0;
+    const vs = std.mem.trim(u8, vb[0..nr], " \t\r\n");
+    return std.fmt.parseInt(u32, vs, 0) catch 0;
+}
+
+fn readSmallSysfsFile(path_z: [*:0]const u8, out: []u8) ?[]const u8 {
+    const rc = linux.open(path_z, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return null;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const nr = linux.read(fd, out.ptr, out.len);
+    if (linux.errno(nr) != .SUCCESS or nr == 0) return null;
+    return std.mem.trim(u8, out[0..nr], " \t\r\n");
+}
+
+pub fn readConnectedDisplayVendorId() u32 {
+    const dp = opendir("/sys/class/drm") orelse return 0;
+    defer _ = closedir(dp);
+    while (readdir(dp)) |ent| {
+        const nm = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
+        if (!std.mem.startsWith(u8, nm, "card")) continue;
+        const dash = std.mem.indexOfScalar(u8, nm, '-') orelse continue;
+        if (dash <= 4) continue;
+        var sp: [160]u8 = undefined;
+        const st_z = std.fmt.bufPrintSentinel(&sp, "/sys/class/drm/{s}/status", .{nm}, 0) catch continue;
+        var sb: [32]u8 = undefined;
+        const status = readSmallSysfsFile(st_z.ptr, &sb) orelse continue;
+        if (!std.mem.eql(u8, status, "connected")) continue;
+        const card = nm[0..dash];
+        const v = readDrmVendorId(card);
+        if (v != 0) return v;
+    }
+    return 0;
+}
+
+pub fn drmNodeMatchesConnectedCard(node_z: [*:0]const u8) bool {
+    const base = std.fs.path.basename(std.mem.span(node_z));
+    if (base.len == 0) return false;
+    var dev_path_buf: [128]u8 = undefined;
+    const dev_path = std.fmt.bufPrintSentinel(&dev_path_buf, "/sys/class/drm/{s}/device", .{base}, 0) catch return false;
+    var dev_st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, dev_path.ptr, 0, .{ .INO = true }, &dev_st)) != .SUCCESS) return false;
+    const dp = opendir("/sys/class/drm") orelse return false;
+    defer _ = closedir(dp);
+    while (readdir(dp)) |ent| {
+        const nm = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
+        if (!std.mem.startsWith(u8, nm, "card")) continue;
+        const dash = std.mem.indexOfScalar(u8, nm, '-') orelse continue;
+        if (dash <= 4) continue;
+        var sp: [160]u8 = undefined;
+        const st_z = std.fmt.bufPrintSentinel(&sp, "/sys/class/drm/{s}/status", .{nm}, 0) catch continue;
+        var sb: [32]u8 = undefined;
+        const status = readSmallSysfsFile(st_z.ptr, &sb) orelse continue;
+        if (!std.mem.eql(u8, status, "connected")) continue;
+        var cdev_buf: [96]u8 = undefined;
+        const cdev_p = std.fmt.bufPrintSentinel(&cdev_buf, "/sys/class/drm/{s}/device", .{nm[0..dash]}, 0) catch continue;
+        var cdev_st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, cdev_p.ptr, 0, .{ .INO = true }, &cdev_st)) != .SUCCESS) continue;
+        if (cdev_st.ino == dev_st.ino and cdev_st.dev_major == dev_st.dev_major and cdev_st.dev_minor == dev_st.dev_minor) return true;
+    }
+    return false;
+}
+
+/// Resolves the target GPU PCI vendor ID purely via sysfs (zero dlopen, zero DRM ioctl).
+pub fn resolveTargetVendorId(explicit_node: []const u8, main_dev: u64, fallback_vendor: u32) u32 {
+    if (explicit_node.len > 0) {
+        const v = readDrmVendorId(explicit_node);
+        if (v != 0) return v;
+    }
+    if (main_dev != 0) {
+        const maj = ((main_dev >> 8) & 0xfff) | ((main_dev >> 32) & ~@as(u64, 0xfff));
+        const min = (main_dev & 0xff) | ((main_dev >> 12) & ~@as(u64, 0xff));
+        var vp: [96]u8 = undefined;
+        if (std.fmt.bufPrintSentinel(&vp, "/sys/dev/char/{d}:{d}/device/vendor", .{ maj, min }, 0)) |p| {
+            const v = readSysfsVendor(p.ptr);
+            if (v != 0) return v;
+        } else |_| {}
+    }
+    const conn_v = readConnectedDisplayVendorId();
+    if (conn_v != 0) return conn_v;
+    return fallback_vendor;
+}
+
+fn icdMatchesVendor(name: []const u8, vendor_id: u32) bool {
+    return switch (vendor_id) {
+        0x1002 => std.mem.indexOf(u8, name, "radeon") != null or std.mem.indexOf(u8, name, "amd") != null,
+        0x10de => std.mem.indexOf(u8, name, "nvidia") != null or std.mem.indexOf(u8, name, "nouveau") != null or std.mem.indexOf(u8, name, "nvk") != null,
+        0x8086 => std.mem.indexOf(u8, name, "intel") != null,
+        0x1af4 => std.mem.indexOf(u8, name, "virtio") != null,
+        else => false,
+    };
+}
+
+/// Single-threaded startup helper: blocks software/LLVM Vulkan ICDs and narrows VK_DRIVER_FILES to active hardware GPU(s).
+pub fn initVulkanLoaderEnv(render_node: []const u8) void {
+    _ = setenv("VK_LOADER_DRIVERS_DISABLE", "*lvp*,*lavapipe*,*swiftshader*,*gfxstream*", 0);
+    filterVulkanIcd(render_node);
+}
+
 /// Filters Vulkan ICDs to present hardware GPU vendors (AMD/NVIDIA/Intel), blocking lavapipe/swiftshader so libLLVM is never mapped.
 pub fn filterVulkanIcd(render_node: []const u8) void {
-    if (getenv("VK_DRIVER_FILES") != null or getenv("VK_ICD_FILENAMES") != null) return;
+    if (getenv("VK_DRIVER_FILES") != null or getenv("VK_ICD_FILENAMES") != null or getenv("VK_LOADER_DRIVERS_SELECT") != null) return;
     var has_amd = false;
     var has_nv = false;
     var has_intel = false;
-    const recordVendor = struct {
-        fn f(node: []const u8, amd: *bool, nv: *bool, intel: *bool) void {
-            switch (readDrmVendorId(node)) {
+    var has_virtio = false;
+    const recordId = struct {
+        fn f(vid: u32, amd: *bool, nv: *bool, intel: *bool, virtio: *bool) void {
+            switch (vid) {
                 0x1002 => amd.* = true,
                 0x10de => nv.* = true,
                 0x8086 => intel.* = true,
+                0x1af4 => virtio.* = true,
                 else => {},
             }
         }
     }.f;
-    if (render_node.len > 0) {
-        recordVendor(render_node, &has_amd, &has_nv, &has_intel);
+    const target_vid = resolveTargetVendorId(render_node, 0, 0);
+    if (target_vid != 0) {
+        recordId(target_vid, &has_amd, &has_nv, &has_intel, &has_virtio);
     } else if (opendir("/sys/class/drm")) |dp| {
         defer _ = closedir(dp);
         while (readdir(dp)) |ent| {
             const nm = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
-            if (std.mem.startsWith(u8, nm, "renderD")) recordVendor(nm, &has_amd, &has_nv, &has_intel);
+            if (std.mem.startsWith(u8, nm, "renderD")) recordId(readDrmVendorId(nm), &has_amd, &has_nv, &has_intel, &has_virtio);
         }
     }
-    const any_v = has_amd or has_nv or has_intel;
-    const dirs = [_][*:0]const u8{ "/run/opengl-driver/share/vulkan/icd.d", "/etc/vulkan/icd.d", "/usr/share/vulkan/icd.d" };
-    var out: [768]u8 = @splat(0);
+    const any_v = has_amd or has_nv or has_intel or has_virtio;
+    const dirs = [_][*:0]const u8{
+        "/run/opengl-driver/share/vulkan/icd.d",
+        "/etc/vulkan/icd.d",
+        "/usr/local/share/vulkan/icd.d",
+        "/usr/share/vulkan/icd.d",
+    };
+    var out: [1024]u8 = @splat(0);
     var out_len: usize = 0;
-    for (dirs) |dir_z| {
-        const dp = opendir(dir_z) orelse continue;
-        defer _ = closedir(dp);
-        const dir_s = std.mem.span(dir_z);
-        while (readdir(dp)) |ent| {
-            const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
-            if (!std.mem.endsWith(u8, name, ".json") or std.mem.indexOf(u8, name, "i686") != null) continue;
-            if (std.mem.indexOf(u8, name, "lvp") != null or std.mem.indexOf(u8, name, "lavapipe") != null or std.mem.indexOf(u8, name, "swiftshader") != null) continue;
-            if (any_v) {
-                const m_amd = has_amd and (std.mem.indexOf(u8, name, "radeon") != null or std.mem.indexOf(u8, name, "amd") != null);
-                const m_nv = has_nv and std.mem.indexOf(u8, name, "nvidia") != null;
-                const m_in = has_intel and std.mem.indexOf(u8, name, "intel") != null;
-                if (!m_amd and !m_nv and !m_in) continue;
+    var seen_names: [32][96]u8 = undefined;
+    var seen_lens: [32]usize = @splat(0);
+    var seen_cnt: usize = 0;
+    var pass: u8 = 0;
+    while (pass < 2 and out_len == 0) : (pass += 1) {
+        const filter_vendor = (pass == 0 and any_v);
+        seen_cnt = 0;
+        for (dirs) |dir_z| {
+            const dp = opendir(dir_z) orelse continue;
+            defer _ = closedir(dp);
+            const dir_s = std.mem.span(dir_z);
+            while (readdir(dp)) |ent| {
+                const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
+                if (!std.mem.endsWith(u8, name, ".json") or std.mem.indexOf(u8, name, "i686") != null) continue;
+                if (std.mem.indexOf(u8, name, "lvp") != null or std.mem.indexOf(u8, name, "lavapipe") != null or std.mem.indexOf(u8, name, "swiftshader") != null or std.mem.indexOf(u8, name, "gfxstream") != null) continue;
+                if (filter_vendor) {
+                    const m = (has_amd and icdMatchesVendor(name, 0x1002)) or
+                        (has_nv and icdMatchesVendor(name, 0x10de)) or
+                        (has_intel and icdMatchesVendor(name, 0x8086)) or
+                        (has_virtio and icdMatchesVendor(name, 0x1af4));
+                    if (!m) continue;
+                }
+                var dup = false;
+                for (0..seen_cnt) |si| {
+                    if (std.mem.eql(u8, seen_names[si][0..seen_lens[si]], name)) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (dup) continue;
+                if (seen_cnt < seen_names.len and name.len <= seen_names[0].len) {
+                    seen_lens[seen_cnt] = @import("core").pathguard.copyToBuf(&seen_names[seen_cnt], name);
+                    seen_cnt += 1;
+                }
+                const sep: []const u8 = if (out_len > 0) ":" else "";
+                const wrote = std.fmt.bufPrint(out[out_len .. out.len - 1], "{s}{s}/{s}", .{ sep, dir_s, name }) catch break;
+                out_len += wrote.len;
             }
-            const sep: []const u8 = if (out_len > 0) ":" else "";
-            const wrote = std.fmt.bufPrint(out[out_len .. out.len - 1], "{s}{s}/{s}", .{ sep, dir_s, name }) catch break;
-            out_len += wrote.len;
         }
-        if (out_len > 0) break;
     }
     if (out_len > 0) {
         out[out_len] = 0;
@@ -366,7 +500,6 @@ pub const VkVideoContext = struct {
         return self.available;
     }
     fn initDevice(self: *VkVideoContext, hints: DmabufHints) !void {
-        filterVulkanIcd(self.render_node[0..self.render_node_len]);
         self.lib = std.DynLib.open("libvulkan.so.1") catch return error.NoVulkan;
         self.fn_.getInstProc = self.lib.?.lookup(c.PFN_vkGetInstanceProcAddr, "vkGetInstanceProcAddr") orelse return error.MissingVkSym;
         self.fn_.createInstance = try loadInst(&self.fn_, null, c.PFN_vkCreateInstance, "vkCreateInstance");
@@ -699,10 +832,8 @@ pub const VkVideoContext = struct {
     }
     pub fn deinit(self: *VkVideoContext) void {
         self.unload();
-        if (self.lib) |*l| {
-            l.close();
-            self.lib = null;
-        }
+        // Keep libvulkan.so.1 mapped until process _exit to avoid SIGSEGV in detached driver threads / TLS destructors.
+        self.lib = null;
     }
 };
 

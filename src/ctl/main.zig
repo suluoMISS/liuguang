@@ -36,7 +36,7 @@ const help_text_zh =
     \\  outputs                              枚举显示输出（name\tconnected\tmode）
     \\  set <PATH> [--output NAME] [--fit cover|contain|stretch|center]
     \\             [--zoom N] [--offset-x N] [--offset-y N] [--rotation 0|90|180|270]
-    \\             [--brightness 0.1..1.0] [--pin|--no-pin]
+    \\             [--brightness 0.1..1.5] [--pin|--no-pin]
     \\  next [--output NAME]                 切换到下一项
     \\  pin [on|off|toggle] [--output NAME]  锁定/解锁当前项（省略参数则切换）
     \\  pause [--output NAME]                暂停播放
@@ -62,7 +62,7 @@ const help_text_en =
     \\  outputs                              List display outputs (name\tconnected\tmode)
     \\  set <PATH> [--output NAME] [--fit cover|contain|stretch|center]
     \\             [--zoom N] [--offset-x N] [--offset-y N] [--rotation 0|90|180|270]
-    \\             [--brightness 0.1..1.0] [--pin|--no-pin]
+    \\             [--brightness 0.1..1.5] [--pin|--no-pin]
     \\  next [--output NAME]                 Switch to the next item
     \\  pin [on|off|toggle] [--output NAME]  Pin/unpin current item (toggles if omitted)
     \\  pause [--output NAME]                Pause playback
@@ -192,12 +192,17 @@ fn run(
     }
     var sock_buf: [4096]u8 = undefined;
     const sock_path = socket_override orelse try persona.socketPathBuf(&sock_buf, env);
+    var cfg_buf: [4096]u8 = undefined;
+    const config_path = persona.configPathBuf(&cfg_buf, env) catch "";
     if (std.mem.eql(u8, cmd, "tui")) {
+        if (rest.len == 1 and std.mem.eql(u8, rest[0], "--dump")) {
+            return tui.dumpFrame(gpa, sock_path, prefs_path, config_path, media_dir_arg, lang_override, env, "120x32:1", out);
+        }
         if (rest.len == 2 and std.mem.eql(u8, rest[0], "--dump")) {
-            return tui.dumpFrame(gpa, sock_path, prefs_path, lang_override, env, rest[1], out);
+            return tui.dumpFrame(gpa, sock_path, prefs_path, config_path, media_dir_arg, lang_override, env, rest[1], out);
         }
         if (rest.len != 0) return usageErr(err, loc.pick(lang, "tui 不接受额外参数", "tui does not accept extra arguments"));
-        return tui.run(gpa, sock_path, prefs_path, lang_override, env);
+        return tui.run(gpa, sock_path, prefs_path, config_path, media_dir_arg, lang_override, env);
     }
     // Validate ALL CLI arguments BEFORE connecting to the daemon (exit code 2 wins over 3).
     var method: proto.Method = .status;
@@ -287,7 +292,7 @@ fn run(
             } else if (takeOpt(rest, &j, "--brightness")) |v| {
                 const sv = v orelse return usageErr(err, loc.pick(lang, "--brightness 需要数值", "--brightness requires a number"));
                 const b = parseFinite(sv) orelse return usageErr(err, loc.pick(lang, "--brightness 必须是有限数值", "--brightness must be a finite number"));
-                if (!(b >= cfg.MIN_BRIGHTNESS and b <= cfg.MAX_BRIGHTNESS)) return usageErr(err, loc.pick(lang, "--brightness 必须在 0.1..=1.0 之间", "--brightness must be between 0.1 and 1.0"));
+                if (!(b >= cfg.MIN_BRIGHTNESS and b <= cfg.MAX_BRIGHTNESS)) return usageErr(err, loc.pick(lang, "--brightness 必须在 0.1..=1.5 之间", "--brightness must be between 0.1 and 1.5"));
                 bri = b;
             } else if (std.mem.eql(u8, a, "--pin")) {
                 if (pin != null and pin.? == false) return usageErr(err, loc.pick(lang, "--pin 与 --no-pin 互斥", "--pin and --no-pin are mutually exclusive"));
@@ -568,9 +573,24 @@ fn printStatus(out: *std.Io.Writer, res: std.json.Value, lang: Lang) !void {
             try out.writeByte('\n');
             if (co.get("video")) |vv| if (vv == .object) {
                 const vo = vv.object;
-                try out.print("  video:   presented={d} fps={d:.1}\n", .{ jsonU64(vo, "presented"), ju.videoFps(vo) });
-                try out.print("  present: ok={d} fail={d}\n", .{ jsonU64(vo, "present_ok"), jsonU64(vo, "present_failures") });
-                try out.print("  dmabuf:  is_dmabuf={}\n", .{jsonBool(vo, "is_dmabuf")});
+                try out.print("  video:   presented={d} fps={d:.1} dropped_late={d} dropped_full={d} queue={d} last_pts_ms={d}\n", .{
+                    jsonU64(vo, "presented"),
+                    ju.videoFps(vo),
+                    jsonU64(vo, "dropped_late"),
+                    jsonU64(vo, "dropped_queue_full"),
+                    jsonU64(vo, "queue_len"),
+                    jsonU64(vo, "last_pts_ms"),
+                });
+                try out.print("  present: ok={d} fail={d} consecutive_fail={d}\n", .{
+                    jsonU64(vo, "present_ok"),
+                    jsonU64(vo, "present_failures"),
+                    jsonU64(vo, "present_failures_consecutive"),
+                });
+                try out.print("  dmabuf:  is_dmabuf={} fallbacks={d} keepalive={d}\n", .{
+                    jsonBool(vo, "is_dmabuf"),
+                    jsonU64(vo, "dmabuf_fallbacks"),
+                    jsonU64(vo, "dmabuf_keepalive_len"),
+                });
             };
         }
     };
@@ -660,4 +680,8 @@ test "ctl usage errors and bilingual language switching" {
     const c_unreach_en = try run(gpa, &env, &.{ "--lang", "en", "status", "--socket=/tmp/nonexistent-lg-xyz.sock" }, &out.writer, &err.writer);
     try std.testing.expectEqual(EXIT_UNAVAILABLE, c_unreach_en);
     try std.testing.expect(std.mem.indexOf(u8, err.written(), "cannot connect") != null);
+}
+
+test {
+    _ = tui;
 }

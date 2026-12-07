@@ -14,6 +14,8 @@ extern "c" fn malloc_trim(pad: usize) c_int;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 pub const ReqKind = enum {
     refresh_all,
+    refresh_media,
+    refresh_outputs,
     poll_live,
     apply_wallpaper,
     pause,
@@ -22,6 +24,7 @@ pub const ReqKind = enum {
     set_pinned,
     set_transform,
     rescan,
+    scan_source,
     reload,
     save_config,
     add_source,
@@ -30,6 +33,7 @@ pub const ReqKind = enum {
     prepare_media,
     create_playlist,
     save_playlist,
+    apply_playlist_start,
     delete_playlist,
     set_media_options,
     apply_settings,
@@ -64,6 +68,7 @@ pub const DecodedThumb = struct {
 pub const PrepareStatus = enum { running, ready, failed };
 pub const WorkerReply = union(enum) {
     status_json: []u8,
+    outputs_json: []u8,
     media_json: []u8,
     sources_json: []u8,
     playlists_json: []u8,
@@ -73,6 +78,8 @@ pub const WorkerReply = union(enum) {
     service_state: struct { active: bool, enabled: bool },
     picked_dir: []u8,
     prepare_state: struct { state: PrepareStatus, progress: u8 },
+    needs_preparation: []u8,
+    rpc_error: []u8,
     daemon_offline: void,
     toast: state_mod.ToastKind,
 };
@@ -91,6 +98,7 @@ pub const IpcWorker = struct {
     urgent_q: std.ArrayList(WorkReq) = .empty,
     thumb_q: std.ArrayList(WorkReq) = .empty,
     replies: std.ArrayList(WorkerReply) = .empty,
+    client: ?ipc.Client = null,
     thread: ?std.Thread = null,
     pub fn spawn(gpa: std.mem.Allocator, io: std.Io, socket_path: []const u8, config_path: []const u8, lang: core.locale.Lang) !*IpcWorker {
         const w = try gpa.create(IpcWorker);
@@ -119,6 +127,8 @@ pub const IpcWorker = struct {
         self.cond.broadcast(self.io);
         self.mu.unlock(self.io);
         if (self.thread) |t| t.join();
+        if (self.client) |*cl| cl.close();
+        self.client = null;
         for (self.urgent_q.items) |r| self.freeReq(r);
         self.urgent_q.deinit(self.gpa);
         for (self.thumb_q.items) |r| self.freeReq(r);
@@ -134,7 +144,7 @@ pub const IpcWorker = struct {
     }
     pub fn freeReply(self: *IpcWorker, rep: WorkerReply) void {
         switch (rep) {
-            .status_json, .media_json, .sources_json, .playlists_json, .metrics_json, .settings_json, .picked_dir => |s| self.gpa.free(s),
+            .status_json, .outputs_json, .media_json, .sources_json, .playlists_json, .metrics_json, .settings_json, .picked_dir, .needs_preparation, .rpc_error => |s| self.gpa.free(s),
             .thumb => |t| {
                 self.gpa.free(t.key);
                 self.gpa.free(t.rgba);
@@ -169,6 +179,14 @@ pub const IpcWorker = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (req.urgent) {
+            if (req.kind == .set_transform) {
+                var i: usize = 0;
+                while (i < self.urgent_q.items.len) {
+                    if (self.urgent_q.items[i].kind == .set_transform) {
+                        self.freeReq(self.urgent_q.orderedRemove(i));
+                    } else i += 1;
+                }
+            }
             self.urgent_q.append(self.gpa, req) catch {
                 self.freeReq(req);
                 return;
@@ -224,6 +242,62 @@ pub const IpcWorker = struct {
                 self.process(req);
             }
         }
+        if (self.client) |*cl| cl.close();
+        self.client = null;
+    }
+    fn closeClient(self: *IpcWorker) void {
+        if (self.client) |*cl| cl.close();
+        self.client = null;
+    }
+    fn ensureClient(self: *IpcWorker) !*ipc.Client {
+        if (self.client == null) {
+            self.client = try ipc.Client.connect(self.socket_path, 4000);
+        }
+        return &self.client.?;
+    }
+    fn callRpc(self: *IpcWorker, method: proto.Method, params: []const u8) ![]u8 {
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            const cl = try self.ensureClient();
+            if (cl.requestRaw(self.gpa, method, params)) |resp| {
+                return resp;
+            } else |err| {
+                self.closeClient();
+                if (attempt == 1) return err;
+            }
+        }
+        return error.ConnectFailed;
+    }
+    fn checkRpcOk(self: *IpcWorker, raw: []const u8, media_path_opt: ?[]const u8) bool {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch return true;
+        defer parsed.deinit();
+        if (parsed.value != .object) return true;
+        const ok_v = parsed.value.object.get("ok") orelse return true;
+        if (ok_v == .bool and ok_v.bool) return true;
+        var code_s: []const u8 = "ERROR";
+        var msg_s: []const u8 = "RPC failed";
+        if (parsed.value.object.get("error")) |ev| if (ev == .object) {
+            if (ev.object.get("code")) |cv| if (cv == .string) {
+                code_s = cv.string;
+            };
+            if (ev.object.get("message")) |mv| if (mv == .string and mv.string.len > 0) {
+                msg_s = mv.string;
+            } else {
+                msg_s = code_s;
+            };
+        };
+        if (std.mem.eql(u8, code_s, "NEEDS_PREPARATION")) {
+            if (media_path_opt) |mp| {
+                if (core.pathguard.fmtInto(self.gpa, "{s}", .{mp})) |dup| {
+                    self.pushReply(.{ .needs_preparation = dup });
+                } else |_| {}
+            }
+            return false;
+        }
+        if (core.pathguard.fmtInto(self.gpa, "{s}", .{msg_s})) |dup| {
+            self.pushReply(.{ .rpc_error = dup });
+        } else |_| {}
+        return false;
     }
     fn process(self: *IpcWorker, req: WorkReq) void {
         switch (req.kind) {
@@ -255,47 +329,75 @@ pub const IpcWorker = struct {
             },
             else => {},
         }
-        var client = ipc.Client.connect(self.socket_path, 4000) catch {
+        _ = self.ensureClient() catch {
             if (req.kind == .apply_settings) {
                 if (req.arg1) |sjson| {
                     self.saveSettingsOffline(sjson);
                     self.pushToast(.settings_saved);
                 }
-            } else if (req.kind == .refresh_all or req.kind == .poll_live) {
+            } else if (req.kind == .refresh_all or req.kind == .poll_live or req.kind == .refresh_outputs) {
                 self.pushReply(.daemon_offline);
             }
             return;
         };
-        defer client.close();
         switch (req.kind) {
             .poll_live => {
-                if (client.requestRaw(self.gpa, .status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
-                if (client.requestRaw(self.gpa, .get_metrics, "{}")) |m| self.pushReply(.{ .metrics_json = m }) else |_| {}
+                if (self.callRpc(.status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {
+                    self.pushReply(.daemon_offline);
+                    return;
+                }
+                if (self.callRpc(.get_metrics, "{}")) |m| self.pushReply(.{ .metrics_json = m }) else |_| {}
+            },
+            .refresh_outputs => {
+                if (self.callRpc(.status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {
+                    self.pushReply(.daemon_offline);
+                    return;
+                }
+                if (self.callRpc(.outputs, "{}")) |o| self.pushReply(.{ .outputs_json = o }) else |_| {}
+            },
+            .refresh_media => {
+                self.fetchMedia();
+                if (self.callRpc(.list_sources, "{}")) |s| self.pushReply(.{ .sources_json = s }) else |_| {}
             },
             .refresh_all => {
-                if (client.requestRaw(self.gpa, .status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
-                self.fetchMedia(&client);
-                if (client.requestRaw(self.gpa, .list_sources, "{}")) |s| self.pushReply(.{ .sources_json = s }) else |_| {}
-                if (client.requestRaw(self.gpa, .list_playlists, "{}")) |p| self.pushReply(.{ .playlists_json = p }) else |_| {}
-                if (client.requestRaw(self.gpa, .get_metrics, "{}")) |m| self.pushReply(.{ .metrics_json = m }) else |_| {}
-                self.fetchSettings(&client);
+                if (self.callRpc(.status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {
+                    self.pushReply(.daemon_offline);
+                    return;
+                }
+                if (self.callRpc(.outputs, "{}")) |o| self.pushReply(.{ .outputs_json = o }) else |_| {}
+                self.fetchMedia();
+                if (self.callRpc(.list_sources, "{}")) |s| self.pushReply(.{ .sources_json = s }) else |_| {}
+                if (self.callRpc(.list_playlists, "{}")) |p| self.pushReply(.{ .playlists_json = p }) else |_| {}
+                if (self.callRpc(.get_metrics, "{}")) |m| self.pushReply(.{ .metrics_json = m }) else |_| {}
+                self.fetchSettings();
             },
             .apply_wallpaper => {
-                const path = req.arg1 orelse return;
+                const a1 = req.arg1 orelse return;
+                if (a1.len > 0 and a1[0] == '{') {
+                    const r = self.callRpc(.set_wallpaper, a1) catch return;
+                    defer self.gpa.free(r);
+                    if (self.checkRpcOk(r, req.arg2)) {
+                        self.pushToast(if (req.pin) .applied_pinned else .applied);
+                        if (self.callRpc(.status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
+                    }
+                    return;
+                }
                 var pb: std.Io.Writer.Allocating = .init(self.gpa);
                 defer pb.deinit();
                 pb.writer.writeAll("{\"path\":") catch return;
-                core.config.writeJsonStr(&pb.writer, path) catch return;
+                core.config.writeJsonStr(&pb.writer, a1) catch return;
                 if (req.arg2) |o| {
                     pb.writer.writeAll(",\"output\":") catch return;
                     core.config.writeJsonStr(&pb.writer, o) catch return;
                 }
                 if (req.pin) pb.writer.writeAll(",\"pin\":true") catch return;
                 pb.writer.writeByte('}') catch return;
-                const r = client.requestRaw(self.gpa, .set_wallpaper, pb.written()) catch return;
-                self.gpa.free(r);
-                self.pushToast(if (req.pin) .applied_pinned else .applied);
-                if (client.requestRaw(self.gpa, .status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
+                const r = self.callRpc(.set_wallpaper, pb.written()) catch return;
+                defer self.gpa.free(r);
+                if (self.checkRpcOk(r, a1)) {
+                    self.pushToast(if (req.pin) .applied_pinned else .applied);
+                    if (self.callRpc(.status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
+                }
             },
             .pause, .resume_play, .next => {
                 const m: proto.Method = switch (req.kind) {
@@ -310,9 +412,11 @@ pub const IpcWorker = struct {
                     core.config.writeJsonStr(&pb.writer, o) catch return;
                     pb.writer.writeByte('}') catch return;
                 } else pb.writer.writeAll("{}") catch return;
-                const r = client.requestRaw(self.gpa, m, pb.written()) catch return;
-                self.gpa.free(r);
-                if (client.requestRaw(self.gpa, .status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
+                const r = self.callRpc(m, pb.written()) catch return;
+                defer self.gpa.free(r);
+                if (self.checkRpcOk(r, null)) {
+                    if (self.callRpc(.status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
+                }
             },
             .set_pinned => {
                 var pb: std.Io.Writer.Allocating = .init(self.gpa);
@@ -323,64 +427,91 @@ pub const IpcWorker = struct {
                     core.config.writeJsonStr(&pb.writer, o) catch return;
                 }
                 pb.writer.writeByte('}') catch return;
-                const r = client.requestRaw(self.gpa, .set_pinned, pb.written()) catch return;
-                self.gpa.free(r);
-                self.pushToast(if (req.pin) .pinned else .unpinned);
-                if (client.requestRaw(self.gpa, .status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
+                const r = self.callRpc(.set_pinned, pb.written()) catch return;
+                defer self.gpa.free(r);
+                if (self.checkRpcOk(r, null)) {
+                    self.pushToast(if (req.pin) .pinned else .unpinned);
+                    if (self.callRpc(.status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
+                }
             },
             .set_transform => {
                 const params = req.arg1 orelse return;
-                const r = client.requestRaw(self.gpa, .set_output_transform, params) catch return;
-                self.gpa.free(r);
+                const r = self.callRpc(.set_output_transform, params) catch return;
+                defer self.gpa.free(r);
+                _ = self.checkRpcOk(r, null);
             },
             .rescan => {
-                const r = client.requestRaw(self.gpa, .rescan_library, "{}") catch return;
-                self.gpa.free(r);
-                self.fetchMedia(&client);
-                self.pushToast(.rescan_done);
+                const r = self.callRpc(.rescan_library, "{}") catch return;
+                defer self.gpa.free(r);
+                if (self.checkRpcOk(r, null)) {
+                    self.fetchMedia();
+                    self.pushToast(.rescan_done);
+                }
+            },
+            .scan_source => {
+                const sid = req.arg1 orelse return;
+                const p = self.json1("source_id", sid) orelse return;
+                defer self.gpa.free(p);
+                const r = self.callRpc(.scan_source, p) catch return;
+                defer self.gpa.free(r);
+                if (self.checkRpcOk(r, null)) {
+                    self.fetchMedia();
+                    self.pushToast(.rescan_done);
+                }
             },
             .reload => {
-                const r = client.requestRaw(self.gpa, .reload, "{}") catch return;
-                self.gpa.free(r);
-                if (client.requestRaw(self.gpa, .status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
-                if (client.requestRaw(self.gpa, .list_sources, "{}")) |s| self.pushReply(.{ .sources_json = s }) else |_| {}
-                self.fetchSettings(&client);
-                self.pushToast(.reload_done);
+                const r = self.callRpc(.reload, "{}") catch return;
+                defer self.gpa.free(r);
+                if (self.checkRpcOk(r, null)) {
+                    if (self.callRpc(.status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
+                    if (self.callRpc(.list_sources, "{}")) |s| self.pushReply(.{ .sources_json = s }) else |_| {}
+                    self.fetchSettings();
+                    self.pushToast(.reload_done);
+                }
             },
             .save_config => {
-                const r = client.requestRaw(self.gpa, .save_config, "{}") catch return;
-                self.gpa.free(r);
+                const r = self.callRpc(.save_config, "{}") catch return;
+                defer self.gpa.free(r);
+                _ = self.checkRpcOk(r, null);
             },
             .add_source => {
                 const path = req.arg1 orelse return;
                 const p = self.json2("path", path, "kind", req.arg2 orelse "image") orelse return;
                 defer self.gpa.free(p);
-                self.reqDrop(&client, .add_source, p);
-                self.reqDrop(&client, .save_config, "{}");
-                self.fetchSourcesAndMedia(&client);
-                self.pushToast(.src_added);
+                if (self.reqChecked(.add_source, p)) {
+                    _ = self.reqChecked(.save_config, "{}");
+                    self.fetchSourcesAndMedia();
+                    self.pushToast(.src_added);
+                }
             },
             .remove_source => {
                 const p = self.json1("source_id", req.arg1 orelse return) orelse return;
                 defer self.gpa.free(p);
-                self.reqDrop(&client, .remove_source, p);
-                self.reqDrop(&client, .save_config, "{}");
-                self.fetchSourcesAndMedia(&client);
-                self.pushToast(.src_removed);
+                if (self.reqChecked(.remove_source, p)) {
+                    _ = self.reqChecked(.save_config, "{}");
+                    self.fetchSourcesAndMedia();
+                    self.pushToast(.src_removed);
+                }
             },
             .delete_media => {
                 const p = self.json1("path", req.arg1 orelse return) orelse return;
                 defer self.gpa.free(p);
-                self.reqDrop(&client, .delete_media, p);
-                self.fetchMedia(&client);
-                if (client.requestRaw(self.gpa, .status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
-                self.pushToast(.media_removed);
+                if (self.reqChecked(.delete_media, p)) {
+                    self.fetchMedia();
+                    if (self.callRpc(.status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
+                    self.pushToast(.media_removed);
+                }
             },
             .prepare_media => {
-                const p = self.json1("path", req.arg1 orelse return) orelse return;
+                const src = req.arg1 orelse return;
+                const p = self.json1("path", src) orelse return;
                 defer self.gpa.free(p);
-                const raw = client.requestRaw(self.gpa, .prepare_media, p) catch return;
+                const raw = self.callRpc(.prepare_media, p) catch return;
                 defer self.gpa.free(raw);
+                if (!self.checkRpcOk(raw, src)) {
+                    self.pushReply(.{ .prepare_state = .{ .state = .failed, .progress = 0 } });
+                    return;
+                }
                 const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch return;
                 defer parsed.deinit();
                 if (parsed.value == .object) if (parsed.value.object.get("result")) |rv| if (rv == .object) {
@@ -397,39 +528,93 @@ pub const IpcWorker = struct {
                 const def_pl = core.locale.pick(self.currentLang(), "新建播放列表", "New Playlist");
                 const pname = if (req.static_arg.len > 0) req.static_arg else (req.arg1 orelse def_pl);
                 core.config.writeJsonStr(&pb.writer, pname) catch return;
-                pb.writer.writeAll(",\"entries\":[],\"mode\":\"sequential\",\"interval_seconds\":30,\"on_video_end\":\"next\",\"no_repeat\":false}") catch return;
-                self.reqDrop(&client, .update_playlist, pb.written());
-                if (client.requestRaw(self.gpa, .list_playlists, "{}")) |pl| self.pushReply(.{ .playlists_json = pl }) else |_| {}
-                self.pushToast(.playlist_created);
+                pb.writer.writeAll(",\"entries\":[],\"mode\":\"sequential\",\"interval_seconds\":600,\"on_video_end\":\"next\",\"no_repeat\":true}") catch return;
+                if (self.reqChecked(.update_playlist, pb.written())) {
+                    if (self.callRpc(.list_playlists, "{}")) |pl| self.pushReply(.{ .playlists_json = pl }) else |_| {}
+                    self.pushToast(.playlist_created);
+                }
             },
             .save_playlist => {
-                self.reqDrop(&client, .update_playlist, req.arg1 orelse return);
-                self.reqDrop(&client, .save_config, "{}");
-                if (client.requestRaw(self.gpa, .list_playlists, "{}")) |pl| self.pushReply(.{ .playlists_json = pl }) else |_| {}
-                self.pushToast(.playlist_saved);
+                if (self.reqChecked(.update_playlist, req.arg1 orelse return)) {
+                    _ = self.reqChecked(.save_config, "{}");
+                    if (self.callRpc(.list_playlists, "{}")) |pl| self.pushReply(.{ .playlists_json = pl }) else |_| {}
+                    self.pushToast(.playlist_saved);
+                }
+            },
+            .apply_playlist_start => {
+                const pl_json = req.arg1 orelse return;
+                if (!self.reqChecked(.update_playlist, pl_json)) return;
+                _ = self.reqChecked(.save_config, "{}");
+                if (self.callRpc(.list_playlists, "{}")) |pl| self.pushReply(.{ .playlists_json = pl }) else |_| {}
+                if (self.callRpc(.clear_static_wallpaper, "{}")) |r| self.gpa.free(r) else |_| {}
+                var out_buf: [64]u8 = @splat(0);
+                var out_slice: ?[]const u8 = null;
+                if (std.json.parseFromSlice(std.json.Value, self.gpa, pl_json, .{})) |pv| {
+                    defer pv.deinit();
+                    if (pv.value == .object) if (pv.value.object.get("output")) |ov| if (ov == .string and ov.string.len > 0) {
+                        const n = core.pathguard.copyToBuf(&out_buf, ov.string);
+                        if (n > 0) out_slice = out_buf[0..n];
+                    };
+                } else |_| {}
+                var pin_pb: std.Io.Writer.Allocating = .init(self.gpa);
+                defer pin_pb.deinit();
+                pin_pb.writer.writeAll("{\"pinned\":false") catch {};
+                if (out_slice) |o| {
+                    pin_pb.writer.writeAll(",\"output\":") catch {};
+                    core.config.writeJsonStr(&pin_pb.writer, o) catch {};
+                }
+                pin_pb.writer.writeByte('}') catch {};
+                if (self.callRpc(.set_pinned, pin_pb.written())) |r| self.gpa.free(r) else |_| {}
+                if (req.arg2) |first_entry| {
+                    var ap: std.Io.Writer.Allocating = .init(self.gpa);
+                    defer ap.deinit();
+                    ap.writer.writeAll("{\"path\":") catch return;
+                    core.config.writeJsonStr(&ap.writer, first_entry) catch return;
+                    if (out_slice) |o| {
+                        ap.writer.writeAll(",\"output\":") catch return;
+                        core.config.writeJsonStr(&ap.writer, o) catch return;
+                    }
+                    ap.writer.writeAll(",\"pin\":false}") catch return;
+                    if (self.callRpc(.set_wallpaper, ap.written())) |r| {
+                        defer self.gpa.free(r);
+                        if (self.checkRpcOk(r, first_entry)) {
+                            self.pushToast(.applied);
+                        }
+                    } else |_| {}
+                } else {
+                    self.pushToast(.playlist_saved);
+                }
+                if (self.callRpc(.status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
             },
             .delete_playlist => {
                 const p = self.json1("playlist_id", req.arg1 orelse return) orelse return;
                 defer self.gpa.free(p);
-                self.reqDrop(&client, .delete_playlist, p);
-                if (client.requestRaw(self.gpa, .list_playlists, "{}")) |pl| self.pushReply(.{ .playlists_json = pl }) else |_| {}
-                self.pushToast(.playlist_deleted);
+                if (self.reqChecked(.delete_playlist, p)) {
+                    if (self.callRpc(.list_playlists, "{}")) |pl| self.pushReply(.{ .playlists_json = pl }) else |_| {}
+                    self.pushToast(.playlist_deleted);
+                }
             },
-            .set_media_options => self.reqDrop(&client, .set_media_options, req.arg1 orelse return),
+            .set_media_options => _ = self.reqChecked(.set_media_options, req.arg1 orelse return),
             .apply_settings => {
                 const sjson = req.arg1 orelse return;
-                if (client.requestRaw(self.gpa, .set_settings, sjson)) |resp| {
+                if (self.callRpc(.set_settings, sjson)) |resp| {
                     if (std.mem.indexOf(u8, resp, "\"ok\":true") != null) {
                         self.pushReply(.{ .settings_json = resp });
                         self.pushToast(.settings_saved);
+                        return;
+                    }
+                    const is_unimpl = std.mem.indexOf(u8, resp, "UNSUPPORTED_METHOD") != null;
+                    if (!is_unimpl) {
+                        _ = self.checkRpcOk(resp, null);
+                        self.gpa.free(resp);
                         return;
                     }
                     self.gpa.free(resp);
                 } else |_| {}
                 // Fallback for older daemons (e.g. Rust v0.3.7) without set_settings RPC.
                 self.saveSettingsOffline(sjson);
-                if (req.arg2) |mjson| self.reqDrop(&client, .set_media_options, mjson);
-                self.reqDrop(&client, .reload, "{}");
+                if (req.arg2) |mjson| _ = self.reqChecked(.set_media_options, mjson);
+                _ = self.reqChecked(.reload, "{}");
                 self.pushToast(.settings_saved);
             },
             .thumb => {
@@ -439,7 +624,7 @@ pub const IpcWorker = struct {
                 pb.writer.writeAll("{\"id\":") catch return;
                 core.config.writeJsonStr(&pb.writer, id) catch return;
                 pb.writer.print(",\"max_width\":{d},\"max_height\":{d},\"at_ms\":{d}}}", .{ req.max_w, req.max_h, req.at_ms }) catch return;
-                const raw = client.requestRaw(self.gpa, .get_thumbnail, pb.written()) catch return;
+                const raw = self.callRpc(.get_thumbnail, pb.written()) catch return;
                 defer self.gpa.free(raw);
                 const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, raw, .{}) catch return;
                 defer parsed.deinit();
@@ -470,21 +655,32 @@ pub const IpcWorker = struct {
             else => {},
         }
     }
-    fn reqDrop(self: *IpcWorker, client: *ipc.Client, m: proto.Method, params: []const u8) void {
-        if (client.requestRaw(self.gpa, m, params)) |r| self.gpa.free(r) else |_| {}
+    fn reqChecked(self: *IpcWorker, m: proto.Method, params: []const u8) bool {
+        const r = self.callRpc(m, params) catch return false;
+        defer self.gpa.free(r);
+        return self.checkRpcOk(r, null);
     }
-    fn fetchMedia(self: *IpcWorker, client: *ipc.Client) void {
-        if (client.fetchMergedMediaJson(self.gpa, 500)) |m| self.pushReply(.{ .media_json = m }) else |_| {}
+    fn fetchMedia(self: *IpcWorker) void {
+        var attempt: u8 = 0;
+        while (attempt < 2) : (attempt += 1) {
+            const cl = self.ensureClient() catch return;
+            if (cl.fetchMergedMediaJson(self.gpa, 500)) |m| {
+                self.pushReply(.{ .media_json = m });
+                return;
+            } else |_| {
+                self.closeClient();
+            }
+        }
     }
-    fn fetchSettings(self: *IpcWorker, client: *ipc.Client) void {
-        if (client.requestRaw(self.gpa, .get_settings, "{}")) |s| {
+    fn fetchSettings(self: *IpcWorker) void {
+        if (self.callRpc(.get_settings, "{}")) |s| {
             if (std.mem.indexOf(u8, s, "\"ok\":true") != null) {
                 self.pushReply(.{ .settings_json = s });
                 return;
             }
             self.gpa.free(s);
         } else |_| {}
-        if (client.requestRaw(self.gpa, .get_media_options, "{}")) |mo| {
+        if (self.callRpc(.get_media_options, "{}")) |mo| {
             if (std.mem.indexOf(u8, mo, "\"ok\":true") != null) {
                 self.pushReply(.{ .settings_json = mo });
             } else self.gpa.free(mo);
@@ -551,9 +747,9 @@ pub const IpcWorker = struct {
             setDaemonAutostart(self.gpa, false);
         }
     }
-    fn fetchSourcesAndMedia(self: *IpcWorker, client: *ipc.Client) void {
-        if (client.requestRaw(self.gpa, .list_sources, "{}")) |s| self.pushReply(.{ .sources_json = s }) else |_| {}
-        self.fetchMedia(client);
+    fn fetchSourcesAndMedia(self: *IpcWorker) void {
+        if (self.callRpc(.list_sources, "{}")) |s| self.pushReply(.{ .sources_json = s }) else |_| {}
+        self.fetchMedia();
     }
     fn json1(self: *IpcWorker, k: []const u8, v: []const u8) ?[]u8 {
         var pb: std.Io.Writer.Allocating = .init(self.gpa);

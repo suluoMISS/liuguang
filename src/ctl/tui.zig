@@ -392,6 +392,8 @@ pub const TuiApp = struct {
     gpa: std.mem.Allocator,
     sock_path: []const u8,
     prefs_path: []const u8,
+    config_path: []const u8 = "",
+    media_dir: ?[]const u8 = null,
     env: *const std.process.Environ.Map,
     lang_pref: loc.Pref = .system,
     lang: Lang = .en,
@@ -480,6 +482,8 @@ pub const TuiApp = struct {
         gpa: std.mem.Allocator,
         sock_path: []const u8,
         prefs_path: []const u8,
+        config_path: []const u8,
+        media_dir: ?[]const u8,
         lang_override: ?loc.Pref,
         env: *const std.process.Environ.Map,
     ) !TuiApp {
@@ -487,6 +491,8 @@ pub const TuiApp = struct {
             .gpa = gpa,
             .sock_path = sock_path,
             .prefs_path = prefs_path,
+            .config_path = config_path,
+            .media_dir = media_dir,
             .env = env,
             .favs = std.StringHashMap(void).init(gpa),
         };
@@ -598,9 +604,12 @@ pub const TuiApp = struct {
     fn pushMediaOptions(self: *TuiApp) void {
         var b: [160]u8 = undefined;
         const p = std.fmt.bufPrint(&b, "{{\"hdr_tonemap\":\"{s}\",\"hdr_peak_nits\":{d},\"transcode_encoder\":\"{s}\"}}", .{ TONEMAPS[self.tonemap_idx], self.hdr_peak, ENCODERS[self.encoder_idx] }) catch return;
-        if (self.rpc(.set_media_options, p)) |r| self.gpa.free(r);
-        self.dirty = true;
-        self.needs_render = true;
+        if (self.rpc(.set_media_options, p)) |r| {
+            defer self.gpa.free(r);
+            if (!self.checkRpcToast(r, self.t("更新媒体选项失败", "Failed to update media options"))) return;
+            self.dirty = true;
+            self.needs_render = true;
+        } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
     }
     fn refreshStatus(self: *TuiApp) void {
         var next_arena = std.heap.ArenaAllocator.init(self.gpa);
@@ -659,7 +668,7 @@ pub const TuiApp = struct {
                     fps = core.json_util.videoFps(vv.object);
                     if (fps > self.fps or self.outputs.items.len == 0) self.fps = fps;
                 };
-                self.commit_ok = ok;
+                if (self.commit_attempts == 0) self.commit_ok = ok;
                 const o: OutputItem = .{
                     .name = jStr(co, "output", "-"),
                     .mode = jStr(co, "mode", self.cur_mode),
@@ -768,17 +777,22 @@ pub const TuiApp = struct {
         if (rv.get("playlists")) |arr| if (arr == .array) {
             for (arr.array.items) |it| if (it == .object) {
                 const o = it.object;
+                const iv_raw = jU64(o, "interval_seconds");
                 var pl: PlaylistItem = .{
                     .id = jStr(o, "id", ""),
                     .name = jStr(o, "name", self.t("未命名", "Untitled")),
-                    .mode = jStr(o, "order", jStr(o, "mode", "sequential")),
-                    .video_end = jStr(o, "video_end", "loop"),
+                    .mode = jStr(o, "mode", jStr(o, "order", "sequential")),
+                    .video_end = jStr(o, "on_video_end", jStr(o, "video_end", "next")),
                     .output = jStr(o, "output", ""),
-                    .interval = @max(1, jU64(o, "interval_seconds")),
-                    .no_repeat = jBool(o, "avoid_repeat"),
+                    .interval = if (iv_raw > 0) iv_raw else 600,
+                    .no_repeat = if (o.get("no_repeat")) |nv| (nv == .bool and nv.bool) else jBool(o, "avoid_repeat"),
                 };
                 if (o.get("entries")) |ea| if (ea == .array) {
-                    for (ea.array.items) |ev| if (ev == .string) pl.entries.append(self.gpa, ev.string) catch {};
+                    for (ea.array.items) |ev| {
+                        if (extractPlaylistEntry(ev)) |entry| {
+                            pl.entries.append(self.gpa, entry) catch {};
+                        }
+                    }
                 };
                 self.playlists.append(self.gpa, pl) catch {};
             };
@@ -896,6 +910,33 @@ pub const TuiApp = struct {
         };
         self.setToast(.info, msg);
     }
+    fn checkRpcToast(self: *TuiApp, raw: []const u8, fallback_err: []const u8) bool {
+        var eb: [192]u8 = undefined;
+        return switch (parseRpcOutcome(self.gpa, raw, &eb)) {
+            .ok => true,
+            .needs_preparation => {
+                self.setToast(.warn, self.t("媒体需要后台转码准备", "Media needs background transcoding"));
+                return false;
+            },
+            .err => |msg| {
+                self.setToast(.err, if (msg.len > 0) msg else fallback_err);
+                return false;
+            },
+        };
+    }
+    fn prepareMedia(self: *TuiApp, path: []const u8) void {
+        var b: std.Io.Writer.Allocating = .init(self.gpa);
+        defer b.deinit();
+        b.writer.writeAll("{\"path\":") catch return;
+        cfg.writeJsonStr(&b.writer, path) catch return;
+        b.writer.writeByte('}') catch return;
+        if (self.rpc(.prepare_media, b.written())) |raw| {
+            defer self.gpa.free(raw);
+            if (self.checkRpcToast(raw, self.t("启动转码准备失败", "Failed to start media preparation"))) {
+                self.setToast(.warn, self.t("媒体需要转码，已在后台准备…", "Media needs transcoding; preparing in background…"));
+            }
+        } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
+    }
     fn applyWallpaper(self: *TuiApp, path: []const u8, output: ?[]const u8, pin: ?bool) void {
         if (self.cur_media.len > 1 and !std.mem.eql(u8, self.cur_media, path)) {
             if (self.history.items.len >= 64) self.gpa.free(self.history.orderedRemove(0));
@@ -913,10 +954,15 @@ pub const TuiApp = struct {
         b.writer.writeByte('}') catch return;
         if (self.rpc(.set_wallpaper, b.written())) |raw| {
             defer self.gpa.free(raw);
-            if (std.mem.indexOf(u8, raw, "\"ok\":true") != null) {
-                self.setToast(.info, self.t("已应用壁纸", "Wallpaper applied"));
-                self.refreshStatus();
-            } else self.setToast(.err, self.t("应用壁纸被拒绝", "Wallpaper rejected"));
+            var eb: [192]u8 = undefined;
+            switch (parseRpcOutcome(self.gpa, raw, &eb)) {
+                .ok => {
+                    self.setToast(.info, self.t("已应用壁纸", "Wallpaper applied"));
+                    self.refreshStatus();
+                },
+                .needs_preparation => self.prepareMedia(path),
+                .err => |msg| self.setToast(.err, if (msg.len > 0) msg else self.t("应用壁纸被拒绝", "Wallpaper rejected")),
+            }
         } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
     }
     fn pushTransform(self: *TuiApp) void {
@@ -934,29 +980,45 @@ pub const TuiApp = struct {
             ROTS[o.rot_idx],
             o.brightness,
         }) catch return;
-        if (self.rpc(.set_output_transform, b.written())) |r| self.gpa.free(r);
-        self.dirty = true;
-        self.setToast(.info, self.t("实时适配已生效（按 S 保存到配置）", "Live transform applied (press S to save)"));
+        if (self.rpc(.set_output_transform, b.written())) |r| {
+            defer self.gpa.free(r);
+            if (!self.checkRpcToast(r, self.t("实时适配被拒绝", "Live transform rejected"))) return;
+            self.dirty = true;
+            self.setToast(.info, self.t("实时适配已生效（按 S 保存到配置）", "Live transform applied (press S to save)"));
+        } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
     }
-    fn pushPlaylist(self: *TuiApp, pl: *const PlaylistItem) void {
+    fn pushPlaylist(self: *TuiApp, pl: *const PlaylistItem) bool {
         var b: std.Io.Writer.Allocating = .init(self.gpa);
         defer b.deinit();
-        b.writer.writeAll("{\"id\":") catch return;
-        cfg.writeJsonStr(&b.writer, pl.id) catch return;
-        b.writer.writeAll(",\"name\":") catch return;
-        cfg.writeJsonStr(&b.writer, pl.name) catch return;
-        b.writer.print(",\"order\":\"{s}\",\"video_end\":\"{s}\",\"interval_seconds\":{d},\"avoid_repeat\":{},\"entries\":[", .{
+        b.writer.writeAll("{\"playlist_id\":") catch return false;
+        cfg.writeJsonStr(&b.writer, pl.id) catch return false;
+        b.writer.writeAll(",\"name\":") catch return false;
+        cfg.writeJsonStr(&b.writer, pl.name) catch return false;
+        b.writer.print(",\"mode\":\"{s}\",\"on_video_end\":\"{s}\",\"interval_seconds\":{d},\"no_repeat\":{}", .{
             pl.mode,
             pl.video_end,
             pl.interval,
             pl.no_repeat,
-        }) catch return;
-        for (pl.entries.items, 0..) |e, i| {
-            if (i > 0) b.writer.writeByte(',') catch return;
-            cfg.writeJsonStr(&b.writer, e) catch return;
+        }) catch return false;
+        if (pl.output.len > 0) {
+            b.writer.writeAll(",\"output\":") catch return false;
+            cfg.writeJsonStr(&b.writer, pl.output) catch return false;
         }
-        b.writer.writeAll("]}") catch return;
-        if (self.rpc(.update_playlist, b.written())) |r| self.gpa.free(r);
+        b.writer.writeAll(",\"entries\":[") catch return false;
+        for (pl.entries.items, 0..) |e, i| {
+            if (i > 0) b.writer.writeByte(',') catch return false;
+            b.writer.writeAll("{\"media_id\":") catch return false;
+            cfg.writeJsonStr(&b.writer, e) catch return false;
+            b.writer.writeByte('}') catch return false;
+        }
+        b.writer.writeAll("]}") catch return false;
+        if (self.rpc(.update_playlist, b.written())) |r| {
+            defer self.gpa.free(r);
+            if (!self.checkRpcToast(r, self.t("更新播放列表失败", "Failed to update playlist"))) return false;
+            return true;
+        }
+        self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
+        return false;
     }
     pub fn render(self: *TuiApp, cv: *Canvas, w: usize, h: usize) !void {
         try cv.clear(w, h);
@@ -1396,6 +1458,10 @@ pub const TuiApp = struct {
             y += 1;
         }
         if (y < inner.y + inner.h) {
+            cv.drawKv(inner.x, y, inner.w, self.t("避免重复", "No Repeat"), 10, if (pl.no_repeat) self.t("开启 (r)", "On (r)") else self.t("关闭 (r)", "Off (r)"), if (pl.no_repeat) S_OK else S_MUTED);
+            y += 1;
+        }
+        if (y < inner.y + inner.h) {
             cv.drawKv(inner.x, y, inner.w, self.t("输出", "Output"), 10, if (pl.output.len > 0) pl.output else self.t("(默认)", "(default)"), S_TEXT);
             y += 2;
         }
@@ -1441,7 +1507,7 @@ pub const TuiApp = struct {
             var bb: [48]u8 = undefined;
             const bl = if (self.lang == .zh) std.fmt.bufPrint(&bb, " 画面亮度  {d:.0}% ", .{bri * 100.0}) catch "" else std.fmt.bufPrint(&bb, " Brightness  {d:.0}% ", .{bri * 100.0}) catch "";
             const x2 = inner.x + cv.putStr(inner.x, y, inner.w, bl, S_MUTED);
-            _ = cv.drawBar(x2, y, std.math.clamp(inner.w -| 22, 8, 18), bri, S_ACCENT);
+            _ = cv.drawBar(x2, y, std.math.clamp(inner.w -| 22, 8, 18), bri / cfg.MAX_BRIGHTNESS, S_ACCENT);
         }
     }
     fn renderOutputsRight(self: *const TuiApp, cv: *Canvas, r: Rect) void {
@@ -1493,7 +1559,7 @@ pub const TuiApp = struct {
         if (y < inner.y + inner.h) {
             var px = inner.x + 1;
             px += cv.putStr(px, y, 10, self.t("亮度  ", "Bright  "), S_MUTED);
-            px += cv.drawBar(px, y, 10, o.brightness, S_ACCENT);
+            px += cv.drawBar(px, y, 10, o.brightness / cfg.MAX_BRIGHTNESS, S_ACCENT);
             _ = cv.putStr(px, y, inner.x + inner.w -| px, std.fmt.bufPrint(&b, " {d:.0}% (b/B)", .{o.brightness * 100.0}) catch "", S_TEXT);
             y += 1;
         }
@@ -1606,11 +1672,12 @@ pub const TuiApp = struct {
             y += 1;
         }
         if (y < inner.y + inner.h) {
-            cv.drawKv(inner.x, y, inner.w, self.t("配置路径", "Config"), 10, "~/.config/liuguang/config.toml", S_TEXT);
+            cv.drawKv(inner.x, y, inner.w, self.t("配置路径", "Config"), 10, if (self.config_path.len > 0) self.config_path else "~/.config/liuguang/config.toml", S_TEXT);
             y += 1;
         }
         if (y < inner.y + inner.h) {
-            cv.drawKv(inner.x, y, inner.w, self.t("来源根", "Source"), 10, if (self.sources.items.len > 0) self.sources.items[0].path else "-", S_TEXT);
+            const src_root = if (self.sources.items.len > 0) self.sources.items[0].path else if (self.media_dir) |md| md else "-";
+            cv.drawKv(inner.x, y, inner.w, self.t("来源根", "Source"), 10, src_root, S_TEXT);
             y += 1;
         }
         if (y < inner.y + inner.h) {
@@ -1956,6 +2023,12 @@ pub const TuiApp = struct {
         self.editor.clearRetainingCapacity();
         self.needs_render = true;
     }
+    fn openSourceNewModal(self: *TuiApp) void {
+        self.openModal(.{ .text_input = .source_new });
+        if (self.media_dir) |md| {
+            for (md) |ch| self.editor.append(self.gpa, ch) catch {};
+        }
+    }
     fn closeModal(self: *TuiApp) void {
         self.modal = .none;
         self.focus = self.focus_before_modal;
@@ -1987,9 +2060,11 @@ pub const TuiApp = struct {
                         var b: [160]u8 = undefined;
                         const p = std.fmt.bufPrint(&b, "{{\"effect\":\"{s}\",\"duration_ms\":{d},\"easing\":\"{s}\"}}", .{ EFFECTS[self.effect_idx], self.duration_ms, EASINGS[self.easing_idx] }) catch return;
                         if (self.rpc(.transition, p)) |r| {
-                            self.gpa.free(r);
-                            self.setToast(.info, self.t("已应用转场效果", "Transition applied"));
-                        }
+                            defer self.gpa.free(r);
+                            if (self.checkRpcToast(r, self.t("应用转场效果失败", "Failed to apply transition"))) {
+                                self.setToast(.info, self.t("已应用转场效果", "Transition applied"));
+                            }
+                        } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
                         return;
                     },
                     'g' => {
@@ -2017,7 +2092,7 @@ pub const TuiApp = struct {
                         return;
                     },
                     'a' => {
-                        self.openModal(.{ .text_input = .source_new });
+                        self.openSourceNewModal();
                         return;
                     },
                     'd' => {
@@ -2036,10 +2111,12 @@ pub const TuiApp = struct {
                     },
                     'L' => {
                         if (self.rpc(.reload, "{}")) |r| {
-                            self.gpa.free(r);
-                            self.setToast(.info, self.t("已重载配置", "Configuration reloaded"));
-                            self.refreshAll();
-                        }
+                            defer self.gpa.free(r);
+                            if (self.checkRpcToast(r, self.t("重载配置失败", "Failed to reload configuration"))) {
+                                self.setToast(.info, self.t("已重载配置", "Configuration reloaded"));
+                                self.refreshAll();
+                            }
+                        } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
                         return;
                     },
                     'E' => {
@@ -2057,7 +2134,9 @@ pub const TuiApp = struct {
                         const nxt: usize = @intCast(@mod(cur + (if (key == .right) @as(i32, 1) else -1), 3));
                         pl.mode = if (nxt == 2) "random" else "sequential";
                         pl.video_end = if (nxt == 0) "loop" else "next";
-                        if (!self.pl_editing) self.pushPlaylist(pl);
+                        if (!self.pl_editing) {
+                            if (!self.pushPlaylist(pl)) return;
+                        }
                         self.dirty = true;
                         self.needs_render = true;
                     }
@@ -2067,7 +2146,7 @@ pub const TuiApp = struct {
                     const pl = self.playlists.items[self.pl_cursor];
                     if (pl.entries.items.len > 0) {
                         const idx = if (self.pl_editing) @min(self.pl_entry_cursor, pl.entries.items.len - 1) else 0;
-                        self.applyWallpaper(pl.entries.items[idx], null, null);
+                        self.applyWallpaper(pl.entries.items[idx], if (pl.output.len > 0) pl.output else null, null);
                     }
                     return;
                 }
@@ -2079,11 +2158,13 @@ pub const TuiApp = struct {
                 if (key == .char) switch (key.char) {
                     'n' => if (!self.pl_editing) {
                         const pl: PlaylistItem = .{
-                            .id = "custom",
+                            .id = "",
                             .name = self.t("新播放列表", "New Playlist"),
                             .mode = "sequential",
                             .video_end = "next",
                             .output = "",
+                            .interval = 600,
+                            .no_repeat = true,
                         };
                         self.playlists.append(self.gpa, pl) catch return;
                         self.pl_cursor = self.playlists.items.len - 1;
@@ -2098,8 +2179,77 @@ pub const TuiApp = struct {
                         self.needs_render = true;
                         return;
                     },
-                    'a' => {
+                    'a', 'p' => {
                         self.appendSelectedToPlaylist();
+                        return;
+                    },
+                    'm' => if (self.pl_cursor < self.playlists.items.len) {
+                        var pl = &self.playlists.items[self.pl_cursor];
+                        pl.mode = if (std.mem.eql(u8, pl.mode, "random")) "sequential" else "random";
+                        if (!self.pl_editing and !self.pushPlaylist(pl)) return;
+                        self.dirty = true;
+                        self.needs_render = true;
+                        return;
+                    },
+                    '+', '=' => if (self.pl_cursor < self.playlists.items.len) {
+                        var pl = &self.playlists.items[self.pl_cursor];
+                        pl.interval = @min(86400, pl.interval + 30);
+                        if (!self.pl_editing and !self.pushPlaylist(pl)) return;
+                        self.dirty = true;
+                        self.needs_render = true;
+                        return;
+                    },
+                    '-' => if (self.pl_cursor < self.playlists.items.len) {
+                        var pl = &self.playlists.items[self.pl_cursor];
+                        pl.interval = @max(1, pl.interval -| 30);
+                        if (!self.pl_editing and !self.pushPlaylist(pl)) return;
+                        self.dirty = true;
+                        self.needs_render = true;
+                        return;
+                    },
+                    'v' => if (self.pl_cursor < self.playlists.items.len) {
+                        var pl = &self.playlists.items[self.pl_cursor];
+                        pl.video_end = if (std.mem.eql(u8, pl.video_end, "loop")) "next" else "loop";
+                        if (!self.pl_editing and !self.pushPlaylist(pl)) return;
+                        self.dirty = true;
+                        self.needs_render = true;
+                        return;
+                    },
+                    'r' => if (self.pl_cursor < self.playlists.items.len) {
+                        var pl = &self.playlists.items[self.pl_cursor];
+                        pl.no_repeat = !pl.no_repeat;
+                        if (!self.pl_editing and !self.pushPlaylist(pl)) return;
+                        self.dirty = true;
+                        self.needs_render = true;
+                        return;
+                    },
+                    'o' => if (self.pl_cursor < self.playlists.items.len) {
+                        var pl = &self.playlists.items[self.pl_cursor];
+                        if (self.outputs.items.len == 0) {
+                            pl.output = "";
+                        } else if (pl.output.len == 0) {
+                            pl.output = core.pathguard.fmtInto(self.pl_snap.ensure(self.gpa), "{s}", .{self.outputs.items[0].name}) catch "";
+                        } else {
+                            var found_idx: ?usize = null;
+                            for (self.outputs.items, 0..) |oi, idx| {
+                                if (std.mem.eql(u8, oi.name, pl.output)) {
+                                    found_idx = idx;
+                                    break;
+                                }
+                            }
+                            if (found_idx) |fi| {
+                                if (fi + 1 < self.outputs.items.len) {
+                                    pl.output = core.pathguard.fmtInto(self.pl_snap.ensure(self.gpa), "{s}", .{self.outputs.items[fi + 1].name}) catch "";
+                                } else {
+                                    pl.output = "";
+                                }
+                            } else {
+                                pl.output = "";
+                            }
+                        }
+                        if (!self.pl_editing and !self.pushPlaylist(pl)) return;
+                        self.dirty = true;
+                        self.needs_render = true;
                         return;
                     },
                     'D' => if (self.pl_cursor < self.playlists.items.len) {
@@ -2111,11 +2261,35 @@ pub const TuiApp = struct {
                         for (self.playlists.items[self.pl_cursor].name) |ch| self.editor.append(self.gpa, ch) catch {};
                         return;
                     },
-                    'd' => if (self.pl_editing and self.pl_cursor < self.playlists.items.len) {
+                    'd', 'x' => if (self.pl_editing and self.pl_cursor < self.playlists.items.len) {
                         var pl = &self.playlists.items[self.pl_cursor];
                         if (self.pl_entry_cursor < pl.entries.items.len) {
                             _ = pl.entries.orderedRemove(self.pl_entry_cursor);
                             if (self.pl_entry_cursor >= pl.entries.items.len and pl.entries.items.len > 0) self.pl_entry_cursor -= 1;
+                            self.dirty = true;
+                            self.needs_render = true;
+                        }
+                        return;
+                    },
+                    '[', 'K' => if (self.pl_editing and self.pl_cursor < self.playlists.items.len) {
+                        var pl = &self.playlists.items[self.pl_cursor];
+                        if (self.pl_entry_cursor > 0 and self.pl_entry_cursor < pl.entries.items.len) {
+                            const tmp = pl.entries.items[self.pl_entry_cursor - 1];
+                            pl.entries.items[self.pl_entry_cursor - 1] = pl.entries.items[self.pl_entry_cursor];
+                            pl.entries.items[self.pl_entry_cursor] = tmp;
+                            self.pl_entry_cursor -= 1;
+                            self.dirty = true;
+                            self.needs_render = true;
+                        }
+                        return;
+                    },
+                    ']', 'J' => if (self.pl_editing and self.pl_cursor < self.playlists.items.len) {
+                        var pl = &self.playlists.items[self.pl_cursor];
+                        if (self.pl_entry_cursor + 1 < pl.entries.items.len) {
+                            const tmp = pl.entries.items[self.pl_entry_cursor + 1];
+                            pl.entries.items[self.pl_entry_cursor + 1] = pl.entries.items[self.pl_entry_cursor];
+                            pl.entries.items[self.pl_entry_cursor] = tmp;
+                            self.pl_entry_cursor += 1;
                             self.dirty = true;
                             self.needs_render = true;
                         }
@@ -2147,6 +2321,14 @@ pub const TuiApp = struct {
                     'a' => {
                         self.appendSelectedToPlaylist();
                         return;
+                    },
+                    'p' => {
+                        if (self.selectedMedia()) |m| {
+                            if (std.mem.eql(u8, m.compat, "needs_conversion")) {
+                                self.prepareMedia(m.path);
+                                return;
+                            }
+                        }
                     },
                     '*' => {
                         if (self.selectedMedia()) |m| {
@@ -2195,10 +2377,12 @@ pub const TuiApp = struct {
             .overview => {
                 if (key == .char and key.char == 'R') {
                     if (self.rpc(.reload, "{}")) |r| {
-                        self.gpa.free(r);
-                        self.setToast(.info, self.t("已重载配置", "Configuration reloaded"));
-                        self.refreshAll();
-                    }
+                        defer self.gpa.free(r);
+                        if (self.checkRpcToast(r, self.t("重载配置失败", "Failed to reload configuration"))) {
+                            self.setToast(.info, self.t("已重载配置", "Configuration reloaded"));
+                            self.refreshAll();
+                        }
+                    } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
                     return;
                 }
                 if ((key == .left or key == .right) and cols >= 80) {
@@ -2273,31 +2457,39 @@ pub const TuiApp = struct {
                 },
                 ' ', 'p' => {
                     if (self.rpc(if (self.cur_paused) .resume_play else .pause, "{}")) |r| {
-                        self.gpa.free(r);
-                        self.setToast(.info, if (self.cur_paused) self.t("已恢复播放", "Playback resumed") else self.t("已暂停播放", "Playback paused"));
-                        self.refreshStatus();
-                    }
+                        defer self.gpa.free(r);
+                        if (self.checkRpcToast(r, self.t("切换播放状态失败", "Failed to toggle playback"))) {
+                            self.setToast(.info, if (self.cur_paused) self.t("已恢复播放", "Playback resumed") else self.t("已暂停播放", "Playback paused"));
+                            self.refreshStatus();
+                        }
+                    } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
                 },
                 'N', 'n' => self.nextWallpaper(),
                 'R' => {
                     if (self.rpc(.rescan_library, "{}")) |r| {
-                        self.gpa.free(r);
-                        self.setToast(.info, self.t("已重新扫描媒体库", "Media library rescanned"));
-                        self.refreshAll();
-                    }
+                        defer self.gpa.free(r);
+                        if (self.checkRpcToast(r, self.t("扫描媒体库失败", "Failed to rescan library"))) {
+                            self.setToast(.info, self.t("已重新扫描媒体库", "Media library rescanned"));
+                            self.refreshAll();
+                        }
+                    } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
                 },
                 'S' => {
                     if (self.rpc(.save_config, "{}")) |r| {
-                        self.gpa.free(r);
-                        self.dirty = false;
-                        self.setToast(.info, self.t("配置已保存", "Configuration saved"));
-                    }
+                        defer self.gpa.free(r);
+                        if (self.checkRpcToast(r, self.t("保存配置失败", "Failed to save configuration"))) {
+                            self.dirty = false;
+                            self.setToast(.info, self.t("配置已保存", "Configuration saved"));
+                        }
+                    } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
                 },
                 'A' => {
                     if (self.page == .playlists and self.pl_editing and self.pl_cursor < self.playlists.items.len) {
-                        self.pushPlaylist(&self.playlists.items[self.pl_cursor]);
-                        self.pl_editing = false;
-                        self.setToast(.info, self.t("播放列表已下发运行时", "Playlist applied to daemon"));
+                        if (self.pushPlaylist(&self.playlists.items[self.pl_cursor])) {
+                            self.pl_editing = false;
+                            self.refreshPlaylists();
+                            self.setToast(.info, self.t("播放列表已下发运行时", "Playlist applied to daemon"));
+                        }
                     } else self.pushTransform();
                 },
                 'T' => {
@@ -2353,8 +2545,8 @@ pub const TuiApp = struct {
             'K' => o.oy = @max(-4096.0, o.oy - 10.0),
             'J' => o.oy = @min(4096.0, o.oy + 10.0),
             'X' => o.rot_idx = (o.rot_idx + 1) % 4,
-            'b' => o.brightness = @max(0.10, o.brightness - 0.05),
-            'B' => o.brightness = @min(1.0, o.brightness + 0.05),
+            'b' => o.brightness = @max(cfg.MIN_BRIGHTNESS, o.brightness - 0.05),
+            'B' => o.brightness = @min(cfg.MAX_BRIGHTNESS, o.brightness + 0.05),
             '0' => {
                 o.fit = 0;
                 o.zoom = 1.0;
@@ -2382,7 +2574,7 @@ pub const TuiApp = struct {
                 self.needs_render = true;
             },
             .backspace => {
-                if (self.search.items.len > 0) _ = self.search.pop();
+                popUtf8List(&self.search);
                 self.rebuildFiltered();
                 self.needs_render = true;
             },
@@ -2390,6 +2582,10 @@ pub const TuiApp = struct {
             .down => self.moveCursor(1),
             .char => |c| if (c >= 32 and c < 127) {
                 self.search.append(self.gpa, c) catch {};
+                self.rebuildFiltered();
+                self.needs_render = true;
+            },
+            .text => |txt| if (appendUtf8Printable(self.gpa, &self.search, txt)) {
                 self.rebuildFiltered();
                 self.needs_render = true;
             },
@@ -2407,19 +2603,25 @@ pub const TuiApp = struct {
             .confirm => |act| if (k == .enter) {
                 if (act == .source_save) {
                     if (self.rpc(.save_config, "{}")) |r| {
-                        self.gpa.free(r);
-                        self.dirty = false;
-                        self.setToast(.info, self.t("已保存配置", "Configuration saved"));
-                    }
+                        defer self.gpa.free(r);
+                        if (self.checkRpcToast(r, self.t("保存配置失败", "Failed to save configuration"))) {
+                            self.dirty = false;
+                            self.setToast(.info, self.t("已保存配置", "Configuration saved"));
+                        }
+                    } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
                 } else if (self.pl_cursor < self.playlists.items.len) {
                     var b: std.Io.Writer.Allocating = .init(self.gpa);
                     defer b.deinit();
-                    b.writer.writeAll("{\"id\":") catch {};
+                    b.writer.writeAll("{\"playlist_id\":") catch {};
                     cfg.writeJsonStr(&b.writer, self.playlists.items[self.pl_cursor].id) catch {};
                     b.writer.writeByte('}') catch {};
-                    if (self.rpc(.delete_playlist, b.written())) |r| self.gpa.free(r);
-                    self.refreshPlaylists();
-                    self.setToast(.info, self.t("已删除播放列表", "Playlist deleted"));
+                    if (self.rpc(.delete_playlist, b.written())) |r| {
+                        defer self.gpa.free(r);
+                        if (self.checkRpcToast(r, self.t("删除播放列表失败", "Failed to delete playlist"))) {
+                            self.refreshPlaylists();
+                            self.setToast(.info, self.t("已删除播放列表", "Playlist deleted"));
+                        }
+                    } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
                 }
                 self.closeModal();
             },
@@ -2434,7 +2636,7 @@ pub const TuiApp = struct {
                 },
                 .enter => self.closeModal(),
                 .char => |ch| switch (ch) {
-                    'a' => self.openModal(.{ .text_input = .source_new }),
+                    'a' => self.openSourceNewModal(),
                     'd' => self.removeSelectedSource(),
                     'k' => {
                         self.src_new_kind = (self.src_new_kind + 1) % @as(u8, SRC_KINDS.len);
@@ -2446,10 +2648,12 @@ pub const TuiApp = struct {
                     },
                     'R' => {
                         if (self.rpc(.rescan_library, "{}")) |r| {
-                            self.gpa.free(r);
-                            self.refreshAll();
-                            self.setToast(.info, self.t("已重扫来源", "Sources rescanned"));
-                        }
+                            defer self.gpa.free(r);
+                            if (self.checkRpcToast(r, self.t("重扫来源失败", "Failed to rescan sources"))) {
+                                self.refreshAll();
+                                self.setToast(.info, self.t("已重扫来源", "Sources rescanned"));
+                            }
+                        } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
                     },
                     's' => self.openModal(.{ .confirm = .source_save }),
                     else => {},
@@ -2458,7 +2662,7 @@ pub const TuiApp = struct {
             },
             .path_input, .text_input => switch (k) {
                 .backspace => {
-                    if (self.editor.items.len > 0) _ = self.editor.pop();
+                    popUtf8List(&self.editor);
                     self.needs_render = true;
                 },
                 .enter => {
@@ -2476,11 +2680,13 @@ pub const TuiApp = struct {
                             cfg.writeJsonStr(&b.writer, txt) catch {};
                             b.writer.print(",\"kind\":\"{s}\",\"recursive\":{}}}", .{ SRC_KINDS[self.src_new_kind], self.src_new_rec }) catch {};
                             if (self.rpc(.add_source, b.written())) |r| {
-                                self.gpa.free(r);
-                                self.refreshSources();
-                                self.dirty = true;
-                                self.setToast(.info, self.t("已新增来源", "Source added"));
-                            }
+                                defer self.gpa.free(r);
+                                if (self.checkRpcToast(r, self.t("新增来源失败", "Failed to add source"))) {
+                                    self.refreshSources();
+                                    self.dirty = true;
+                                    self.setToast(.info, self.t("已新增来源", "Source added"));
+                                }
+                            } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
                         },
                         else => {},
                     };
@@ -2488,6 +2694,9 @@ pub const TuiApp = struct {
                 },
                 .char => |ch| if (ch >= 32 and ch < 127) {
                     self.editor.append(self.gpa, ch) catch {};
+                    self.needs_render = true;
+                },
+                .text => |txt| if (appendUtf8Printable(self.gpa, &self.editor, txt)) {
                     self.needs_render = true;
                 },
                 else => {},
@@ -2583,17 +2792,21 @@ pub const TuiApp = struct {
         }
         b.writer.writeByte('}') catch return;
         if (self.rpc(.set_pinned, b.written())) |r| {
-            self.gpa.free(r);
-            self.refreshStatus();
-            self.setToast(.info, if (self.cur_pinned) self.t("已锁定当前壁纸", "Current wallpaper pinned") else self.t("已取消锁定", "Wallpaper unpinned"));
-        }
+            defer self.gpa.free(r);
+            if (self.checkRpcToast(r, self.t("切换锁定状态失败", "Failed to toggle pin"))) {
+                self.refreshStatus();
+                self.setToast(.info, if (self.cur_pinned) self.t("已锁定当前壁纸", "Current wallpaper pinned") else self.t("已取消锁定", "Wallpaper unpinned"));
+            }
+        } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
     }
     fn nextWallpaper(self: *TuiApp) void {
         if (self.rpc(.next, "{}")) |r| {
-            self.gpa.free(r);
-            self.refreshStatus();
-            self.setToast(.info, self.t("已切换到下一张", "Switched to next wallpaper"));
-        }
+            defer self.gpa.free(r);
+            if (self.checkRpcToast(r, self.t("切换下一张失败", "Failed to switch wallpaper"))) {
+                self.refreshStatus();
+                self.setToast(.info, self.t("已切换到下一张", "Switched to next wallpaper"));
+            }
+        } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
     }
     fn prevWallpaper(self: *TuiApp) void {
         if (self.history.pop()) |prev| {
@@ -2609,9 +2822,20 @@ pub const TuiApp = struct {
         }
         const pi = @min(self.pl_cursor, self.playlists.items.len - 1);
         var pl = &self.playlists.items[pi];
+        for (pl.entries.items) |ex| {
+            if (std.mem.eql(u8, ex, m.path)) {
+                self.setToast(.warn, self.t("该媒体已在播放列表中", "Media is already in playlist"));
+                return;
+            }
+        }
         const stored = core.pathguard.fmtInto(self.pl_snap.ensure(self.gpa), "{s}", .{m.path}) catch return;
         pl.entries.append(self.gpa, stored) catch return;
-        self.pushPlaylist(pl);
+        if (!self.pl_editing) {
+            if (!self.pushPlaylist(pl)) {
+                _ = pl.entries.pop();
+                return;
+            }
+        }
         self.dirty = true;
         self.setToast(.info, self.t("已加入播放列表", "Added to playlist"));
     }
@@ -2619,26 +2843,98 @@ pub const TuiApp = struct {
         if (self.src_cursor >= self.sources.items.len) return;
         var b: std.Io.Writer.Allocating = .init(self.gpa);
         defer b.deinit();
-        b.writer.writeAll("{\"id\":") catch return;
+        b.writer.writeAll("{\"source_id\":") catch return;
         cfg.writeJsonStr(&b.writer, self.sources.items[self.src_cursor].id) catch return;
         b.writer.writeByte('}') catch return;
         if (self.rpc(.remove_source, b.written())) |r| {
-            self.gpa.free(r);
-            self.refreshSources();
-            self.dirty = true;
-            self.setToast(.info, self.t("已删除来源", "Source removed"));
-        }
+            defer self.gpa.free(r);
+            if (self.checkRpcToast(r, self.t("删除来源失败", "Failed to remove source"))) {
+                self.refreshSources();
+                self.dirty = true;
+                self.setToast(.info, self.t("已删除来源", "Source removed"));
+            }
+        } else self.setToast(.err, self.t("守护进程未连接", "Daemon disconnected"));
     }
 };
-const Key = union(enum) { none, up, down, left, right, pgup, pgdn, tab, backtab, enter, esc, backspace, char: u8 };
-fn decodeKey(s: []const u8) Key {
+pub const RpcOutcome = union(enum) {
+    ok,
+    needs_preparation,
+    err: []const u8,
+};
+pub fn parseRpcOutcome(gpa: std.mem.Allocator, raw: []const u8, err_buf: []u8) RpcOutcome {
+    var parsed = std.json.parseFromSlice(std.json.Value, gpa, raw, .{}) catch {
+        const n = core.pathguard.copyToBuf(err_buf, "invalid response");
+        return .{ .err = err_buf[0..n] };
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        const n = core.pathguard.copyToBuf(err_buf, "invalid response");
+        return .{ .err = err_buf[0..n] };
+    }
+    if (parsed.value.object.get("ok")) |ov| {
+        if (ov == .bool and ov.bool) return .ok;
+    }
+    if (parsed.value.object.get("error")) |ev| if (ev == .object) {
+        const code = jStr(ev.object, "code", "");
+        const msg = jStr(ev.object, "message", "");
+        if (std.mem.eql(u8, code, "NEEDS_PREPARATION")) return .needs_preparation;
+        if (code.len > 0 and msg.len > 0) {
+            const s = std.fmt.bufPrint(err_buf, "{s}: {s}", .{ code, msg }) catch blk: {
+                const n = core.pathguard.copyToBuf(err_buf, msg);
+                break :blk err_buf[0..n];
+            };
+            return .{ .err = s };
+        }
+        if (msg.len > 0) {
+            const n = core.pathguard.copyToBuf(err_buf, msg);
+            return .{ .err = err_buf[0..n] };
+        }
+        if (code.len > 0) {
+            const n = core.pathguard.copyToBuf(err_buf, code);
+            return .{ .err = err_buf[0..n] };
+        }
+    };
+    const n = core.pathguard.copyToBuf(err_buf, "request rejected");
+    return .{ .err = err_buf[0..n] };
+}
+pub fn extractPlaylistEntry(ev: std.json.Value) ?[]const u8 {
+    if (ev == .string and ev.string.len > 0) return ev.string;
+    if (ev == .object) {
+        const s = jStr(ev.object, "media_id", jStr(ev.object, "path", ""));
+        if (s.len > 0) return s;
+    }
+    return null;
+}
+pub fn popUtf8List(list: *std.ArrayList(u8)) void {
+    while (list.items.len > 0) {
+        const b = list.pop().?;
+        if ((b & 0xC0) != 0x80) break;
+    }
+}
+pub fn appendUtf8Printable(gpa: std.mem.Allocator, list: *std.ArrayList(u8), bytes: []const u8) bool {
+    const view = std.unicode.Utf8View.init(bytes) catch return false;
+    var it = view.iterator();
+    var added = false;
+    while (it.nextCodepoint()) |cp| {
+        if (cp < 32 or cp == 127) continue;
+        var ub: [4]u8 = undefined;
+        const n = std.unicode.utf8Encode(cp, &ub) catch continue;
+        for (ub[0..n]) |b| list.append(gpa, b) catch return added;
+        added = true;
+    }
+    return added;
+}
+pub const Key = union(enum) { none, up, down, left, right, pgup, pgdn, tab, backtab, enter, esc, backspace, char: u8, text: []const u8 };
+pub fn decodeKey(s: []const u8) Key {
     if (s.len == 0) return .none;
     if (s.len == 1) return switch (s[0]) {
         27 => .esc,
         '\r', '\n' => .enter,
         '\t' => .tab,
         127, 8 => .backspace,
-        else => .{ .char = s[0] },
+        0...7, 11...12, 14...26, 28...31 => .{ .char = s[0] },
+        32...126 => .{ .char = s[0] },
+        else => .none,
     };
     if (s[0] == 27 and s.len >= 3 and s[1] == '[') {
         return switch (s[2]) {
@@ -2652,6 +2948,7 @@ fn decodeKey(s: []const u8) Key {
             else => .none,
         };
     }
+    if (s[0] != 27 and std.unicode.utf8ValidateSlice(s)) return .{ .text = s };
     return .none;
 }
 
@@ -2726,10 +3023,12 @@ pub fn run(
     gpa: std.mem.Allocator,
     sock_path: []const u8,
     prefs_path: []const u8,
+    config_path: []const u8,
+    media_dir: ?[]const u8,
     lang_override: ?loc.Pref,
     env: *const std.process.Environ.Map,
 ) !u8 {
-    var app = try TuiApp.init(gpa, sock_path, prefs_path, lang_override, env);
+    var app = try TuiApp.init(gpa, sock_path, prefs_path, config_path, media_dir, lang_override, env);
     defer app.deinit();
     app.connect();
     var orig: linux.termios = undefined;
@@ -2801,6 +3100,8 @@ pub fn dumpFrame(
     gpa: std.mem.Allocator,
     sock_path: []const u8,
     prefs_path: []const u8,
+    config_path: []const u8,
+    media_dir: ?[]const u8,
     lang_override: ?loc.Pref,
     env: *const std.process.Environ.Map,
     spec: []const u8,
@@ -2813,7 +3114,7 @@ pub fn dumpFrame(
     const w = std.fmt.parseInt(usize, dit.next() orelse "120", 10) catch 120;
     const h = std.fmt.parseInt(usize, dit.next() orelse "32", 10) catch 32;
     const pg_n = std.fmt.parseInt(u8, pg_s, 10) catch 1;
-    var app = try TuiApp.init(gpa, sock_path, prefs_path, lang_override, env);
+    var app = try TuiApp.init(gpa, sock_path, prefs_path, config_path, media_dir, lang_override, env);
     defer app.deinit();
     app.connect();
     app.page = @fromBackingInt(@intCast(@min(4, pg_n -| 1)));
@@ -2829,7 +3130,7 @@ test "tui renders all 4 responsive tiers and all 5 pages in zh and en" {
     var env = std.process.Environ.Map.init(std.testing.allocator);
     defer env.deinit();
     for ([_]loc.Pref{ .@"zh-Hans", .@"en-US" }) |lp| {
-        var app = try TuiApp.init(std.testing.allocator, "/tmp/nonexistent-tui-test.sock", "", lp, &env);
+        var app = try TuiApp.init(std.testing.allocator, "/tmp/nonexistent-tui-test.sock", "", "/etc/liuguang/config.toml", null, lp, &env);
         defer app.deinit();
         var cv: Canvas = .{ .gpa = std.testing.allocator };
         defer cv.deinit();
@@ -2842,4 +3143,30 @@ test "tui renders all 4 responsive tiers and all 5 pages in zh and en" {
             }
         }
     }
+}
+
+test "tui parses object playlist entries, UTF-8 text input/backspace, and RPC error outcomes" {
+    const gpa = std.testing.allocator;
+    var parsed = try std.json.parseFromSlice(std.json.Value, gpa, "[{\"media_id\":\"/v/1.mp4\"},\"/v/2.png\"]", .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("/v/1.mp4", extractPlaylistEntry(parsed.value.array.items[0]).?);
+    try std.testing.expectEqualStrings("/v/2.png", extractPlaylistEntry(parsed.value.array.items[1]).?);
+
+    const k = decodeKey("柠檬壁纸");
+    try std.testing.expect(k == .text);
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(gpa);
+    try std.testing.expect(appendUtf8Printable(gpa, &buf, k.text));
+    try std.testing.expectEqualStrings("柠檬壁纸", buf.items);
+    popUtf8List(&buf);
+    try std.testing.expectEqualStrings("柠檬壁", buf.items);
+    popUtf8List(&buf);
+    try std.testing.expectEqualStrings("柠檬", buf.items);
+
+    var eb: [128]u8 = undefined;
+    try std.testing.expect(parseRpcOutcome(gpa, "{\"ok\":true,\"result\":{}}", &eb) == .ok);
+    try std.testing.expect(parseRpcOutcome(gpa, "{\"ok\":false,\"error\":{\"code\":\"NEEDS_PREPARATION\",\"message\":\"transcode\"}}", &eb) == .needs_preparation);
+    const err_out = parseRpcOutcome(gpa, "{\"ok\":false,\"error\":{\"code\":\"INVALID_PARAMS\",\"message\":\"bad\"}}", &eb);
+    try std.testing.expect(err_out == .err);
+    try std.testing.expectEqualStrings("INVALID_PARAMS: bad", err_out.err);
 }

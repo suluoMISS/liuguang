@@ -28,8 +28,78 @@ const TAG_POLICY: u64 = 5;
 const TAG_SLIDE: u64 = 6;
 const TAG_HYPR: u64 = 7;
 const TAG_SCAN: u64 = 8;
+const TAG_THUMB: u64 = 9;
 const TAG_CLIENT_BASE: u64 = 1000;
 const MAX_CLIENTS: usize = 64;
+const ActiveThumb = struct {
+    pid: i32 = -1,
+    started_ns: u64 = 0,
+    cache_buf: [4096]u8 = undefined,
+    cache_len: usize = 0,
+    tmp_buf: [4096]u8 = undefined,
+    tmp_len: usize = 0,
+    fn cacheSlice(self: *const ActiveThumb) []const u8 {
+        return self.cache_buf[0..self.cache_len];
+    }
+    fn tmpSlice(self: *const ActiveThumb) []const u8 {
+        return self.tmp_buf[0..self.tmp_len];
+    }
+};
+const ThumbWaiter = struct {
+    client_idx: usize = 0,
+    client_gen: u64 = 0,
+    req_id_buf: [64]u8 = @splat(0),
+    req_id_len: usize = 0,
+    media_id_buf: [4096]u8 = undefined,
+    media_id_len: usize = 0,
+    canon_buf: [4096]u8 = undefined,
+    canon_len: usize = 0,
+    cache_buf: [4096]u8 = undefined,
+    cache_len: usize = 0,
+    mw: u32 = 320,
+    mh: u32 = 200,
+    at_ms: u64 = 0,
+    fn init(client_idx: usize, client_gen: u64, req_id: []const u8, media_id: []const u8, canon: []const u8, cache: []const u8, mw: u32, mh: u32, at_ms: u64) ThumbWaiter {
+        var tw: ThumbWaiter = .{
+            .client_idx = client_idx,
+            .client_gen = client_gen,
+            .mw = mw,
+            .mh = mh,
+            .at_ms = at_ms,
+        };
+        tw.req_id_len = pg.copyToBuf(&tw.req_id_buf, req_id);
+        tw.media_id_len = pg.copyToBuf(&tw.media_id_buf, media_id);
+        tw.canon_len = pg.copyToBuf(&tw.canon_buf, canon);
+        tw.cache_len = pg.copyToBuf(&tw.cache_buf, cache);
+        return tw;
+    }
+    fn reqId(self: *const ThumbWaiter) []const u8 {
+        return self.req_id_buf[0..self.req_id_len];
+    }
+    fn mediaId(self: *const ThumbWaiter) []const u8 {
+        return self.media_id_buf[0..self.media_id_len];
+    }
+    fn canonSlice(self: *const ThumbWaiter) []const u8 {
+        return self.canon_buf[0..self.canon_len];
+    }
+    fn cacheSlice(self: *const ThumbWaiter) []const u8 {
+        return self.cache_buf[0..self.cache_len];
+    }
+};
+const PendingApply = struct {
+    active: bool = false,
+    output_buf: [64]u8 = @splat(0),
+    output_len: usize = 0,
+    media_buf: [4096]u8 = undefined,
+    media_len: usize = 0,
+    pinned_opt: ?bool = null,
+    fn outputName(self: *const PendingApply) []const u8 {
+        return self.output_buf[0..self.output_len];
+    }
+    fn mediaPath(self: *const PendingApply) []const u8 {
+        return self.media_buf[0..self.media_len];
+    }
+};
 const ScanWaiterKind = enum { rescan, scan_source, add_source };
 const ScanWaiter = struct {
     client_idx: usize = 0,
@@ -65,6 +135,9 @@ const ScanWaiter = struct {
 const ScanWorker = struct {
     active: bool = false,
     pending_rerun: bool = false,
+    pending_full: bool = false,
+    pending_source_buf: [4096]u8 = undefined,
+    pending_source_len: usize = 0,
     thread: ?std.Thread = null,
     spec: ?library.ScanSpec = null,
     result: ?library.Library = null,
@@ -76,6 +149,9 @@ const ScanWorker = struct {
         self.waiter_cnt += 1;
         return true;
     }
+    fn pendingSourceSlice(self: *const ScanWorker) []const u8 {
+        return if (self.pending_full) "" else self.pending_source_buf[0..self.pending_source_len];
+    }
 };
 const ClientConn = struct {
     fd: i32 = -1,
@@ -86,6 +162,7 @@ const ClientConn = struct {
     out_off: usize = 0,
     subscribed: bool = false,
     waiting_scan: bool = false,
+    waiting_thumb: bool = false,
     last_active_ns: u64 = 0,
     fn ensureOut(self: *ClientConn, gpa: std.mem.Allocator) *std.Io.Writer.Allocating {
         if (self.out_buf == null) self.out_buf = .init(gpa);
@@ -104,6 +181,7 @@ const ClientConn = struct {
         self.out_off = 0;
         self.subscribed = false;
         self.waiting_scan = false;
+        self.waiting_thumb = false;
     }
 };
 const BackendKind = enum {
@@ -144,9 +222,11 @@ const Channel = struct {
     transform: wayland.OutputTransform = .{},
     present_ok: u64 = 0,
     present_failures: u64 = 0,
+    consecutive_failures: u64 = 0,
     dmabuf_fallbacks: u64 = 0,
     last_pts_ms: u64 = 0,
     next_frame_ns: u64 = 0,
+    last_slide_ns: u64 = 0,
     fps_est: f64 = 0.0,
     trans_start_ns: u64 = 0,
     trans_duration_ms: u32 = 0,
@@ -154,9 +234,17 @@ const Channel = struct {
     using_transcode_cache: bool = false,
     lib_cursor: usize = 0,
     fn initName(name: []const u8) Channel {
-        var ch: Channel = .{};
+        var ch: Channel = .{ .last_slide_ns = loop.monoNs() };
         ch.output_len = pg.copyToBuf(&ch.output_buf, name);
         return ch;
+    }
+    fn recordPresentOk(self: *Channel) void {
+        self.present_ok += 1;
+        self.consecutive_failures = 0;
+    }
+    fn recordPresentFail(self: *Channel) void {
+        self.present_failures += 1;
+        self.consecutive_failures += 1;
     }
     fn outputName(self: *const Channel) []const u8 {
         return self.output_buf[0..self.output_len];
@@ -211,11 +299,20 @@ const Daemon = struct {
     listen_fd: i32,
     listen_dev: u64 = 0,
     listen_ino: u64 = 0,
+    socket_gid: ?u32 = null,
     frame_tfd: i32,
     policy_tfd: i32,
     slide_tfd: i32,
     scan_efd: i32,
+    thumb_tfd: i32,
+    next_policy_ns: u64 = 0,
+    va_hint_buf: [64]u8 = @splat(0),
+    va_hint_len: usize = 0,
     scan_worker: ScanWorker = .{},
+    thumb_active: [2]ActiveThumb = @splat(.{}),
+    thumb_waiters: std.ArrayList(ThumbWaiter) = .empty,
+    thumb_seq: u64 = 0,
+    pending_applies: [8]PendingApply = @splat(.{}),
     channels: std.ArrayList(Channel) = .empty,
     removed_sources: std.ArrayList([]const u8) = .empty,
     hidden_media: std.ArrayList([]const u8) = .empty,
@@ -273,17 +370,23 @@ const Daemon = struct {
         const policy_tfd = try loop.timerCreate();
         const slide_tfd = try loop.timerCreate();
         const scan_efd = try loop.eventCreate();
+        const thumb_tfd = try loop.timerCreate();
         const lfd = try bindUnixSocket(sock);
         var st: linux.Statx = undefined;
         var ldev: u64 = 0;
         var lino: u64 = 0;
+        var lgid: ?u32 = null;
         if (pg.toZ(&tmp_buf, sock)) |sz| {
-            if (linux.errno(linux.statx(linux.AT.FDCWD, sz.ptr, 0, .{ .INO = true }, &st)) == .SUCCESS) {
+            if (linux.errno(linux.statx(linux.AT.FDCWD, sz.ptr, 0, .{ .INO = true, .GID = true }, &st)) == .SUCCESS) {
                 ldev = (@as(u64, st.dev_major) << 32) | st.dev_minor;
                 lino = st.ino;
+                lgid = st.gid;
             }
         } else |_| {}
-        const va_hint = if (std.ascii.eqlIgnoreCase(config.hardware_decode, "disabled") or std.ascii.eqlIgnoreCase(config.hardware_decode, "off")) "off" else config.video_vaapi;
+        const va_hint = effectiveVaHint(&config);
+        vk_video.initVulkanLoaderEnv(va_hint);
+        transcode.sweepStaleTemps(tcdir, ".part");
+        transcode.sweepStaleTemps(tdir, ".tmp.");
         const vk = vk_video.VkVideoContext.init(va_hint);
         const va = vaapi.VaRuntime.init(va_hint);
         const pol = policy.PolicyMonitor.init(gpa, env);
@@ -309,20 +412,24 @@ const Daemon = struct {
             .listen_fd = lfd,
             .listen_dev = ldev,
             .listen_ino = lino,
+            .socket_gid = lgid,
             .frame_tfd = frame_tfd,
             .policy_tfd = policy_tfd,
             .slide_tfd = slide_tfd,
             .scan_efd = scan_efd,
+            .thumb_tfd = thumb_tfd,
             .start_ns = loop.monoNs(),
             .last_slide_ns = loop.monoNs(),
             .prng = std.Random.DefaultPrng.init(loop.monoNs()),
         };
+        self.va_hint_len = pg.copyToBuf(&self.va_hint_buf, va_hint);
         try self.lp.add(sig_fd, linux.EPOLL.IN, TAG_SIGNAL);
         try self.lp.add(lfd, linux.EPOLL.IN, TAG_LISTEN);
         try self.lp.add(frame_tfd, linux.EPOLL.IN, TAG_FRAME);
         try self.lp.add(policy_tfd, linux.EPOLL.IN, TAG_POLICY);
         try self.lp.add(slide_tfd, linux.EPOLL.IN, TAG_SLIDE);
         try self.lp.add(scan_efd, linux.EPOLL.IN, TAG_SCAN);
+        try self.lp.add(thumb_tfd, linux.EPOLL.IN, TAG_THUMB);
         if (self.pol.hypr_fd >= 0) {
             try self.lp.add(self.pol.hypr_fd, linux.EPOLL.IN, TAG_HYPR);
         }
@@ -352,6 +459,7 @@ const Daemon = struct {
             try self.channels.append(gpa, ch);
         }
         self.initLibraryAndRestoreState();
+        self.pol.sampleLazyResources(self.gpa, &self.config);
         self.applyPolicyState();
         self.syncTimers();
         vaapi.trimMemory();
@@ -364,6 +472,17 @@ const Daemon = struct {
         self.scan_worker.spec = null;
         if (self.scan_worker.result) |*rl| rl.deinit(self.gpa);
         self.scan_worker.result = null;
+        for (&self.thumb_active) |*at| {
+            if (at.pid > 0) {
+                _ = linux.kill(-at.pid, linux.SIG.KILL);
+                var st_t: i32 = 0;
+                _ = linux.waitpid(at.pid, &st_t, 0);
+                var tbuf: [4096]u8 = undefined;
+                if (pg.toZ(&tbuf, at.tmpSlice())) |tz| _ = linux.unlink(tz.ptr) else |_| {}
+                at.pid = -1;
+            }
+        }
+        self.thumb_waiters.deinit(self.gpa);
         for (&self.clients) |*cl| cl.close(self.gpa, &self.lp);
         for (self.channels.items) |*ch| ch.deinit();
         self.channels.deinit(self.gpa);
@@ -377,6 +496,7 @@ const Daemon = struct {
         self.va.deinit();
         self.pol.deinit();
         self.config.deinit(self.gpa);
+        _ = linux.close(self.thumb_tfd);
         _ = linux.close(self.scan_efd);
         _ = linux.close(self.slide_tfd);
         _ = linux.close(self.policy_tfd);
@@ -441,6 +561,7 @@ const Daemon = struct {
                     self.stepFrames(now);
                 } else if (tag == TAG_POLICY) {
                     _ = loop.timerDrain(self.policy_tfd);
+                    self.next_policy_ns = 0;
                     self.reconnect_ticks +%= 1;
                     if (self.backend_kind == .wayland and self.wl == null and (self.reconnect_ticks % 5 == 0)) self.tryReconnectWayland();
                     if (self.backend_kind == .drm and self.drm == null and (self.reconnect_ticks % 5 == 0)) self.tryConnectDrm();
@@ -448,9 +569,21 @@ const Daemon = struct {
                     self.pol.sampleLazyResources(self.gpa, &self.config);
                     self.applyPolicyState();
                     self.maybeUnloadPausedChannels(now);
-                    if (self.transcoder.pollAll(&self.config)) {
-                        self.broadcastEvent("MEDIA_PREPARED", "");
-                        self.hotSwapReadyTranscodes();
+                    var fin_buf: [8]transcode.PollFinished = undefined;
+                    const fin_cnt = self.transcoder.pollAllNotify(&self.config, &fin_buf);
+                    if (fin_cnt > 0) {
+                        var any_ok = false;
+                        for (fin_buf[0..fin_cnt]) |f| {
+                            if (f.ok) {
+                                any_ok = true;
+                                self.broadcastMediaPrepared(f.source_path, f.cache_path);
+                                self.applyPendingForMedia(f.source_path);
+                            } else {
+                                self.clearPendingForMedia(f.source_path);
+                                self.broadcastError(f.source_path, f.err_msg);
+                            }
+                        }
+                        if (any_ok) self.hotSwapReadyTranscodes();
                     }
                     if (self.reconnect_ticks % 60 == 0) self.pruneCaches();
                     self.reapIdleClients(now);
@@ -459,6 +592,9 @@ const Daemon = struct {
                     self.stepSlideshow(now);
                 } else if (tag == TAG_SCAN) {
                     self.finishAsyncScan();
+                } else if (tag == TAG_THUMB) {
+                    _ = loop.timerDrain(self.thumb_tfd);
+                    self.pollThumbQueue(now);
                 } else if (tag >= TAG_CLIENT_BASE and tag < TAG_CLIENT_BASE + MAX_CLIENTS) {
                     self.handleClientEvent(@intCast(tag - TAG_CLIENT_BASE), ev.events, now);
                 }
@@ -494,7 +630,7 @@ const Daemon = struct {
             }
             self.channels.append(self.gpa, ch) catch ch.deinit();
         }
-        self.broadcastEvent("OUTPUT_CHANGED", "");
+        self.broadcastOutputChanged();
     }
     fn tryReconnectWayland(self: *Daemon) void {
         if (wayland.WaylandHost.init(self.gpa)) |host| {
@@ -549,30 +685,42 @@ const Daemon = struct {
                 ch.next_frame_ns = now;
             }
         }
-        self.broadcastEvent("STATE_CHANGED", "");
+        self.broadcastStateChanged();
     }
     fn presentShmToDrm(dh: *drm_kms.DrmHost, dout: *drm_kms.DrmOutput, img: media.ShmImage) !void {
         if (img.size == 0 or img.fd < 0) return error.InvalidShm;
         try dh.presentShmFd(dout, img.fd, img.width, img.height, img.stride);
     }
+    fn channelSlideIntervalSec(self: *const Daemon, ch: *const Channel) ?u64 {
+        if (ch.pinned or ch.isPaused() or self.staticWallpaper() != null) return null;
+        if (self.activePlaylistFor(ch.outputName())) |pl| {
+            if (pl.entries.items.len <= 1) return null;
+            if (ch.kind == .video and std.mem.eql(u8, pl.video_end, "loop")) return null;
+            return @max(@as(u64, 1), pl.interval_seconds);
+        }
+        if (!self.config.slideshow_enabled or self.lib.items.items.len <= 1) return null;
+        if (self.config.findOutput(ch.outputName())) |oc| {
+            if (oc.interval_seconds) |iv| if (iv > 0) return iv;
+        }
+        return @max(@as(u64, 1), self.config.slideshow_interval_seconds);
+    }
     fn syncTimers(self: *Daemon) void {
         const now = loop.monoNs();
         var soonest_ns: ?u64 = null;
         var any_video_active = false;
+        var any_video_present = false;
         var any_policy_paused = false;
         var any_paused_loaded = false;
-        var any_unpinned = false;
-        var slide_iv_s: u64 = self.config.slideshow_interval_seconds;
+        var slide_soonest_ns: ?u64 = null;
         for (self.channels.items) |*ch| {
-            if (!ch.pinned and self.staticWallpaper() == null) any_unpinned = true;
+            if (ch.kind == .video) any_video_present = true;
             if (ch.policy_paused) any_policy_paused = true;
             if (ch.isPaused() and ch.decoder != null) any_paused_loaded = true;
-            if (self.activePlaylistFor(ch.outputName())) |pl| {
-                if (pl.interval_seconds > 0) slide_iv_s = @min(slide_iv_s, pl.interval_seconds);
-            } else if (self.config.findOutput(ch.outputName())) |oc| {
-                if (oc.interval_seconds) |iv| if (iv > 0) {
-                    slide_iv_s = @min(slide_iv_s, iv);
-                };
+            if (self.channelSlideIntervalSec(ch)) |iv_s| {
+                const iv_ns = iv_s * std.time.ns_per_s;
+                const elapsed = now -| ch.last_slide_ns;
+                const rem = if (elapsed >= iv_ns) 1_000_000_000 else iv_ns - elapsed;
+                slide_soonest_ns = if (slide_soonest_ns) |s| @min(s, rem) else rem;
             }
             if (!ch.isPaused() and ch.decoder != null) {
                 any_video_active = true;
@@ -589,18 +737,22 @@ const Daemon = struct {
         } else {
             loop.timerDisarm(self.frame_tfd);
         }
-        if (any_video_active or any_policy_paused or any_paused_loaded or self.transcoder.hasActive() or
-            (self.backend_kind == .wayland and self.wl == null) or (self.backend_kind == .drm and (self.drm == null or self.drm.?.master.state != .yes)))
-        {
-            loop.timerArmOnceMs(self.policy_tfd, if (self.transcoder.hasActive()) 500 else 2000);
-        } else {
+        const need_policy = any_video_active or any_policy_paused or any_paused_loaded or self.transcoder.hasActive() or
+            (self.config.pause_when_display_off and any_video_present) or
+            (self.backend_kind == .wayland and self.wl == null) or
+            (self.backend_kind == .drm and (self.drm == null or self.drm.?.master.state != .yes));
+        if (need_policy) {
+            const want_iv_ns: u64 = (if (self.transcoder.hasActive()) @as(u64, 500) else @as(u64, 2000)) * std.time.ns_per_ms;
+            if (self.next_policy_ns == 0 or self.next_policy_ns > now + want_iv_ns) {
+                self.next_policy_ns = now + want_iv_ns;
+                const rem_ns = if (self.next_policy_ns > now) self.next_policy_ns - now else 1_000_000;
+                loop.timerArmOnceNs(self.policy_tfd, rem_ns);
+            }
+        } else if (self.next_policy_ns != 0) {
+            self.next_policy_ns = 0;
             loop.timerDisarm(self.policy_tfd);
         }
-        const has_pool = self.lib.items.items.len > 1 or self.config.playlists.items.len > 0;
-        if (self.config.slideshow_enabled and any_unpinned and has_pool) {
-            const iv_ns = @max(1, slide_iv_s) * std.time.ns_per_s;
-            const elapsed = now -| self.last_slide_ns;
-            const rem = if (elapsed >= iv_ns) 1_000_000_000 else iv_ns - elapsed;
+        if (slide_soonest_ns) |rem| {
             loop.timerArmOnceNs(self.slide_tfd, rem);
         } else {
             loop.timerDisarm(self.slide_tfd);
@@ -624,7 +776,7 @@ const Daemon = struct {
         }
         self.maybeResumeUnloadedChannels();
         self.maybeUnloadPausedChannels(now);
-        if (changed) self.broadcastEvent("STATE_CHANGED", "");
+        if (changed) self.broadcastStateChanged();
     }
     fn pauseUnloadDelayNs(reason: ?[]const u8) u64 {
         const r = reason orelse return 20 * std.time.ns_per_s;
@@ -728,7 +880,7 @@ const Daemon = struct {
                     self.advanceChannel(ch);
                     continue;
                 }
-                ch.present_failures += 1;
+                ch.recordPresentFail();
                 ch.next_frame_ns = now + 50 * std.time.ns_per_ms;
                 continue;
             };
@@ -739,22 +891,22 @@ const Daemon = struct {
                         if (ch.drm_out) |dout| {
                             if (dh.presentDmabuf(dout, vs.info.fd, vs.info.width, vs.info.height, vs.info.stride, vs.info.fourcc, vs.info.modifier)) |_| {
                                 ch.is_dmabuf = true;
-                                ch.present_ok += 1;
+                                ch.recordPresentOk();
                             } else |err| {
                                 ch.is_dmabuf = false;
                                 if (err == error.MasterUnavailable) {} else if (dec.capturePauseSnapshot()) |snap_const| {
                                     var snap = snap_const;
                                     defer snap.deinit();
-                                    if (presentShmToDrm(dh, dout, snap)) |_| ch.present_ok += 1 else |e2| {
-                                        if (e2 != error.MasterUnavailable) ch.present_failures += 1;
+                                    if (presentShmToDrm(dh, dout, snap)) |_| ch.recordPresentOk() else |e2| {
+                                        if (e2 != error.MasterUnavailable) ch.recordPresentFail();
                                     }
-                                } else ch.present_failures += 1;
+                                } else ch.recordPresentFail();
                             }
-                        } else ch.present_ok += 1;
+                        } else ch.recordPresentOk();
                     } else {
                         ch.is_dmabuf = true;
                         const presented = if (self.wl) |w| (if (ch.wl_out) |wo| w.presentExportSlot(wo, vs.info) else false) else false;
-                        if (presented or self.wl == null or ch.wl_out == null) ch.present_ok += 1 else ch.present_failures += 1;
+                        if (presented or self.wl == null or ch.wl_out == null) ch.recordPresentOk() else ch.recordPresentFail();
                     }
                 },
                 .dmabuf => |dm| {
@@ -762,17 +914,17 @@ const Daemon = struct {
                     const presented = if (self.wl) |w| (if (ch.wl_out) |wo| w.presentDmaBuf(wo, dm.desc, dm.av_frame, dm.visible_w, dm.visible_h) else false) else false;
                     if (presented) {
                         ch.is_dmabuf = true;
-                        ch.present_ok += 1;
+                        ch.recordPresentOk();
                     } else {
                         if (self.wl == null or ch.wl_out == null) {
                             var d = dm.desc;
                             d.closeFds();
                             ch.is_dmabuf = true;
-                            ch.present_ok += 1;
+                            ch.recordPresentOk();
                         } else {
                             ch.is_dmabuf = false;
                             ch.dmabuf_fallbacks += 1;
-                            ch.present_failures += 1;
+                            ch.recordPresentFail();
                             dec.notifyDmabufRejected();
                         }
                         media.freeAvFrame(dm.av_frame);
@@ -786,35 +938,43 @@ const Daemon = struct {
                         defer img.deinit();
                         if (ch.drm_out) |dout| {
                             if (presentShmToDrm(dh, dout, img)) |_| {
-                                ch.present_ok += 1;
+                                ch.recordPresentOk();
                             } else |err| {
-                                if (err != error.MasterUnavailable) ch.present_failures += 1;
+                                if (err != error.MasterUnavailable) ch.recordPresentFail();
                             }
-                        } else ch.present_ok += 1;
+                        } else ch.recordPresentOk();
                     } else {
                         const presented = if (self.wl) |w| (if (ch.wl_out) |wo| w.presentShm(wo, sm.img) else false) else false;
                         if (presented) {
-                            ch.present_ok += 1;
+                            ch.recordPresentOk();
                         } else {
                             var img = sm.img;
                             img.deinit();
-                            if (self.wl == null or ch.wl_out == null) ch.present_ok += 1 else ch.present_failures += 1;
+                            if (self.wl == null or ch.wl_out == null) ch.recordPresentOk() else ch.recordPresentFail();
                         }
                     }
                 },
             }
             const base_iv = dec.frameIntervalNs();
             var iv = if (self.pol.cpu_pressure) base_iv * 2 else base_iv;
-            if (self.config.refresh_matched_pacing) {
+            if (self.config.refresh_matched_pacing and !self.pol.cpu_pressure) {
                 const refresh_mhz: u64 = if (ch.wl_out) |wo| (if (wo.refresh_mhz > 0) @intCast(wo.refresh_mhz) else 0) else if (ch.drm_out) |dout| blk: {
                     if (dout.active_mode) |*m| break :blk drm_kms.modeRefreshMhz(m);
                     break :blk 0;
                 } else 0;
-                if (refresh_mhz >= 24_000) {
-                    const vblank_ns: u64 = 1_000_000_000_000 / refresh_mhz;
-                    if (vblank_ns > 0) {
-                        const div = @max(@as(u64, 1), (iv + vblank_ns - 1) / vblank_ns);
-                        iv = div * vblank_ns;
+                if (refresh_mhz >= 24_000 and iv > 0) {
+                    const refresh_hz = @as(f64, @floatFromInt(refresh_mhz)) / 1000.0;
+                    const source_fps = @as(f64, std.time.ns_per_s) / @as(f64, @floatFromInt(iv));
+                    if (source_fps > 0.0) {
+                        const ratio = refresh_hz / source_fps;
+                        if (ratio >= 1.9) {
+                            const mult = @max(1.0, @round(ratio));
+                            const paced_fps = refresh_hz / mult;
+                            const rate = paced_fps / source_fps;
+                            if (rate >= 0.90 and rate <= 1.00) {
+                                iv = @intFromFloat(@as(f64, std.time.ns_per_s) / paced_fps);
+                            }
+                        }
                     }
                 }
             }
@@ -833,30 +993,55 @@ const Daemon = struct {
     }
     fn stepSlideshow(self: *Daemon, now: u64) void {
         self.last_slide_ns = now;
-        if (!self.config.slideshow_enabled or self.staticWallpaper() != null) return;
+        if (self.staticWallpaper() != null) return;
         for (self.channels.items) |*ch| {
-            if (ch.pinned or ch.isPaused()) continue;
-            if (ch.kind == .video) {
-                if (self.activePlaylistFor(ch.outputName())) |pl| {
-                    if (std.mem.eql(u8, pl.video_end, "next")) continue;
-                }
-            }
+            const iv_s = self.channelSlideIntervalSec(ch) orelse continue;
+            const iv_ns = iv_s * std.time.ns_per_s;
+            if (now -| ch.last_slide_ns < iv_ns) continue;
+            ch.last_slide_ns = now;
             self.advanceChannel(ch);
         }
     }
     fn advanceChannel(self: *Daemon, ch: *Channel) void {
+        const oc = self.config.findOutput(ch.outputName());
         if (self.activePlaylistFor(ch.outputName())) |pl| {
             const n = pl.entries.items.len;
             if (n == 0) return;
             const is_rand = std.mem.eql(u8, pl.order, "random") or std.mem.eql(u8, pl.order, "shuffle");
             const idx = self.pickIndex(n, ch.lib_cursor, is_rand, pl.avoid_repeat, ch.mediaPath(), pl.entries.items);
             ch.lib_cursor = idx;
-            self.setChannelMedia(ch, pl.entries.items[idx], null) catch {};
+            self.setChannelMedia(ch, pl.entries.items[idx], null) catch {
+                if (oc) |o| if (o.fallback_image) |fb| self.setChannelMedia(ch, fb, null) catch {};
+            };
             return;
         }
         const n = self.lib.items.items.len;
         if (n == 0) return;
-        const is_rand = std.mem.eql(u8, self.config.slideshow_order, "shuffle") or std.mem.eql(u8, self.config.slideshow_order, "random");
+        const order_s = if (oc) |o| (o.order orelse self.config.slideshow_order) else self.config.slideshow_order;
+        const is_rand = std.mem.eql(u8, order_s, "shuffle") or std.mem.eql(u8, order_s, "random");
+        if (oc) |o| if (o.media_directory) |mdir| {
+            var cbuf: [4096]u8 = undefined;
+            const root_canon = pg.canonicalizeBuf(&cbuf, mdir) catch mdir;
+            var matched: std.ArrayList(usize) = .empty;
+            defer matched.deinit(self.gpa);
+            for (self.lib.items.items, 0..) |it, li| {
+                if (pg.isWithinRoot(it.path, root_canon)) matched.append(self.gpa, li) catch {};
+            }
+            if (matched.items.len > 0) {
+                const mn = matched.items.len;
+                var mi = if (is_rand) self.prng.random().uintLessThan(usize, mn) else (ch.lib_cursor + 1) % mn;
+                if (self.config.slideshow_avoid_repeat and mn > 1) {
+                    if (ch.mediaPath()) |cur| {
+                        if (std.mem.eql(u8, self.lib.items.items[matched.items[mi]].path, cur)) mi = (mi + 1) % mn;
+                    }
+                }
+                ch.lib_cursor = mi;
+                self.setChannelMedia(ch, self.lib.items.items[matched.items[mi]].path, null) catch {
+                    if (o.fallback_image) |fb| self.setChannelMedia(ch, fb, null) catch {};
+                };
+                return;
+            }
+        };
         var idx = if (is_rand) self.prng.random().uintLessThan(usize, n) else (ch.lib_cursor + 1) % n;
         if (self.config.slideshow_avoid_repeat and n > 1) {
             if (ch.mediaPath()) |cur| {
@@ -864,7 +1049,9 @@ const Daemon = struct {
             }
         }
         ch.lib_cursor = idx;
-        self.setChannelMedia(ch, self.lib.items.items[idx].path, null) catch {};
+        self.setChannelMedia(ch, self.lib.items.items[idx].path, null) catch {
+            if (oc) |o| if (o.fallback_image) |fb| self.setChannelMedia(ch, fb, null) catch {};
+        };
     }
     fn pickIndex(self: *Daemon, n: usize, cur_idx: usize, is_rand: bool, no_rep: bool, cur_path: ?[]const u8, entries: []const []const u8) usize {
         var idx = if (is_rand) self.prng.random().uintLessThan(usize, n) else (cur_idx + 1) % n;
@@ -916,10 +1103,81 @@ const Daemon = struct {
         }
         return false;
     }
+    fn setPendingApply(self: *Daemon, out_name: []const u8, media_path: []const u8, pinned_opt: ?bool) void {
+        for (&self.pending_applies) |*pa| {
+            if (pa.active and std.mem.eql(u8, pa.outputName(), out_name)) {
+                pa.media_len = pg.copyToBuf(&pa.media_buf, media_path);
+                pa.pinned_opt = pinned_opt;
+                return;
+            }
+        }
+        for (&self.pending_applies) |*pa| {
+            if (!pa.active) {
+                pa.active = true;
+                pa.output_len = pg.copyToBuf(&pa.output_buf, out_name);
+                pa.media_len = pg.copyToBuf(&pa.media_buf, media_path);
+                pa.pinned_opt = pinned_opt;
+                return;
+            }
+        }
+    }
+    fn clearPendingForOutput(self: *Daemon, out_name: []const u8) void {
+        for (&self.pending_applies) |*pa| {
+            if (pa.active and std.mem.eql(u8, pa.outputName(), out_name)) pa.active = false;
+        }
+    }
+    fn clearPendingForMedia(self: *Daemon, media_path: []const u8) void {
+        for (&self.pending_applies) |*pa| {
+            if (pa.active and std.mem.eql(u8, pa.mediaPath(), media_path)) pa.active = false;
+        }
+    }
+    fn applyPendingForMedia(self: *Daemon, media_path: []const u8) void {
+        for (&self.pending_applies) |*pa| {
+            if (!pa.active or !std.mem.eql(u8, pa.mediaPath(), media_path)) continue;
+            pa.active = false;
+            if (self.findChannel(pa.outputName())) |ch| {
+                self.setChannelMedia(ch, pa.mediaPath(), pa.pinned_opt) catch {};
+            }
+        }
+    }
+    fn syncVaRuntimeFromConfig(self: *Daemon) void {
+        const next_hint = effectiveVaHint(&self.config);
+        if (std.mem.eql(u8, self.va_hint_buf[0..self.va_hint_len], next_hint)) return;
+        self.va_hint_len = pg.copyToBuf(&self.va_hint_buf, next_hint);
+        self.va.deinit();
+        self.va = vaapi.VaRuntime.init(next_hint);
+    }
     fn setChannelMedia(self: *Daemon, ch: *Channel, raw_path: []const u8, pinned_opt: ?bool) !void {
         var canon_buf: [4096]u8 = undefined;
         const canon = try self.checkPathBuf(&canon_buf, raw_path);
         const kind = pg.classifyPath(canon) orelse return error.UnsupportedMedia;
+        var tcbuf: [4096]u8 = undefined;
+        var cached: ?[]const u8 = null;
+        if (kind == .video) {
+            cached = self.transcoder.readyCachePathBuf(&tcbuf, self.transcode_dir, canon, &self.config);
+            var tdir_buf: [4096]u8 = undefined;
+            const tc_root = pg.canonicalizeBuf(&tdir_buf, self.transcode_dir) catch self.transcode_dir;
+            if (!pg.isWithinRoot(canon, tc_root)) {
+                var probe_opt: ?media.ProbeInfo = null;
+                var compat: []const u8 = "playable";
+                if (self.lib.findById(canon)) |e| {
+                    probe_opt = e.probe;
+                    compat = e.compat;
+                } else if (media.probeFile(self.gpa, canon)) |p| {
+                    probe_opt = p;
+                    compat = library.classifyCompat(kind, p, self.va.caps);
+                } else |_| {
+                    compat = "unsupported";
+                }
+                if (std.mem.eql(u8, compat, "unsupported")) return error.UnsupportedMedia;
+                if (std.mem.eql(u8, compat, "needs_conversion") and cached == null) {
+                    if (std.ascii.eqlIgnoreCase(self.config.transcode, "off")) return error.UnsupportedMedia;
+                    _ = self.transcoder.findOrStart(self.gpa, self.transcode_dir, canon, probe_opt, &self.config, false) catch return error.UnsupportedMedia;
+                    self.setPendingApply(ch.outputName(), canon, pinned_opt);
+                    return error.NeedsPreparation;
+                }
+            }
+        }
         if (self.wl) |w| if (ch.wl_out) |wo| w.clearPersistentBuffers(wo);
         if (ch.decoder) |*old| old.deinit();
         ch.decoder = null;
@@ -940,22 +1198,22 @@ const Daemon = struct {
                         if (presentShmToDrm(dh, dout, img)) |_| {
                             presented = true;
                         } else |err| {
-                            if (err != error.MasterUnavailable) ch.present_failures += 1;
+                            if (err != error.MasterUnavailable) ch.recordPresentFail();
                         }
                     }
-                    if (presented) ch.present_ok += 1;
+                    if (presented) ch.recordPresentOk();
                 } else {
                     if (self.wl) |w| if (ch.wl_out) |wo| {
                         wo.transform = ch.transform;
                         self.startChannelTransition(ch, wo);
                         presented = w.presentShm(wo, img);
                     };
-                    if (presented) ch.present_ok += 1 else img.deinit();
+                    if (presented) ch.recordPresentOk() else img.deinit();
                 }
             } else {
                 var img = try media.decodeImageToShm(self.gpa, canon, 1920, 1080);
                 img.deinit();
-                ch.present_ok += 1;
+                ch.recordPresentOk();
             }
             var any_vid = false;
             for (self.channels.items) |*c2| if (c2.decoder != null) {
@@ -969,19 +1227,21 @@ const Daemon = struct {
         } else {
             const rgb_policy = vaapi.RgbPolicy.parse(self.config.video_dmabuf_rgb);
             const force_rgb_comp = compositorNeedsRgb(self.env);
-            const allow_vk = !std.ascii.eqlIgnoreCase(self.config.hardware_decode, "disabled") and
-                !std.ascii.eqlIgnoreCase(self.config.hardware_decode, "off") and !std.ascii.eqlIgnoreCase(self.config.preferred_decoder, "software") and
+            const hw_disabled = std.ascii.eqlIgnoreCase(self.config.hardware_decode, "disabled") or
+                std.ascii.eqlIgnoreCase(self.config.hardware_decode, "off");
+            const hw_required = std.ascii.eqlIgnoreCase(self.config.hardware_decode, "required");
+            const allow_sw = !hw_required and self.config.software_decode_fallback;
+            const allow_vk = !hw_disabled and !std.ascii.eqlIgnoreCase(self.config.preferred_decoder, "software") and
                 !media.isVulkanEnvDisabled(self.env.get("LIUGUANG_VIDEO_VULKAN"));
-            const hints = if (self.wl) |w| w.dmabufHints() else vk_video.DmabufHints{};
-            var tcbuf: [4096]u8 = undefined;
-            const cached = self.transcoder.readyCachePathBuf(&tcbuf, self.transcode_dir, canon, &self.config);
+            const hints = if (self.wl) |w| w.dmabufHints() else if (self.drm) |dh| dh.dmabufHints() else vk_video.DmabufHints{};
+            const allow_dmabuf = !self.headless and (self.backend_kind == .wayland or self.backend_kind == .drm);
             var used_cache = cached != null;
-            var dec = media.VideoDecoder.open(self.gpa, cached orelse canon, &self.vk, &self.va, self.config.video_fps_limit, self.config.software_decode_fallback, rgb_policy, force_rgb_comp, allow_vk, self.backend_kind == .wayland, self.config.preferred_decoder, hints) catch |err| blk: {
+            var dec = media.VideoDecoder.open(self.gpa, cached orelse canon, &self.vk, &self.va, self.config.video_fps_limit, allow_sw, rgb_policy, force_rgb_comp, allow_vk, allow_dmabuf, self.config.preferred_decoder, hints) catch |err| blk: {
                 if (cached) |cp| {
                     var uzbuf: [4096]u8 = undefined;
                     if (pg.toZ(&uzbuf, cp)) |z| _ = linux.unlink(z.ptr) else |_| {}
                     used_cache = false;
-                    break :blk try media.VideoDecoder.open(self.gpa, canon, &self.vk, &self.va, self.config.video_fps_limit, self.config.software_decode_fallback, rgb_policy, force_rgb_comp, allow_vk, self.backend_kind == .wayland, self.config.preferred_decoder, hints);
+                    break :blk try media.VideoDecoder.open(self.gpa, canon, &self.vk, &self.va, self.config.video_fps_limit, allow_sw, rgb_policy, force_rgb_comp, allow_vk, allow_dmabuf, self.config.preferred_decoder, hints);
                 }
                 if (!std.ascii.eqlIgnoreCase(self.config.transcode, "off")) {
                     const po: ?media.ProbeInfo = if (self.lib.findById(canon)) |e| e.probe else null;
@@ -1012,12 +1272,15 @@ const Daemon = struct {
         }
         ch.setMediaPath(canon);
         ch.kind = kind;
+        ch.last_slide_ns = loop.monoNs();
         if (pinned_opt) |p| ch.pinned = p;
+        self.clearPendingForOutput(ch.outputName());
         self.saveState();
-        self.broadcastEvent("MEDIA_CHANGED", "");
+        self.broadcastMediaChanged(ch.outputName(), canon, kind.wire());
         self.maybePreloadNext(ch);
     }
     fn maybePreloadNext(self: *Daemon, ch: *const Channel) void {
+        if (self.pol.cpu_pressure) return;
         if (!self.config.preload_next or std.ascii.eqlIgnoreCase(self.config.transcode, "off") or self.transcoder.hasActive()) return;
         var next_path: ?[]const u8 = null;
         if (self.activePlaylistFor(ch.outputName())) |pl| {
@@ -1180,8 +1443,8 @@ const Daemon = struct {
             }
         }
     }
-    fn launchScanThread(self: *Daemon) !void {
-        const spec = try library.ScanSpec.build(self.gpa, &self.config, self.va.caps, self.removed_sources.items, self.hidden_media.items, &self.lib);
+    fn launchScanThread(self: *Daemon, only_source_id: []const u8) !void {
+        const spec = try library.ScanSpec.buildForSource(self.gpa, &self.config, self.va.caps, self.removed_sources.items, self.hidden_media.items, &self.lib, only_source_id);
         self.scan_worker.spec = spec;
         self.scan_worker.result = null;
         self.scan_worker.active = true;
@@ -1198,9 +1461,16 @@ const Daemon = struct {
         }
         loop.eventSignal(self.scan_efd);
     }
-    fn startAsyncScan(self: *Daemon, waiter: ?ScanWaiter) !void {
+    fn startAsyncScan(self: *Daemon, waiter: ?ScanWaiter, only_source_id: []const u8) !void {
         if (self.scan_worker.active) {
-            self.scan_worker.pending_rerun = true;
+            if (!self.scan_worker.pending_rerun) {
+                self.scan_worker.pending_rerun = true;
+                self.scan_worker.pending_full = (only_source_id.len == 0);
+                self.scan_worker.pending_source_len = pg.copyToBuf(&self.scan_worker.pending_source_buf, only_source_id);
+            } else if (only_source_id.len == 0 or (!self.scan_worker.pending_full and !std.mem.eql(u8, self.scan_worker.pendingSourceSlice(), only_source_id))) {
+                self.scan_worker.pending_full = true;
+                self.scan_worker.pending_source_len = 0;
+            }
             if (waiter) |sw_in| {
                 var sw = sw_in;
                 sw.superseded = true;
@@ -1210,7 +1480,7 @@ const Daemon = struct {
             }
             return;
         }
-        try self.launchScanThread();
+        try self.launchScanThread(only_source_id);
         if (waiter) |sw| {
             if (!self.scan_worker.pushWaiter(sw)) return error.ScanQueueFull;
             self.clients[sw.client_idx].waiting_scan = true;
@@ -1273,7 +1543,11 @@ const Daemon = struct {
         self.scan_worker.waiter_cnt = keep;
         if (self.scan_worker.pending_rerun) {
             self.scan_worker.pending_rerun = false;
-            self.launchScanThread() catch {
+            var next_src_buf: [4096]u8 = undefined;
+            const next_src_len = pg.copyToBuf(&next_src_buf, self.scan_worker.pendingSourceSlice());
+            self.scan_worker.pending_full = false;
+            self.scan_worker.pending_source_len = 0;
+            self.launchScanThread(next_src_buf[0..next_src_len]) catch {
                 for (0..self.scan_worker.waiter_cnt) |ri| {
                     done[done_cnt] = self.scan_worker.waiters[ri];
                     done_cnt += 1;
@@ -1281,8 +1555,124 @@ const Daemon = struct {
                 self.scan_worker.waiter_cnt = 0;
             };
         }
-        self.broadcastEvent("SCAN_FINISHED", "");
+        self.broadcastScanFinished();
         for (0..done_cnt) |di| self.completeScanWaiter(&done[di]);
+    }
+    fn completeThumbWaiters(self: *Daemon, cache_key: []const u8, res_opt: ?thumb.ThumbResult) void {
+        var i: usize = 0;
+        while (i < self.thumb_waiters.items.len) {
+            if (!std.mem.eql(u8, self.thumb_waiters.items[i].cacheSlice(), cache_key)) {
+                i += 1;
+                continue;
+            }
+            const tw = self.thumb_waiters.orderedRemove(i);
+            if (tw.client_idx >= MAX_CLIENTS) continue;
+            const cl = &self.clients[tw.client_idx];
+            if (cl.fd < 0 or cl.gen != tw.client_gen) continue;
+            cl.waiting_thumb = false;
+            const ob = cl.ensureOut(self.gpa);
+            const w = &ob.writer;
+            if (res_opt) |th| {
+                writeThumbResp(w, tw.reqId(), tw.mediaId(), th) catch {};
+            } else {
+                proto.writeErrorResp(w, tw.reqId(), "INTERNAL", "thumbnail failed") catch {};
+            }
+            self.flushClient(tw.client_idx);
+            if (self.clients[tw.client_idx].fd >= 0) self.drainClientLines(tw.client_idx);
+        }
+    }
+    fn pumpThumbQueue(self: *Daemon, now: u64) void {
+        var wi: usize = 0;
+        while (wi < self.thumb_waiters.items.len) {
+            const tw = &self.thumb_waiters.items[wi];
+            if (tw.client_idx >= MAX_CLIENTS or self.clients[tw.client_idx].fd < 0 or self.clients[tw.client_idx].gen != tw.client_gen) {
+                _ = self.thumb_waiters.orderedRemove(wi);
+            } else wi += 1;
+        }
+        for (&self.thumb_active) |*at| {
+            if (at.pid > 0) continue;
+            var picked_idx: ?usize = null;
+            for (self.thumb_waiters.items, 0..) |*tw, idx| {
+                var already_running = false;
+                for (&self.thumb_active) |*other| {
+                    if (other.pid > 0 and std.mem.eql(u8, other.cacheSlice(), tw.cacheSlice())) {
+                        already_running = true;
+                        break;
+                    }
+                }
+                if (!already_running) {
+                    picked_idx = idx;
+                    break;
+                }
+            }
+            const pi = picked_idx orelse break;
+            var cache_copy: [4096]u8 = undefined;
+            const cache_len = pg.copyToBuf(&cache_copy, self.thumb_waiters.items[pi].cacheSlice());
+            const cache_slice = cache_copy[0..cache_len];
+            if (thumb.readPngCached(self.gpa, cache_slice)) |hit| {
+                defer self.gpa.free(hit.png_b64);
+                self.completeThumbWaiters(cache_slice, hit);
+                continue;
+            }
+            pg.mkdirAll(self.thumb_dir) catch {};
+            self.thumb_seq +%= 1;
+            var tmp_buf: [4096]u8 = undefined;
+            const tmp_z = pg.fmtZ(&tmp_buf, "{s}.tmp.{d}.{d}", .{ cache_slice, linux.getpid(), self.thumb_seq }) catch {
+                self.completeThumbWaiters(cache_slice, null);
+                continue;
+            };
+            const tw = &self.thumb_waiters.items[pi];
+            const pid = thumb.spawnFfmpegThumbAsync(tw.canonSlice(), tmp_z, tw.mw, tw.mh, tw.at_ms) catch {
+                self.completeThumbWaiters(cache_slice, null);
+                continue;
+            };
+            at.pid = pid;
+            at.started_ns = now;
+            at.cache_len = pg.copyToBuf(&at.cache_buf, cache_slice);
+            at.tmp_len = pg.copyToBuf(&at.tmp_buf, tmp_z);
+        }
+        var active_cnt: usize = 0;
+        for (&self.thumb_active) |*at| {
+            if (at.pid > 0) active_cnt += 1;
+        }
+        if (active_cnt > 0) {
+            loop.timerArmOnceMs(self.thumb_tfd, 25);
+        } else {
+            loop.timerDisarm(self.thumb_tfd);
+            if (self.thumb_waiters.items.len == 0) self.thumb_waiters.clearAndFree(self.gpa);
+        }
+    }
+    fn pollThumbQueue(self: *Daemon, now: u64) void {
+        for (&self.thumb_active) |*at| {
+            if (at.pid <= 0) continue;
+            var status: i32 = 0;
+            const wrc = linux.waitpid(at.pid, &status, linux.W.NOHANG);
+            const done = (linux.errno(wrc) == .SUCCESS and wrc > 0);
+            const timed_out = !done and (now -| at.started_ns >= 10 * std.time.ns_per_s);
+            if (!done and !timed_out) continue;
+            if (timed_out) {
+                _ = linux.kill(-at.pid, linux.SIG.KILL);
+                _ = linux.waitpid(at.pid, &status, 0);
+            }
+            at.pid = -1;
+            var cache_buf: [4096]u8 = undefined;
+            var tmp_buf: [4096]u8 = undefined;
+            const cache_z = pg.toZ(&cache_buf, at.cacheSlice()) catch null;
+            const tmp_z = pg.toZ(&tmp_buf, at.tmpSlice()) catch null;
+            const ustat: u32 = @bitCast(status);
+            const ok = done and linux.W.IFEXITED(ustat) and linux.W.EXITSTATUS(ustat) == 0;
+            var result: ?thumb.ThumbResult = null;
+            if (ok and cache_z != null and tmp_z != null and linux.errno(linux.rename(tmp_z.?.ptr, cache_z.?.ptr)) == .SUCCESS) {
+                if (thumb.readPngCached(self.gpa, cache_z.?)) |res| {
+                    result = .{ .width = res.width, .height = res.height, .png_b64 = res.png_b64, .cache_hit = false };
+                }
+            } else if (tmp_z) |tz| {
+                _ = linux.unlink(tz.ptr);
+            }
+            defer if (result) |r| self.gpa.free(r.png_b64);
+            self.completeThumbWaiters(at.cacheSlice(), result);
+        }
+        self.pumpThumbQueue(now);
     }
     fn reloadConfig(self: *Daemon) !void {
         var next = try cfg.Config.loadFile(self.gpa, self.config_path);
@@ -1290,6 +1680,7 @@ const Daemon = struct {
         try next.validate();
         self.config.deinit(self.gpa);
         self.config = next;
+        self.syncVaRuntimeFromConfig();
         if (self.wl) |host| host.vsync_enabled = self.config.vsync;
         for (self.channels.items) |*ch| {
             if (self.config.findOutput(ch.outputName())) |oc| {
@@ -1301,11 +1692,11 @@ const Daemon = struct {
                 if (ch.drm_out) |dout| dout.transform = ch.transform;
             }
         }
-        self.startAsyncScan(null) catch {
+        self.startAsyncScan(null, "") catch {
             self.lib.scanAllFiltered(self.gpa, &self.config, self.va.caps, self.removed_sources.items, self.hidden_media.items) catch {};
         };
         self.applyPolicyState();
-        self.broadcastEvent("STATE_CHANGED", "");
+        self.broadcastStateChanged();
     }
     fn acceptClients(self: *Daemon, now: u64) void {
         while (true) {
@@ -1314,12 +1705,9 @@ const Daemon = struct {
             if (e == .AGAIN) break;
             if (e != .SUCCESS) break;
             const cfd: i32 = @intCast(rc);
-            const my_uid = ipc.currentUid();
-            if (ipc.peerUid(cfd)) |puid| {
-                if (my_uid != 0 and puid != my_uid and puid != 0) {
-                    _ = linux.close(cfd);
-                    continue;
-                }
+            if (!ipc.authorizePeer(cfd, ipc.currentUid(), self.socket_gid)) {
+                _ = linux.close(cfd);
+                continue;
             }
             var slot: ?usize = null;
             for (&self.clients, 0..) |*cl, idx| {
@@ -1397,7 +1785,7 @@ const Daemon = struct {
     fn drainClientLines(self: *Daemon, idx: usize) void {
         const cl = &self.clients[idx];
         if (cl.fd < 0) return;
-        while (!self.clients[idx].waiting_scan) {
+        while (!self.clients[idx].waiting_scan and !self.clients[idx].waiting_thumb) {
             const nl = std.mem.indexOfScalarPos(u8, cl.in_buf.items, cl.in_off, '\n') orelse break;
             const line = cl.in_buf.items[cl.in_off..nl];
             cl.in_off = nl + 1;
@@ -1432,6 +1820,12 @@ const Daemon = struct {
         cl.out_off = 0;
         self.lp.modify(cl.fd, linux.EPOLL.IN, TAG_CLIENT_BASE + idx) catch {};
     }
+    fn hasSubscribers(self: *const Daemon) bool {
+        for (&self.clients) |*cl| {
+            if (cl.fd >= 0 and cl.subscribed) return true;
+        }
+        return false;
+    }
     fn broadcastEvent(self: *Daemon, name: []const u8, data_json: []const u8) void {
         for (&self.clients, 0..) |*cl, idx| {
             if (cl.fd >= 0 and cl.subscribed) {
@@ -1445,6 +1839,69 @@ const Daemon = struct {
                 }
             }
         }
+    }
+    fn broadcastStateChanged(self: *Daemon) void {
+        if (!self.hasSubscribers()) return;
+        const primary: ?*const Channel = if (self.channels.items.len > 0) &self.channels.items[0] else null;
+        var buf: [256]u8 = undefined;
+        const extra = std.fmt.bufPrint(&buf, "\"state\":\"{s}\",\"paused\":{},\"channels\":{d}", .{
+            if (primary) |p| p.stateName() else "Idle",
+            if (primary) |p| p.isPaused() else false,
+            self.channels.items.len,
+        }) catch return;
+        self.broadcastEvent("STATE_CHANGED", extra);
+    }
+    fn broadcastOutputChanged(self: *Daemon) void {
+        if (!self.hasSubscribers()) return;
+        var buf: [64]u8 = undefined;
+        const extra = std.fmt.bufPrint(&buf, "\"outputs\":{d}", .{self.channels.items.len}) catch return;
+        self.broadcastEvent("OUTPUT_CHANGED", extra);
+    }
+    fn broadcastScanFinished(self: *Daemon) void {
+        if (!self.hasSubscribers()) return;
+        var buf: [160]u8 = undefined;
+        const extra = std.fmt.bufPrint(&buf, "\"scan_id\":{d},\"found\":{d},\"truncated\":{},\"done\":true", .{
+            self.lib.scan_id, self.lib.items.items.len, self.lib.truncated,
+        }) catch return;
+        self.broadcastEvent("SCAN_FINISHED", extra);
+    }
+    fn broadcastMediaChanged(self: *Daemon, out_name: []const u8, media_path: []const u8, kind_s: []const u8) void {
+        if (!self.hasSubscribers()) return;
+        var ab: std.Io.Writer.Allocating = .init(self.gpa);
+        defer ab.deinit();
+        const w = &ab.writer;
+        jKv(w, "\"output\":", out_name) catch return;
+        jKv(w, ",\"media\":", media_path) catch return;
+        jKv(w, ",\"kind\":", kind_s) catch return;
+        self.broadcastEvent("MEDIA_CHANGED", ab.written());
+    }
+    fn broadcastMediaPrepared(self: *Daemon, source_path: []const u8, cache_path: []const u8) void {
+        if (!self.hasSubscribers()) return;
+        var ab: std.Io.Writer.Allocating = .init(self.gpa);
+        defer ab.deinit();
+        const w = &ab.writer;
+        jKv(w, "\"media\":", source_path) catch return;
+        jKv(w, ",\"cache_path\":", cache_path) catch return;
+        self.broadcastEvent("MEDIA_PREPARED", ab.written());
+    }
+    fn broadcastError(self: *Daemon, media_path: []const u8, message: []const u8) void {
+        if (!self.hasSubscribers()) return;
+        var ab: std.Io.Writer.Allocating = .init(self.gpa);
+        defer ab.deinit();
+        const w = &ab.writer;
+        jKv(w, "\"media\":", media_path) catch return;
+        jKv(w, ",\"message\":", message) catch return;
+        self.broadcastEvent("ERROR", ab.written());
+    }
+    fn broadcastWallpaperApplied(self: *Daemon, out_name: []const u8, media_path: []const u8) void {
+        if (!self.hasSubscribers()) return;
+        var ab: std.Io.Writer.Allocating = .init(self.gpa);
+        defer ab.deinit();
+        const w = &ab.writer;
+        w.writeAll("\"ok\":true") catch return;
+        jKv(w, ",\"output\":", out_name) catch return;
+        jKv(w, ",\"media\":", media_path) catch return;
+        self.broadcastEvent("WALLPAPER_APPLIED", ab.written());
     }
     fn dispatchRpc(self: *Daemon, idx: usize, line: []const u8) void {
         var cl = &self.clients[idx];
@@ -1486,10 +1943,11 @@ const Daemon = struct {
         }
         self.handleMethod(idx, method, id, params, w) catch |err| {
             self.clients[idx].waiting_scan = false;
+            self.clients[idx].waiting_thumb = false;
             ob.writer.end = mark;
             proto.writeErrorResp(w, id, "INTERNAL", @errorName(err)) catch {};
         };
-        if (!self.clients[idx].waiting_scan) self.flushClient(idx);
+        if (!self.clients[idx].waiting_scan and !self.clients[idx].waiting_thumb) self.flushClient(idx);
     }
     fn handleMethod(
         self: *Daemon,
@@ -1521,7 +1979,7 @@ const Daemon = struct {
                         ch.pause_reason = "user";
                     }
                 }
-                self.broadcastEvent("STATE_CHANGED", "");
+                self.broadcastStateChanged();
                 try proto.writeAcceptedResp(w, id);
             },
             .resume_play => {
@@ -1538,7 +1996,7 @@ const Daemon = struct {
                     }
                 }
                 self.maybeResumeUnloadedChannels();
-                self.broadcastEvent("STATE_CHANGED", "");
+                self.broadcastStateChanged();
                 try proto.writeAcceptedResp(w, id);
             },
             .set_pinned => {
@@ -1547,7 +2005,7 @@ const Daemon = struct {
                 if (pinned and ch.mediaPath() == null) return proto.writeErrorResp(w, id, "INVALID_PARAMS", "no active media to pin");
                 ch.pinned = pinned;
                 self.saveState();
-                self.broadcastEvent("STATE_CHANGED", "");
+                self.broadcastStateChanged();
                 try proto.writeOkBegin(w, id);
                 try w.print("{{\"pinned\":{},\"output\":", .{ch.pinned});
                 try cfg.writeJsonStr(w, ch.outputName());
@@ -1580,6 +2038,9 @@ const Daemon = struct {
                 }
                 const pin_opt = ju.getOptBool(params, "pin") orelse ju.getOptBool(params, "pinned");
                 self.setChannelMedia(ch, path, pin_opt) catch |err| {
+                    if (err == error.NeedsPreparation) {
+                        return proto.writeErrorRespDetail(w, id, "NEEDS_PREPARATION", "NEEDS_PREPARATION", "media needs preparation");
+                    }
                     const code = switch (err) {
                         error.OutsideAllowedRoots => "PERMISSION_DENIED",
                         error.PathNotFound => "FILE_UNAVAILABLE",
@@ -1588,7 +2049,7 @@ const Daemon = struct {
                     };
                     return proto.writeErrorRespDetail(w, id, code, if (err == error.PathNotFound) "NOT_FOUND" else null, @errorName(err));
                 };
-                self.broadcastEvent("WALLPAPER_APPLIED", "\"ok\":true");
+                self.broadcastWallpaperApplied(ch.outputName(), ch.mediaPath() orelse path);
                 try proto.writeOkBegin(w, id);
                 try w.writeAll("{\"accepted\":true,\"request_id\":");
                 try cfg.writeJsonStr(w, id);
@@ -1670,6 +2131,8 @@ const Daemon = struct {
                     for (self.channels.items) |*ch| applyOne(self, ch, params);
                 }
                 self.saveState();
+                self.config.saveAtomic(self.gpa, self.config_path) catch {};
+                self.broadcastStateChanged();
                 try proto.writeAcceptedResp(w, id);
             },
             .transition => {
@@ -1690,6 +2153,8 @@ const Daemon = struct {
                         return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid direction");
                 }
                 self.config.transition_enabled = ju.getOptBool(params, "enabled") orelse !std.mem.eql(u8, self.config.transition_effect, "none");
+                self.config.saveAtomic(self.gpa, self.config_path) catch {};
+                self.broadcastStateChanged();
                 try proto.writeAcceptedResp(w, id);
             },
             .reload => {
@@ -1698,7 +2163,7 @@ const Daemon = struct {
             },
             .rescan_library => {
                 const sw = ScanWaiter.init(idx, self.clients[idx].gen, id, .rescan, "", false, false, false);
-                try self.startAsyncScan(sw);
+                try self.startAsyncScan(sw, "");
             },
             .scan_source => {
                 const sid = ju.getOptStr(params, "source_id") orelse "";
@@ -1722,16 +2187,35 @@ const Daemon = struct {
                     if (!found_src) return proto.writeErrorRespDetail(w, id, "FILE_UNAVAILABLE", "NOT_FOUND", "source not found");
                 }
                 const sw = ScanWaiter.init(idx, self.clients[idx].gen, id, .scan_source, "", false, false, false);
-                try self.startAsyncScan(sw);
+                try self.startAsyncScan(sw, if (full) "" else sid);
             },
             .list_sources => try self.writeSources(id, w),
             .add_source => {
                 const path = ju.getOptStr(params, "path") orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "missing path");
+                if (path.len == 0 or path[0] != '/' or hasDotDotSeg(path)) {
+                    return proto.writeErrorResp(w, id, "INVALID_PARAMS", "source path must be absolute without '..'");
+                }
                 const kind = cfg.matchOneOf(ju.getOptStr(params, "kind") orelse "image", &.{ "image", "video", "all", "mixed" }) orelse "all";
                 const rec = ju.getOptBool(params, "recursive") orelse true;
                 if (!pg.isDir(path)) return proto.writeErrorRespDetail(w, id, "FILE_UNAVAILABLE", "NOT_FOUND", "directory not found");
                 var cbuf: [4096]u8 = undefined;
                 const canon = pg.canonicalizeBuf(&cbuf, path) catch return proto.writeErrorRespDetail(w, id, "FILE_UNAVAILABLE", "NOT_FOUND", "path not found");
+                if (pg.isWithinRoot(canon, "/proc") or pg.isWithinRoot(canon, "/sys") or pg.isWithinRoot(canon, "/dev")) {
+                    return proto.writeErrorResp(w, id, "PERMISSION_DENIED", "virtual filesystem path rejected");
+                }
+                if (self.persona == .system) {
+                    var ok_root = false;
+                    var rbuf: [4096]u8 = undefined;
+                    if (self.config.library_root) |lr| {
+                        const clr = pg.canonicalizeBuf(&rbuf, lr) catch lr;
+                        if (pg.isWithinRoot(canon, clr)) ok_root = true;
+                    }
+                    for (self.config.allowed_roots.items) |ar| {
+                        const car = pg.canonicalizeBuf(&rbuf, ar) catch ar;
+                        if (pg.isWithinRoot(canon, car)) ok_root = true;
+                    }
+                    if (!ok_root) return proto.writeErrorResp(w, id, "PERMISSION_DENIED", "source outside allowed roots");
+                }
                 var ri: usize = 0;
                 while (ri < self.removed_sources.items.len) {
                     if (std.mem.eql(u8, self.removed_sources.items[ri], canon)) {
@@ -1754,7 +2238,7 @@ const Daemon = struct {
                     });
                 }
                 const sw = ScanWaiter.init(idx, self.clients[idx].gen, id, .add_source, canon, created, false, false);
-                try self.startAsyncScan(sw);
+                try self.startAsyncScan(sw, "");
             },
             .remove_source => {
                 const sid = ju.getOptStr(params, "source_id") orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "missing source_id");
@@ -1778,7 +2262,7 @@ const Daemon = struct {
                     }
                 }
                 if (!matched) return proto.writeErrorRespDetail(w, id, "FILE_UNAVAILABLE", "NOT_FOUND", "source not found");
-                self.broadcastEvent("SCAN_FINISHED", "");
+                self.broadcastScanFinished();
                 try proto.writeAcceptedResp(w, id);
             },
             .list_media => try self.writeListMedia(id, params, w),
@@ -1832,17 +2316,25 @@ const Daemon = struct {
                 const canon = self.checkPathBuf(&cbuf, mid) catch |err| {
                     return proto.writeErrorRespDetail(w, id, if (err == error.OutsideAllowedRoots) "PERMISSION_DENIED" else "FILE_UNAVAILABLE", "NOT_FOUND", "media not found");
                 };
-                const th = thumb.getThumbnail(self.gpa, self.thumb_dir, canon, mw, mh, at_ms) catch {
+                const dims = thumb.clampDims(mw, mh);
+                var cache_buf: [4096]u8 = undefined;
+                const cache_z = thumb.cachePathForMedia(&cache_buf, self.thumb_dir, canon, dims.w, dims.h, at_ms) catch {
                     return proto.writeErrorResp(w, id, "INTERNAL", "thumbnail failed");
                 };
-                defer self.gpa.free(th.png_b64);
-                try proto.writeOkBegin(w, id);
-                try w.writeAll("{\"id\":");
-                try cfg.writeJsonStr(w, mid);
-                try w.print(",\"format\":\"png\",\"width\":{d},\"height\":{d},\"cache_hit\":{},\"data_b64\":", .{ th.width, th.height, th.cache_hit });
-                try cfg.writeJsonStr(w, th.png_b64);
-                try w.writeByte('}');
-                try proto.writeOkEnd(w);
+                if (thumb.tryFastThumb(self.gpa, cache_z, canon, dims.w, dims.h, at_ms)) |th| {
+                    defer self.gpa.free(th.png_b64);
+                    try writeThumbResp(w, id, mid, th);
+                    return;
+                }
+                if (self.thumb_waiters.items.len >= 32) {
+                    return proto.writeErrorResp(w, id, "SERVER_BUSY", "thumbnail queue full");
+                }
+                const tw = ThumbWaiter.init(idx, self.clients[idx].gen, id, mid, canon, cache_z, dims.w, dims.h, at_ms);
+                self.thumb_waiters.append(self.gpa, tw) catch {
+                    return proto.writeErrorResp(w, id, "SERVER_BUSY", "thumbnail queue full");
+                };
+                self.clients[idx].waiting_thumb = true;
+                self.pumpThumbQueue(loop.monoNs());
             },
             .prepare_media => {
                 const mid = ju.getOptStr(params, "path") orelse ju.getOptStr(params, "id") orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "missing path");
@@ -2044,7 +2536,7 @@ const Daemon = struct {
             if (ch.pause_reason) |r| try jKv(w, ",\"pause_reason\":", r);
             if (ch.kind == .video) {
                 const fb_cnt = ch.dmabuf_fallbacks + (if (ch.decoder) |*d| d.dmabufFallbacks() else 0);
-                try w.print(",\"video\":{{\"presented\":{d},\"present_ok\":{d},\"present_failures\":{d},\"dropped_late\":0,\"dropped_queue_full\":0,\"queue_len\":1,\"last_pts_ms\":{d},\"is_dmabuf\":{},\"dmabuf_fallbacks\":{d},\"dmabuf_keepalive_len\":1,\"fps\":{d:.1},\"source_fps\":{d:.1}}}", .{ ch.present_ok, ch.present_ok, ch.present_failures, ch.last_pts_ms, ch.is_dmabuf, fb_cnt, ch.fps_est, ch.fps_est });
+                try w.print(",\"video\":{{\"presented\":{d},\"present_ok\":{d},\"present_failures\":{d},\"present_failures_consecutive\":{d},\"dropped_late\":0,\"dropped_queue_full\":0,\"queue_len\":1,\"last_pts_ms\":{d},\"is_dmabuf\":{},\"dmabuf_fallbacks\":{d},\"dmabuf_keepalive_len\":1,\"fps\":{d:.1},\"source_fps\":{d:.1}}}", .{ ch.present_ok, ch.present_ok, ch.present_failures, ch.consecutive_failures, ch.last_pts_ms, ch.is_dmabuf, fb_cnt, ch.fps_est, ch.fps_est });
             }
             try w.writeByte('}');
         }
@@ -2112,8 +2604,8 @@ const Daemon = struct {
         for (self.channels.items, 0..) |*ch, i| {
             if (i > 0) try w.writeByte(',');
             try jKv(w, "{\"output\":", ch.outputName());
-            try w.print(",\"presented\":{d},\"present_ok\":{d},\"present_failures\":{d},\"present_failures_consecutive\":0,\"is_dmabuf\":{},\"fps\":{d:.1}}}", .{
-                ch.present_ok, ch.present_ok, ch.present_failures, ch.is_dmabuf, ch.fps_est,
+            try w.print(",\"presented\":{d},\"present_ok\":{d},\"present_failures\":{d},\"present_failures_consecutive\":{d},\"is_dmabuf\":{},\"fps\":{d:.1}}}", .{
+                ch.present_ok, ch.present_ok, ch.present_failures, ch.consecutive_failures, ch.is_dmabuf, ch.fps_est,
             });
         }
         try w.writeByte(']');
@@ -2189,8 +2681,8 @@ const Daemon = struct {
         const end = @min(start + page_size, total);
         try proto.writeOkBegin(w, id);
         try w.print(
-            "{{\"page\":{d},\"page_size\":{d},\"total\":{d},\"scan_id\":{d},\"scanning\":{},\"truncated\":false,\"generated_unix_ms\":{d},\"items\":[",
-            .{ page, page_size, total, self.lib.scan_id, self.scan_worker.active, self.lib.generated_unix_ms },
+            "{{\"page\":{d},\"page_size\":{d},\"total\":{d},\"scan_id\":{d},\"scanning\":{},\"truncated\":{},\"generated_unix_ms\":{d},\"items\":[",
+            .{ page, page_size, total, self.lib.scan_id, self.scan_worker.active, self.lib.truncated, self.lib.generated_unix_ms },
         );
         for (idxs.items[start..end], 0..) |mi, i| {
             if (i > 0) try w.writeByte(',');
@@ -2224,12 +2716,13 @@ const Daemon = struct {
         errdefer entries.deinit(self.gpa);
         if (pl_obj.get("entries")) |ev| if (ev == .array) {
             for (ev.array.items) |it| {
-                if (it == .string) {
-                    try entries.append(self.gpa, try self.config.intern(it.string));
-                } else if (it == .object) {
-                    if (ju.getOptStr(it.object, "media_id") orelse ju.getOptStr(it.object, "path")) |ms| {
-                        try entries.append(self.gpa, try self.config.intern(ms));
-                    }
+                const raw_entry: ?[]const u8 = if (it == .string) it.string else if (it == .object) (ju.getOptStr(it.object, "media_id") orelse ju.getOptStr(it.object, "path")) else null;
+                if (raw_entry) |ms| {
+                    var ebuf: [4096]u8 = undefined;
+                    const ec = self.checkPathBuf(&ebuf, ms) catch |err| {
+                        return proto.writeErrorResp(w, id, if (err == error.OutsideAllowedRoots) "PERMISSION_DENIED" else "FILE_UNAVAILABLE", @errorName(err));
+                    };
+                    try entries.append(self.gpa, try self.config.intern(ec));
                 }
             }
         };
@@ -2284,13 +2777,16 @@ const Daemon = struct {
         const co = &self.config;
         try proto.writeOkBegin(w, id);
         try w.print(
-            "{{\"slideshow_interval_seconds\":{d},\"pause_on_fullscreen\":{},\"pause_when_display_off\":{},\"detect_games\":{},\"pause_on_battery\":{},\"reduce_load_on_cpu_pressure\":{},\"pause_when_gpu_memory_above\":{d},\"resume_when_gpu_memory_below\":{d},\"hdr_peak_nits\":{d},\"vsync\":{},\"refresh_matched_pacing\":{},\"preload_next\":{},\"max_cache_mb\":{d},\"transition_enabled\":{},\"transition_duration_ms\":{d}",
+            "{{\"slideshow_interval_seconds\":{d},\"pause_on_fullscreen\":{},\"pause_on_maximized\":{},\"pause_when_display_off\":{},\"detect_games\":{},\"pause_on_battery\":{},\"reduce_load_on_cpu_pressure\":{},\"pause_when_gpu_memory_above\":{d},\"resume_when_gpu_memory_below\":{d},\"hdr_peak_nits\":{d},\"vsync\":{},\"refresh_matched_pacing\":{},\"preload_next\":{},\"max_cache_mb\":{d},\"transition_enabled\":{},\"transition_duration_ms\":{d}",
             .{
-                co.slideshow_interval_seconds,  co.pause_on_fullscreen,         co.pause_when_display_off,       co.detect_games,       co.pause_on_battery,
-                co.reduce_load_on_cpu_pressure, co.pause_when_gpu_memory_above, co.resume_when_gpu_memory_below, co.hdr_peak_nits,      co.vsync,
-                co.refresh_matched_pacing,      co.preload_next,                co.max_cache_mb,                 co.transition_enabled, co.transition_duration_ms,
+                co.slideshow_interval_seconds, co.pause_on_fullscreen,         co.pause_on_maximized,          co.pause_when_display_off,       co.detect_games,
+                co.pause_on_battery,           co.reduce_load_on_cpu_pressure, co.pause_when_gpu_memory_above, co.resume_when_gpu_memory_below, co.hdr_peak_nits,
+                co.vsync,                      co.refresh_matched_pacing,      co.preload_next,                co.max_cache_mb,                 co.transition_enabled,
+                co.transition_duration_ms,
             },
         );
+        try jKv(w, ",\"hardware_decode\":", co.hardware_decode);
+        try jKv(w, ",\"preferred_decoder\":", co.preferred_decoder);
         try jKv(w, ",\"video_dmabuf_rgb\":", co.video_dmabuf_rgb);
         try jKv(w, ",\"video_vaapi\":", co.video_vaapi);
         try jKv(w, ",\"hdr_tonemap\":", co.hdr_tonemap);
@@ -2369,11 +2865,35 @@ const Daemon = struct {
             cfg.matchOneOf(s, &.{ "auto", "gpu", "cpu" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid transcode_encoder")
         else
             self.config.transcode_encoder;
+        const next_hw: []const u8 = if (ju.getOptStr(params, "hardware_decode")) |s|
+            cfg.matchOneOf(s, &.{ "auto", "required", "disabled", "off" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid hardware_decode")
+        else
+            self.config.hardware_decode;
+        const next_pref: []const u8 = if (ju.getOptStr(params, "preferred_decoder")) |s|
+            cfg.matchOneOf(s, &.{ "auto", "vulkan", "vaapi", "vaapi-force", "cuda", "nvdec", "software" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid preferred_decoder")
+        else
+            self.config.preferred_decoder;
+        const next_trans_dur: u32 = if (ju.getOptInt(params, "transition_duration_ms")) |n| blk: {
+            if (n < 0 or n > cfg.MAX_TRANSITION_DURATION_MS) return proto.writeErrorResp(w, id, "INVALID_PARAMS", "transition_duration_ms out of range");
+            break :blk @intCast(n);
+        } else self.config.transition_duration_ms;
+        const next_trans_eff: []const u8 = if (ju.getOptStr(params, "transition_effect")) |s|
+            cfg.matchOneOf(s, &.{ "none", "fade", "slide", "wipe", "circle", "random" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid transition_effect")
+        else
+            self.config.transition_effect;
+        const next_trans_ease: []const u8 = if (ju.getOptStr(params, "transition_easing")) |s|
+            cfg.matchOneOf(s, &.{ "linear", "ease-in", "ease-out", "ease-in-out" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid transition_easing")
+        else
+            self.config.transition_easing;
+        const next_trans_dir: []const u8 = if (ju.getOptStr(params, "transition_direction")) |s|
+            cfg.matchOneOf(s, &.{ "left", "right", "up", "down" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid transition_direction")
+        else
+            self.config.transition_direction;
         if (params.get("game_processes")) |v| self.replaceStringListParam(&self.config.game_processes, v) catch return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid game_processes");
         if (params.get("game_ignore_processes")) |v| self.replaceStringListParam(&self.config.game_ignore_processes, v) catch return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid game_ignore_processes");
         if (ju.getOptStr(params, "video_vaapi")) |s| {
             const t = std.mem.trim(u8, s, " \t\r\n");
-            if (t.len > 0) self.config.video_vaapi = try self.config.intern(t);
+            self.config.video_vaapi = if (t.len > 0) try self.config.intern(t) else "auto";
         }
         self.config.slideshow_interval_seconds = next_iv;
         self.config.pause_when_gpu_memory_above = next_above;
@@ -2383,7 +2903,15 @@ const Daemon = struct {
         self.config.video_dmabuf_rgb = next_rgb;
         self.config.hdr_tonemap = next_tm;
         self.config.transcode_encoder = next_enc;
+        self.config.hardware_decode = next_hw;
+        self.config.preferred_decoder = next_pref;
+        self.config.transition_duration_ms = next_trans_dur;
+        self.config.transition_effect = next_trans_eff;
+        self.config.transition_easing = next_trans_ease;
+        self.config.transition_direction = next_trans_dir;
+        if (ju.getOptBool(params, "transition_enabled")) |b| self.config.transition_enabled = b;
         if (ju.getOptBool(params, "pause_on_fullscreen")) |b| self.config.pause_on_fullscreen = b;
+        if (ju.getOptBool(params, "pause_on_maximized")) |b| self.config.pause_on_maximized = b;
         if (ju.getOptBool(params, "pause_when_display_off")) |b| self.config.pause_when_display_off = b;
         if (ju.getOptBool(params, "detect_games")) |b| self.config.detect_games = b;
         if (ju.getOptBool(params, "pause_on_battery")) |b| self.config.pause_on_battery = b;
@@ -2391,15 +2919,35 @@ const Daemon = struct {
         if (ju.getOptBool(params, "vsync")) |b| self.config.vsync = b;
         if (ju.getOptBool(params, "refresh_matched_pacing")) |b| self.config.refresh_matched_pacing = b;
         if (ju.getOptBool(params, "preload_next")) |b| self.config.preload_next = b;
+        self.syncVaRuntimeFromConfig();
         if (self.wl) |host| host.vsync_enabled = self.config.vsync;
         self.pruneRemovedSources();
         try self.config.saveAtomic(self.gpa, self.config_path);
         self.applyPolicyState();
         self.syncTimers();
-        self.broadcastEvent("STATE_CHANGED", "");
+        self.broadcastStateChanged();
         try self.writeSettings(id, w);
     }
 };
+fn effectiveVaHint(config: *const cfg.Config) []const u8 {
+    return if (std.ascii.eqlIgnoreCase(config.hardware_decode, "disabled") or std.ascii.eqlIgnoreCase(config.hardware_decode, "off")) "off" else config.video_vaapi;
+}
+fn hasDotDotSeg(path: []const u8) bool {
+    var it = std.mem.splitScalar(u8, path, '/');
+    while (it.next()) |seg| {
+        if (std.mem.eql(u8, seg, "..")) return true;
+    }
+    return false;
+}
+fn writeThumbResp(w: *std.Io.Writer, id: []const u8, mid: []const u8, th: thumb.ThumbResult) !void {
+    try proto.writeOkBegin(w, id);
+    try w.writeAll("{\"id\":");
+    try cfg.writeJsonStr(w, mid);
+    try w.print(",\"format\":\"png\",\"width\":{d},\"height\":{d},\"cache_hit\":{},\"data_b64\":", .{ th.width, th.height, th.cache_hit });
+    try cfg.writeJsonStr(w, th.png_b64);
+    try w.writeByte('}');
+    try proto.writeOkEnd(w);
+}
 fn writePrepareJobResp(w: *std.Io.Writer, id: []const u8, state_s: []const u8, progress: u8, cache_path: []const u8) !void {
     try proto.writeOkBegin(w, id);
     try w.print("{{\"state\":\"{s}\",\"progress\":{d},\"progress_permille\":{d},\"cache_path\":", .{ state_s, progress, @as(u32, progress) * 10 });
@@ -2656,7 +3204,7 @@ pub fn main(init: std.process.Init) !u8 {
                 std.fmt.bufPrint(&b, "Config valid: {s} ({d} output section(s), interval {d}s)\n", .{ cp, parsed.outputs.items.len, parsed.slideshow_interval_seconds }) catch "";
             writeMsg(1, ok_msg);
             return 0;
-        } else if (std.mem.eql(u8, sub, "show")) return runShow(gpa, init.environ_map, backend_arg, dev_ov, pos.items[1..]) else {
+        } else if (std.mem.eql(u8, sub, "show")) return runShow(gpa, init.environ_map, persona, cfg_ov, backend_arg, dev_ov, pos.items[1..]) else {
             writeMsg(2, core.locale.pick(lang, "liuguang: 未知子命令\n", "liuguang: unknown subcommand\n"));
             return 2;
         }
@@ -2672,12 +3220,21 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, backend_arg: ?[]const u8, dev_init: ?[]const u8, args: []const []const u8) u8 {
+fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, persona: Persona, cfg_ov: ?[]const u8, backend_arg: ?[]const u8, dev_init: ?[]const u8, args: []const []const u8) u8 {
+    var cfg_buf: [4096]u8 = undefined;
+    var loaded_cfg: ?cfg.Config = blk: {
+        const cp = if (cfg_ov) |p| p else persona.configPathBuf(&cfg_buf, env) catch break :blk null;
+        break :blk cfg.Config.loadFile(gpa, cp) catch null;
+    };
+    defer if (loaded_cfg) |*lc| lc.deinit(gpa);
     var path: ?[]const u8 = null;
     var out_name: ?[]const u8 = null;
-    var dev_spec: []const u8 = dev_init orelse "auto";
-    var mode_spec: []const u8 = "preferred";
-    var tr: wayland.OutputTransform = .{};
+    var dev_spec: []const u8 = dev_init orelse (if (loaded_cfg) |*lc| lc.display_device else "auto");
+    var mode_spec: []const u8 = if (loaded_cfg) |*lc| lc.display_mode else "preferred";
+    var fit_ov: ?cfg.FitMode = null;
+    var zoom_ov: ?f64 = null;
+    var ox_ov: ?f64 = null;
+    var oy_ov: ?f64 = null;
     var j: usize = 0;
     while (j < args.len) : (j += 1) {
         if (cfg.takeOpt(args, &j, "--output")) |v| {
@@ -2687,19 +3244,32 @@ fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, backend_
         } else if (cfg.takeOpt(args, &j, "--mode")) |v| {
             mode_spec = v orelse return 2;
         } else if (cfg.takeOpt(args, &j, "--fit")) |v| {
-            tr.fit = cfg.FitMode.parse(v orelse return 2) orelse return 2;
+            fit_ov = cfg.FitMode.parse(v orelse return 2) orelse return 2;
         } else if (cfg.takeOpt(args, &j, "--zoom")) |v| {
-            tr.zoom = std.fmt.parseFloat(f64, v orelse return 2) catch return 2;
+            zoom_ov = std.fmt.parseFloat(f64, v orelse return 2) catch return 2;
         } else if (cfg.takeOpt(args, &j, "--offset-x")) |v| {
-            tr.offset_x = std.fmt.parseFloat(f64, v orelse return 2) catch return 2;
+            ox_ov = std.fmt.parseFloat(f64, v orelse return 2) catch return 2;
         } else if (cfg.takeOpt(args, &j, "--offset-y")) |v| {
-            tr.offset_y = std.fmt.parseFloat(f64, v orelse return 2) catch return 2;
+            oy_ov = std.fmt.parseFloat(f64, v orelse return 2) catch return 2;
         } else if (path == null) {
             path = args[j];
         } else return 2;
     }
     const img_path = path orelse return 2;
-    const bkind = BackendKind.resolve(backend_arg, "auto", env, false);
+    var tr: wayland.OutputTransform = .{};
+    if (loaded_cfg) |*lc| {
+        if (out_name) |on| {
+            if (lc.findOutput(on)) |oc| tr = oc.toTransform();
+        } else if (lc.outputs.items.len > 0) {
+            tr = lc.outputs.items[0].toTransform();
+        }
+    }
+    if (fit_ov) |v| tr.fit = v;
+    if (zoom_ov) |v| tr.zoom = v;
+    if (ox_ov) |v| tr.offset_x = v;
+    if (oy_ov) |v| tr.offset_y = v;
+    const backend_conf = if (loaded_cfg) |*lc| lc.display_backend else "auto";
+    const bkind = BackendKind.resolve(backend_arg, backend_conf, env, false);
     if (bkind == .drm) {
         const dh = drm_kms.DrmHost.open(gpa, dev_spec, mode_spec) catch return 1;
         defer dh.deinit();
@@ -2745,4 +3315,6 @@ test {
     _ = transcode;
     _ = library;
     _ = policy;
+    _ = @import("thumb.zig");
+    _ = @import("mp4.zig");
 }

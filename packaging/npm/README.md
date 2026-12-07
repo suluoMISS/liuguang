@@ -18,7 +18,7 @@
 **只提供 Linux x86_64 预编译二进制**（`os: linux` / `cpu: x64`）。其它平台请从源码构建：
 
 ```bash
-CARGO_HOME=.cargo-home cargo build --release -p liuguang --features liuguang/gstreamer
+zig build -Doptimize=ReleaseFast -Dgui=false
 ```
 
 ## 安装（不动 systemd）
@@ -54,19 +54,19 @@ ls -Z /usr/local/bin/liuguang                                    # 期望结尾�
 
 ### 用户/组
 
-用户 `ambient`、组 `liuguang-ctl` 由 `packaging/liuguang.sysusers` 声明（Fedora 原生方式）：
+用户 `liuguang`、组 `liuguang-ctl` 由 `packaging/liuguang.sysusers` 声明（Fedora 原生方式）：
 
 ```bash
 systemd-sysusers /usr/local/lib/node_modules/liuguang/packaging/liuguang.sysusers
 ```
 
-**控制权限 = 你在不在 `liuguang-ctl` 组**（控制 socket 是 `ambient:liuguang-ctl 0660`）：
+**控制权限 = 你在不在 `liuguang-ctl` 组**（控制 socket 是 `liuguang:liuguang-ctl 0660`）：
 
 ```bash
 sudo usermod -aG liuguang-ctl "$USER"   # 之后需重新登录
 ```
 
-DRM 访问：`ambient` 必须在 `video` 组（`/dev/dri/card*` 的属组），unit 里已加 `SupplementaryGroups=video`。
+DRM 访问：`liuguang` 必须在 `video`/`render` 组（`/dev/dri/card*` 与 `/dev/dri/renderD*` 的属组），unit 里已加 `SupplementaryGroups=video render`。
 
 ### 实例与共存
 
@@ -94,7 +94,7 @@ npm uninstall -g liuguang
 sudo rm -f /etc/systemd/system/liuguang.service && sudo systemctl daemon-reload
 sudo rm -rf /etc/liuguang /var/lib/liuguang /run/liuguang
 sudo rm -f /usr/local/bin/liuguang /usr/local/bin/liuguangctl
-sudo userdel ambient 2>/dev/null; sudo groupdel liuguang-ctl 2>/dev/null
+sudo userdel liuguang 2>/dev/null; sudo groupdel liuguang-ctl 2>/dev/null
 ```
 
 ## 打包（仓库内）

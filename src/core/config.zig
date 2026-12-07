@@ -4,7 +4,7 @@ const std = @import("std");
 const pg = @import("pathguard.zig");
 pub const MAX_ZOOM: f64 = 10.0;
 pub const MIN_BRIGHTNESS: f64 = 0.1;
-pub const MAX_BRIGHTNESS: f64 = 1.0;
+pub const MAX_BRIGHTNESS: f64 = 1.5;
 pub const MAX_TRANSITION_DURATION_MS: u32 = 10_000;
 pub const FitMode = enum {
     cover,
@@ -134,7 +134,7 @@ pub const Config = struct {
     display_mode: []const u8 = "preferred",
     vsync: bool = true,
     hardware_decode: []const u8 = "auto",
-    preferred_decoder: []const u8 = "vaapi",
+    preferred_decoder: []const u8 = "auto",
     video_fps_limit: u32 = 0,
     mute: bool = true,
     refresh_matched_pacing: bool = false,
@@ -277,18 +277,53 @@ pub const Config = struct {
         if (self.pause_when_gpu_memory_above > 100 or self.resume_when_gpu_memory_below > 100) return error.InvalidConfig;
         if (self.pause_when_gpu_memory_above > 0 and self.pause_when_gpu_memory_above <= self.resume_when_gpu_memory_below) return error.InvalidConfig;
         if (!isOneOf(self.display_backend, &.{ "auto", "wayland", "drm", "mock" })) return error.InvalidConfig;
+        if (!std.ascii.eqlIgnoreCase(self.display_device, "auto") and !std.mem.startsWith(u8, self.display_device, "/dev/dri/")) return error.InvalidConfig;
+        if (!isValidDisplayMode(self.display_mode)) return error.InvalidConfig;
+        if (!isOneOf(self.hardware_decode, &.{ "auto", "required", "disabled", "off" })) return error.InvalidConfig;
+        if (!isOneOf(self.preferred_decoder, &.{ "auto", "vulkan", "vaapi", "vaapi-force", "cuda", "nvdec", "software" })) return error.InvalidConfig;
+        if (!isOneOf(self.video_vaapi, &.{ "auto", "on", "force", "off", "disabled" }) and !std.mem.startsWith(u8, self.video_vaapi, "/dev/dri/")) return error.InvalidConfig;
+        if (!isOneOf(self.transcode, &.{ "auto", "gpu", "cpu", "off", "disabled" }) and !std.mem.startsWith(u8, self.transcode, "/")) return error.InvalidConfig;
+        if (std.mem.trim(u8, self.transcode_crf_or_bitrate, " \t\r\n").len == 0) return error.InvalidConfig;
         if (!isOneOf(self.slideshow_order, &.{ "sequential", "shuffle", "random" })) return error.InvalidConfig;
-        if (!isOneOf(self.hdr_tonemap, &.{ "auto", "hable", "mobius", "reinhard", "none" })) return error.InvalidConfig;
-        if (!isOneOf(self.transcode_encoder, &.{ "auto", "gpu", "cpu" })) return error.InvalidConfig;
-        if (!isOneOf(self.video_dmabuf_rgb, &.{ "auto", "always", "never" })) return error.InvalidConfig;
+        if (!isOneOf(self.hdr_tonemap, &.{ "auto", "hable", "mobius", "reinhard", "none", "off" })) return error.InvalidConfig;
+        if (!isOneOf(self.transcode_encoder, &.{ "auto", "gpu", "cpu", "off" })) return error.InvalidConfig;
+        if (!isOneOf(self.video_dmabuf_rgb, &.{ "auto", "always", "never", "on", "off" })) return error.InvalidConfig;
         if (!isOneOf(self.transition_effect, &.{ "none", "fade", "slide", "wipe", "circle", "random" })) return error.InvalidConfig;
         if (!isOneOf(self.transition_easing, &.{ "linear", "ease-in", "ease-out", "ease-in-out" })) return error.InvalidConfig;
         if (!isOneOf(self.transition_direction, &.{ "left", "right", "up", "down" })) return error.InvalidConfig;
+        if (self.library_root) |r| if (!isValidAbsPath(r)) return error.InvalidConfig;
+        if (self.slideshow_directory) |d| if (self.slideshow_enabled and !isValidAbsPath(d)) return error.InvalidConfig;
+        if (self.ipc_socket_path) |p| if (p.len > 0 and !isValidAbsPath(p)) return error.InvalidConfig;
+        if (self.runtime_state_file) |p| if (p.len > 0 and !isValidAbsPath(p)) return error.InvalidConfig;
+        for (self.allowed_roots.items) |r| if (!isValidAbsPath(r)) return error.InvalidConfig;
+        for (self.image_dirs.items) |d| if (!isValidMemberPath(d, self.library_root != null)) return error.InvalidConfig;
+        for (self.video_dirs.items) |d| if (!isValidMemberPath(d, self.library_root != null)) return error.InvalidConfig;
+        for (self.sources.items) |s| {
+            if (!isValidMemberPath(s.path, self.library_root != null)) return error.InvalidConfig;
+            if (!isOneOf(s.kind, &.{ "all", "image", "video" })) return error.InvalidConfig;
+        }
         for (self.outputs.items) |o| {
+            if (std.mem.trim(u8, o.name, " \t\r\n").len == 0) return error.InvalidConfig;
             if (!std.math.isFinite(o.zoom) or o.zoom <= 0.0 or o.zoom > MAX_ZOOM) return error.InvalidConfig;
             if (!std.math.isFinite(o.offset_x) or !std.math.isFinite(o.offset_y)) return error.InvalidConfig;
             if (!std.math.isFinite(o.brightness) or o.brightness < MIN_BRIGHTNESS or o.brightness > MAX_BRIGHTNESS) {
                 return error.InvalidConfig;
+            }
+            if (o.interval_seconds) |iv| if (iv == 0 or iv > 31_536_000) return error.InvalidConfig;
+            if (o.order) |ord| if (!isOneOf(ord, &.{ "sequential", "shuffle", "random" })) return error.InvalidConfig;
+            if (o.fallback_image) |fb| if (fb.len > 0 and !isValidAbsPath(fb)) return error.InvalidConfig;
+            if (o.media_directory) |md| if (md.len > 0 and !isValidAbsPath(md)) return error.InvalidConfig;
+        }
+        for (self.playlists.items, 0..) |pl, i| {
+            if (std.mem.trim(u8, pl.id, " \t\r\n").len == 0) return error.InvalidConfig;
+            for (self.playlists.items[0..i]) |prev| {
+                if (eql(prev.id, pl.id)) return error.InvalidConfig;
+            }
+            if (!isOneOf(pl.order, &.{ "sequential", "random", "shuffle" })) return error.InvalidConfig;
+            if (!isOneOf(pl.video_end, &.{ "next", "loop" })) return error.InvalidConfig;
+            if (pl.interval_seconds == 0 or pl.interval_seconds > 86_400) return error.InvalidConfig;
+            for (pl.entries.items) |ent| {
+                if (std.mem.trim(u8, ent, " \t\r\n").len == 0) return error.InvalidConfig;
             }
         }
     }
@@ -380,48 +415,47 @@ pub const Config = struct {
             const key = std.mem.trim(u8, line[0..eq], " \t");
             const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
             switch (sec) {
-                .library => try applySection(gpa, arena, &cfg, "library_", key, val),
-                .display => try applySection(gpa, arena, &cfg, "display_", key, val),
-                .media => try applySection(gpa, arena, &cfg, "", key, val),
-                .performance => try applySection(gpa, arena, &cfg, "", key, val),
-                .slideshow => try applySection(gpa, arena, &cfg, "slideshow_", key, val),
-                .transition => try applySection(gpa, arena, &cfg, "transition_", key, val),
-                .ipc => try applySection(gpa, arena, &cfg, "ipc_", key, val),
-                .runtime => try applySection(gpa, arena, &cfg, "runtime_", key, val),
+                .library => try applyScalarSec(gpa, arena, &cfg, .library, key, val),
+                .display => try applyScalarSec(gpa, arena, &cfg, .display, key, val),
+                .media => try applyScalarSec(gpa, arena, &cfg, .media, key, val),
+                .performance => try applyScalarSec(gpa, arena, &cfg, .performance, key, val),
+                .slideshow => try applyScalarSec(gpa, arena, &cfg, .slideshow, key, val),
+                .transition => try applyScalarSec(gpa, arena, &cfg, .transition, key, val),
+                .ipc => try applyScalarSec(gpa, arena, &cfg, .ipc, key, val),
+                .runtime => try applyScalarSec(gpa, arena, &cfg, .runtime, key, val),
                 .library_source => {
                     const s = &cfg.sources.items[cfg.sources.items.len - 1];
-                    if (eql(key, "id")) s.id = try unescapeToml(arena, val) else if (eql(key, "path")) s.path = try unescapeToml(arena, val) else if (eql(key, "kind")) s.kind = try unescapeToml(arena, val) else if (eql(key, "recursive")) s.recursive = parseBool(val, s.recursive);
+                    if (eql(key, "id")) s.id = try unescapeToml(arena, val) else if (eql(key, "path")) s.path = try unescapeToml(arena, val) else if (eql(key, "kind")) s.kind = try unescapeToml(arena, val) else if (eql(key, "recursive")) s.recursive = try parseBoolStrict(val) else return error.InvalidConfig;
                 },
                 .output => {
                     const o = &cfg.outputs.items[cur_out_idx];
                     if (eql(key, "fit")) {
-                        if (FitMode.parse(unquoteTrim(val))) |m| o.fit = m;
-                    } else if (eql(key, "zoom")) o.zoom = parseFloat(val, o.zoom) else if (eql(key, "offset_x")) o.offset_x = parseFloat(val, o.offset_x) else if (eql(key, "offset_y")) o.offset_y = parseFloat(val, o.offset_y) else if (eql(key, "rotation")) {
-                        if (Rotation.parse(unquoteTrim(val))) |r| o.rotation = r;
-                    } else if (eql(key, "brightness")) o.brightness = std.math.clamp(parseFloat(val, o.brightness), MIN_BRIGHTNESS, MAX_BRIGHTNESS) else if (eql(key, "fallback_image")) o.fallback_image = try unescapeToml(arena, val) else if (eql(key, "media_directory")) o.media_directory = try unescapeToml(arena, val) else if (eql(key, "interval_seconds")) o.interval_seconds = parseInt(u64, val, 600) else if (eql(key, "order")) o.order = try unescapeToml(arena, val);
+                        o.fit = FitMode.parse(unquoteTrim(val)) orelse return error.InvalidConfig;
+                    } else if (eql(key, "zoom")) o.zoom = try parseFloatStrict(val) else if (eql(key, "offset_x")) o.offset_x = try parseFloatStrict(val) else if (eql(key, "offset_y")) o.offset_y = try parseFloatStrict(val) else if (eql(key, "rotation")) {
+                        o.rotation = Rotation.parse(unquoteTrim(val)) orelse return error.InvalidConfig;
+                    } else if (eql(key, "brightness")) o.brightness = try parseFloatStrict(val) else if (eql(key, "fallback_image")) o.fallback_image = try unescapeToml(arena, val) else if (eql(key, "media_directory")) o.media_directory = try unescapeToml(arena, val) else if (eql(key, "interval_seconds")) o.interval_seconds = try parseIntStrict(u64, val) else if (eql(key, "order")) o.order = try unescapeToml(arena, val) else return error.InvalidConfig;
                 },
                 .playlist => {
                     const p = &cfg.playlists.items[cfg.playlists.items.len - 1];
-                    if (eql(key, "id")) p.id = try unescapeToml(arena, val) else if (eql(key, "name")) p.name = try unescapeToml(arena, val) else if (eql(key, "entries")) try parsePlaylistEntries(gpa, arena, &p.entries, val) else if (eql(key, "mode") or eql(key, "order")) p.order = try unescapeToml(arena, val) else if (eql(key, "interval_seconds")) p.interval_seconds = parseInt(u64, val, p.interval_seconds) else if (eql(key, "on_video_end") or eql(key, "video_end")) p.video_end = try unescapeToml(arena, val) else if (eql(key, "no_repeat") or eql(key, "avoid_repeat")) p.avoid_repeat = parseBool(val, p.avoid_repeat) else if (eql(key, "output")) p.output = try unescapeToml(arena, val);
+                    if (eql(key, "id")) p.id = try unescapeToml(arena, val) else if (eql(key, "name")) p.name = try unescapeToml(arena, val) else if (eql(key, "entries")) try parsePlaylistEntries(gpa, arena, &p.entries, val) else if (eql(key, "mode") or eql(key, "order")) p.order = try unescapeToml(arena, val) else if (eql(key, "interval_seconds")) p.interval_seconds = try parseIntStrict(u64, val) else if (eql(key, "on_video_end") or eql(key, "video_end")) p.video_end = try unescapeToml(arena, val) else if (eql(key, "no_repeat") or eql(key, "avoid_repeat")) p.avoid_repeat = try parseBoolStrict(val) else if (eql(key, "output")) p.output = try unescapeToml(arena, val) else return error.InvalidConfig;
                 },
-                else => {},
+                .root, .unknown => return error.InvalidConfig,
             }
         }
         return cfg;
     }
-    fn applySection(gpa: std.mem.Allocator, arena: std.mem.Allocator, cfg: *Config, comptime prefix: []const u8, key: []const u8, val: []const u8) !void {
-        inline for (@typeInfo(Config).@"struct".field_names) |fname| {
-            const FT = @FieldType(Config, fname);
-            const matches = comptime (FT == []const u8 or FT == ?[]const u8 or FT == bool or FT == u32 or FT == u64 or FT == f64 or FT == std.ArrayList([]const u8));
-            if (matches) {
-                const kname = comptime if (prefix.len > 0 and std.mem.startsWith(u8, fname, prefix)) fname[prefix.len..] else fname;
-                if (eql(key, kname)) {
-                    const p = &@field(cfg, fname);
-                    if (FT == []const u8) p.* = try unescapeToml(arena, val) else if (FT == ?[]const u8) p.* = try unescapeToml(arena, val) else if (FT == bool) p.* = parseBool(val, p.*) else if (FT == u32) p.* = parseInt(u32, val, p.*) else if (FT == u64) p.* = parseInt(u64, val, p.*) else if (FT == f64) p.* = parseFloat(val, p.*) else if (FT == std.ArrayList([]const u8)) try parseStrArray(gpa, arena, p, val);
+    fn applyScalarSec(gpa: std.mem.Allocator, arena: std.mem.Allocator, cfg: *Config, comptime target_sec: ScalarSec, key: []const u8, val: []const u8) !void {
+        inline for (scalar_specs) |sp| {
+            if (comptime sp.sec == target_sec) {
+                if (eql(key, sp.key)) {
+                    const FT = @FieldType(Config, sp.fname);
+                    const p = &@field(cfg, sp.fname);
+                    if (FT == []const u8) p.* = try unescapeToml(arena, val) else if (FT == ?[]const u8) p.* = try unescapeToml(arena, val) else if (FT == bool) p.* = try parseBoolStrict(val) else if (FT == u32) p.* = try parseIntStrict(u32, val) else if (FT == u64) p.* = try parseIntStrict(u64, val) else if (FT == f64) p.* = try parseFloatStrict(val) else if (FT == std.ArrayList([]const u8)) try parseStrArray(gpa, arena, p, val);
                     return;
                 }
             }
         }
+        return error.InvalidConfig;
     }
     pub fn saveAtomic(self: *const Config, gpa: std.mem.Allocator, path: []const u8) !void {
         try self.validate();
@@ -1080,19 +1114,51 @@ fn parseStrArray(gpa: std.mem.Allocator, arena: std.mem.Allocator, list: *std.Ar
     }
 }
 
-fn parseBool(val: []const u8, fallback: bool) bool {
+fn hasDotDotSegment(p: []const u8) bool {
+    var it = std.mem.splitScalar(u8, p, '/');
+    while (it.next()) |seg| {
+        if (eql(seg, "..")) return true;
+    }
+    return false;
+}
+
+fn isValidAbsPath(p: []const u8) bool {
+    return p.len > 0 and p[0] == '/' and !hasDotDotSegment(p);
+}
+
+fn isValidMemberPath(p: []const u8, has_root: bool) bool {
+    if (p.len == 0 or hasDotDotSegment(p)) return false;
+    return p[0] == '/' or has_root;
+}
+
+fn isValidDisplayMode(mode: []const u8) bool {
+    if (std.ascii.eqlIgnoreCase(mode, "preferred")) return true;
+    const x_idx = std.mem.indexOfAny(u8, mode, "xX") orelse return false;
+    const w = std.fmt.parseInt(u32, mode[0..x_idx], 10) catch return false;
+    if (w == 0) return false;
+    const rest = mode[x_idx + 1 ..];
+    if (std.mem.indexOfScalar(u8, rest, '@')) |at| {
+        const h = std.fmt.parseInt(u32, rest[0..at], 10) catch return false;
+        const hz = std.fmt.parseFloat(f64, rest[at + 1 ..]) catch return false;
+        return h > 0 and std.math.isFinite(hz) and hz > 0.0;
+    }
+    const h = std.fmt.parseInt(u32, rest, 10) catch return false;
+    return h > 0;
+}
+
+fn parseBoolStrict(val: []const u8) !bool {
     if (std.mem.eql(u8, val, "true")) return true;
     if (std.mem.eql(u8, val, "false")) return false;
-    return fallback;
+    return error.InvalidConfig;
 }
 
-fn parseInt(comptime T: type, val: []const u8, fallback: T) T {
-    return std.fmt.parseInt(T, val, 10) catch fallback;
+fn parseIntStrict(comptime T: type, val: []const u8) !T {
+    return std.fmt.parseInt(T, val, 10) catch return error.InvalidConfig;
 }
 
-fn parseFloat(val: []const u8, fallback: f64) f64 {
-    const v = std.fmt.parseFloat(f64, val) catch return fallback;
-    return if (std.math.isFinite(v)) v else fallback;
+fn parseFloatStrict(val: []const u8) !f64 {
+    const v = std.fmt.parseFloat(f64, val) catch return error.InvalidConfig;
+    return if (std.math.isFinite(v)) v else error.InvalidConfig;
 }
 
 fn writeTomlKvStr(w: *std.Io.Writer, key: []const u8, val: []const u8) !void {
@@ -1196,4 +1262,31 @@ test "config multi-field playlist inline tables and comment-preserving saveAtomi
     try std.testing.expectEqualStrings("mobius", reloaded.hdr_tonemap);
     try std.testing.expectEqual(@as(u32, 1400), reloaded.hdr_peak_nits);
     try std.testing.expect(!reloaded.pause_on_fullscreen);
+}
+
+test "config defaults, brightness 1.5, strict section isolation, and path validation" {
+    const gpa = std.testing.allocator;
+    var def = try Config.initDefault(gpa);
+    defer def.deinit(gpa);
+    try std.testing.expectEqualStrings("auto", def.preferred_decoder);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.5), MAX_BRIGHTNESS, 1e-6);
+
+    var c_ok = try Config.parseToml(gpa, "[outputs.eDP-1]\nbrightness = 1.5\n");
+    defer c_ok.deinit(gpa);
+    try c_ok.validate();
+
+    var c_hi = try Config.parseToml(gpa, "[outputs.eDP-1]\nbrightness = 1.6\n");
+    defer c_hi.deinit(gpa);
+    try std.testing.expectError(error.InvalidConfig, c_hi.validate());
+
+    try std.testing.expectError(error.InvalidConfig, Config.parseToml(gpa, "[media]\nbogus_key = 1\n"));
+    try std.testing.expectError(error.InvalidConfig, Config.parseToml(gpa, "[slideshow]\neffect = \"fade\"\n"));
+
+    var c_rel = try Config.parseToml(gpa, "[media]\nallowed_roots = [\"rel/dir\"]\n");
+    defer c_rel.deinit(gpa);
+    try std.testing.expectError(error.InvalidConfig, c_rel.validate());
+
+    var c_dotdot = try Config.parseToml(gpa, "[media]\nallowed_roots = [\"/srv/../etc\"]\n");
+    defer c_dotdot.deinit(gpa);
+    try std.testing.expectError(error.InvalidConfig, c_dotdot.validate());
 }

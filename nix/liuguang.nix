@@ -55,6 +55,21 @@ stdenv.mkDerivation {
     runHook postBuild
   '';
 
+  doCheck = true;
+
+  checkPhase = ''
+    runHook preCheck
+    export HOME="$TMPDIR"
+    export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
+    export LIUGUANG_WAYLAND_PROTOCOLS="${wayland-protocols}/share/wayland-protocols"
+    export LIUGUANG_WLR_PROTOCOLS="${wlr-protocols}/share/wlr-protocols"
+    export RYN_VULKAN_INCLUDE="${vulkan-headers}/include"
+    export LIUGUANG_VULKAN_LOADER_LIB="${vulkan-loader}/lib"
+    export LIUGUANG_LIBVA_LIB="${libva}/lib"
+    zig build check -Dgui=false
+    runHook postCheck
+  '';
+
   dontInstall = true;
 
   postFixup = ''
@@ -79,7 +94,7 @@ stdenv.mkDerivation {
   '';
 
   meta = {
-    description = "Zero-copy Wayland live wallpaper daemon (Zig + VA-API DMA-BUF)";
+    description = "Zero-copy Wayland/DRM live wallpaper daemon (Zig + Vulkan Video / VA-API DMA-BUF)";
     homepage = "https://github.com/suluoMISS/liuguang";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;

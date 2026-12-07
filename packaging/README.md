@@ -2,7 +2,7 @@
 
 本目录包含面向不同 Linux 发行版与独立安装方式的 systemd 单元、桌面项、图标及打包配置。
 
-> - **Arch Linux（桌面优先）**：见 [`arch/README.md`](arch/README.md)，默认启用 `vaapi` 零拷贝，系统服务预设为 `disable`；
+> - **Arch Linux（桌面优先）**：见 [`arch/README.md`](arch/README.md)，默认优先 Vulkan Video / VA-API 零拷贝，系统服务预设为 `disable`；
 > - **Fedora / RHEL RPM（无头服务器优先）**：见 [`liuguang.spec`](liuguang.spec) 与 [`RPM.md`](RPM.md)。
 
 ---
@@ -16,7 +16,7 @@
 | `liuguang.sysusers` | 声明系统账号 `liuguang`、控制组 `liuguang-ctl` 以及 `video`/`render` 组成员关系 |
 | `liuguang.tmpfiles` | 声明式创建 `/srv/wallpapers/{images,videos}`（`2770 liuguang:liuguang-ctl` setgid） |
 | `liuguang.preset` | 系统服务默认预设策略 |
-| `liuguang-gui.desktop` | GTK4 图形界面桌面入口（`StartupWMClass=io.github.suluoMISS.Liuguang`） |
+| `liuguang-gui.desktop` | ZUI / Vulkan 1.3 图形界面桌面入口（`StartupWMClass=io.github.suluoMISS.Liuguang`） |
 | `icons/liuguang.{svg,png}` | 应用矢量图标及多尺寸 PNG（详见 [`icons/README.md`](icons/README.md)） |
 | `drm-exclusive.conf.example` | 可选的 DRM master 启动前排他性检查 drop-in 示例 |
 | `va-i965-fallback.conf.example` | 老旧 Intel 核显仅支持 `i965` 时的可选 VA-API 回退示例 |

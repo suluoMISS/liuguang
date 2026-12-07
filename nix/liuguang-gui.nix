@@ -59,6 +59,20 @@ stdenv.mkDerivation {
     runHook postBuild
   '';
 
+  doCheck = true;
+
+  checkPhase = ''
+    runHook preCheck
+    export HOME="$TMPDIR"
+    export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
+    export LIUGUANG_WAYLAND_PROTOCOLS="${wayland-protocols}/share/wayland-protocols"
+    export LIUGUANG_WLR_PROTOCOLS="${wlr-protocols}/share/wlr-protocols"
+    export RYN_VULKAN_INCLUDE="${vulkan-headers}/include"
+    export LIUGUANG_VULKAN_LOADER_LIB="${vulkan-loader}/lib"
+    zig build test -Ddaemon=false -Dctl=false ${lib.optionalString (zuiSrc != null) ''-Dzui-dir="${zuiSrc}"''}
+    runHook postCheck
+  '';
+
   dontInstall = true;
 
   postFixup = ''

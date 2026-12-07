@@ -7,7 +7,7 @@ const cfg = @import("config.zig");
 const ju = @import("json_util.zig");
 
 const TimeVal = extern struct { tv_sec: isize, tv_usec: isize };
-const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
+pub const Ucred = extern struct { pid: i32, uid: u32, gid: u32 };
 
 pub const Client = struct {
     fd: i32,
@@ -206,12 +206,13 @@ pub fn readLineAlloc(fd: i32, gpa: std.mem.Allocator, max_bytes: usize) ![]u8 {
     }
 }
 
-fn peerCred(fd: i32) ?Ucred {
+pub fn peerCred(fd: i32) ?Ucred {
     var cred: Ucred = undefined;
     var len: linux.socklen_t = @sizeOf(Ucred);
     if (linux.errno(linux.getsockopt(fd, linux.SOL.SOCKET, linux.SO.PEERCRED, std.mem.asBytes(&cred), &len)) != .SUCCESS) {
         return null;
     }
+    if (len != @sizeOf(Ucred)) return null;
     return cred;
 }
 
@@ -229,7 +230,77 @@ pub fn currentUid() u32 {
     return linux.geteuid();
 }
 
+pub fn currentGid() u32 {
+    return linux.getegid();
+}
+
+/// Fail-closed peer credential authorization with optional supplementary-group check (`liuguang-ctl`).
+pub fn authorizePeer(fd: i32, my_uid: u32, allow_gid: ?u32) bool {
+    const cred = peerCred(fd) orelse return false;
+    return authorizeCred(cred, my_uid, allow_gid);
+}
+
+pub fn authorizeCred(cred: Ucred, my_uid: u32, allow_gid: ?u32) bool {
+    if (cred.uid == my_uid or cred.uid == 0) return true;
+    const gid = allow_gid orelse return false;
+    if (cred.gid == gid) return true;
+    if (cred.pid <= 0) return false;
+    return pidHasSupplementaryGroup(cred.pid, cred.uid, gid);
+}
+
+fn pidHasSupplementaryGroup(pid: i32, expected_uid: u32, want_gid: u32) bool {
+    var pbuf: [64]u8 = undefined;
+    const path = std.fmt.bufPrintSentinel(&pbuf, "/proc/{d}/status", .{pid}, 0) catch return false;
+    const rc = linux.open(path.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return false;
+    const sfd: i32 = @intCast(rc);
+    defer _ = linux.close(sfd);
+    var buf: [2048]u8 = undefined;
+    const nr = linux.read(sfd, &buf, buf.len);
+    if (linux.errno(nr) != .SUCCESS or nr == 0) return false;
+    return statusMatchesUidAndGroup(buf[0..nr], expected_uid, want_gid);
+}
+
+fn statusMatchesUidAndGroup(text: []const u8, expected_uid: u32, want_gid: u32) bool {
+    var uid_ok = false;
+    var gid_ok = false;
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    while (lines.next()) |line| {
+        if (std.mem.startsWith(u8, line, "Uid:")) {
+            var toks = std.mem.tokenizeAny(u8, line["Uid:".len..], " \t\r");
+            if (toks.next()) |real_s| {
+                const real_uid = std.fmt.parseInt(u32, real_s, 10) catch return false;
+                uid_ok = (real_uid == expected_uid);
+                if (!uid_ok) return false;
+            }
+        } else if (std.mem.startsWith(u8, line, "Groups:")) {
+            var toks = std.mem.tokenizeAny(u8, line["Groups:".len..], " \t\r");
+            while (toks.next()) |gs| {
+                const g = std.fmt.parseInt(u32, gs, 10) catch continue;
+                if (g == want_gid) {
+                    gid_ok = true;
+                    break;
+                }
+            }
+        }
+    }
+    return uid_ok and gid_ok;
+}
+
 test "extractJsonArrayInner handles strings with brackets" {
     const raw = "{\"ok\":true,\"result\":{\"items\":[{\"name\":\"a[1]\"},{\"name\":\"b\"}]}}";
     try std.testing.expectEqualStrings("{\"name\":\"a[1]\"},{\"name\":\"b\"}", extractJsonArrayInner(raw, "\"items\"").?);
+}
+
+test "authorizeCred fail-closed and statusMatchesUidAndGroup" {
+    try std.testing.expect(authorizeCred(.{ .pid = 100, .uid = 1000, .gid = 1000 }, 1000, null));
+    try std.testing.expect(authorizeCred(.{ .pid = 100, .uid = 0, .gid = 0 }, 1000, null));
+    try std.testing.expect(!authorizeCred(.{ .pid = 100, .uid = 1001, .gid = 1001 }, 1000, null));
+    try std.testing.expect(authorizeCred(.{ .pid = 100, .uid = 1001, .gid = 988 }, 1000, 988));
+    try std.testing.expect(!authorizeCred(.{ .pid = 0, .uid = 1001, .gid = 1001 }, 1000, 988));
+
+    const st = "Name:\tliuguangctl\nUid:\t1001\t1001\t1001\t1001\nGid:\t1001\t1001\t1001\t1001\nGroups:\t100 988 999\n";
+    try std.testing.expect(statusMatchesUidAndGroup(st, 1001, 988));
+    try std.testing.expect(!statusMatchesUidAndGroup(st, 1002, 988));
+    try std.testing.expect(!statusMatchesUidAndGroup(st, 1001, 777));
 }
