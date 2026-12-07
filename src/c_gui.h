@@ -1,0 +1,17 @@
+#include <wayland-client.h>
+#include <ft2build.h>
+#include FT_FREETYPE_H
+#include <freetype/ftsizes.h>
+#include <hb.h>
+#include <hb-ot.h>
+#include <hb-ft.h>
+#include <fontconfig/fontconfig.h>
+#include <xkbcommon/xkbcommon.h>
+#include <png.h>
+#include "xdg-shell-client-protocol.h"
+#include "xdg-decoration-unstable-v1-client-protocol.h"
+#include "viewporter-client-protocol.h"
+#include "fractional-scale-v1-client-protocol.h"
+#include "cursor-shape-v1-client-protocol.h"
+#include "text-input-unstable-v3-client-protocol.h"
+#include "ext-background-effect-v1-client-protocol.h"

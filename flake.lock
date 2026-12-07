@@ -18,8 +18,21 @@
     },
     "root": {
       "inputs": {
-        "nixpkgs": "nixpkgs"
+        "nixpkgs": "nixpkgs",
+        "zui": "zui"
       }
+    },
+    "zui": {
+      "flake": false,
+      "locked": {
+        "path": "../zui",
+        "type": "path"
+      },
+      "original": {
+        "path": "../zui",
+        "type": "path"
+      },
+      "parent": []
     }
   },
   "root": "root",

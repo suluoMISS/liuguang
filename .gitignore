@@ -39,3 +39,7 @@ __pycache__/
 # Nix build results
 result
 result-*
+
+# Zig build cache & outputs
+.zig-cache/
+zig-out/

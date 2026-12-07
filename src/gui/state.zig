@@ -1,0 +1,509 @@
+// Copyright (c) 2026 Liuguang contributors
+// SPDX-License-Identifier: MIT
+const std = @import("std");
+const core = @import("core");
+const cfg = core.config;
+const theme = @import("theme.zig");
+const grid_mod = @import("grid.zig");
+const virtual = @import("virtual.zig");
+pub const Page = enum {
+    library,
+    playlists,
+    displays,
+    settings,
+    about,
+    pub fn parse(s: []const u8) ?Page {
+        return std.meta.stringToEnum(Page, s);
+    }
+    pub fn name(self: Page) []const u8 {
+        return @tagName(self);
+    }
+};
+pub const JsonSnap = struct {
+    raw: ?[]u8 = null,
+    arena: ?std.heap.ArenaAllocator = null,
+    pub fn ensure(self: *JsonSnap, gpa: std.mem.Allocator) std.mem.Allocator {
+        if (self.arena == null) self.arena = .init(gpa);
+        return self.arena.?.allocator();
+    }
+    pub fn take(self: *JsonSnap, gpa: std.mem.Allocator, raw: []u8, arena: std.heap.ArenaAllocator) void {
+        if (self.arena) |*a| a.deinit();
+        if (self.raw) |r| gpa.free(r);
+        self.raw = raw;
+        self.arena = arena;
+    }
+    pub fn reset(self: *JsonSnap, gpa: std.mem.Allocator) void {
+        if (self.arena) |*a| a.deinit();
+        if (self.raw) |r| gpa.free(r);
+        self.raw = null;
+        self.arena = null;
+    }
+};
+pub const MediaItem = struct {
+    id: []const u8,
+    name: []const u8,
+    path: []const u8,
+    kind: []const u8,
+    size_bytes: u64 = 0,
+    modified_unix: i64 = 0,
+    width: u32 = 0,
+    height: u32 = 0,
+    fps_millihz: u32 = 0,
+    duration_ms: u64 = 0,
+    codec: []const u8 = "",
+    pix_fmt: []const u8 = "",
+    compat: []const u8 = "",
+    pub fn aspect(self: *const MediaItem) f32 {
+        return if (self.width > 0 and self.height > 0) @as(f32, @floatFromInt(self.width)) / @as(f32, @floatFromInt(self.height)) else 16.0 / 9.0;
+    }
+    pub fn isVideo(self: *const MediaItem) bool {
+        return std.mem.eql(u8, self.kind, "video");
+    }
+};
+pub const ChannelInfo = struct {
+    output: []const u8,
+    state: []const u8,
+    media: ?[]const u8 = null,
+    mode: []const u8,
+    decoder: []const u8,
+    paused: bool = false,
+    pinned: bool = false,
+    pause_reason: ?[]const u8 = null,
+    present_ok: u64 = 0,
+    present_total: u64 = 0,
+    fps: f64 = 0.0,
+};
+pub const SourceInfo = struct {
+    id: []const u8,
+    path: []const u8,
+    kind: []const u8,
+};
+pub const PlaylistItem = struct {
+    id: []const u8,
+    name: []const u8,
+    entries: std.ArrayList([]const u8) = .empty,
+    order: []const u8,
+    interval_seconds: u64 = 600,
+    video_end: []const u8,
+    avoid_repeat: bool = true,
+    output: ?[]const u8 = null,
+    pub fn deinit(self: *PlaylistItem, gpa: std.mem.Allocator) void {
+        self.entries.deinit(gpa);
+    }
+};
+pub const ToastKind = enum {
+    no_folder_picker,
+    svc_done,
+    applied,
+    applied_pinned,
+    pinned,
+    unpinned,
+    rescan_done,
+    reload_done,
+    src_added,
+    src_removed,
+    media_removed,
+    playlist_created,
+    playlist_saved,
+    playlist_deleted,
+    no_history,
+    setup_verified,
+    need_src_path,
+    autostart_on,
+    autostart_off,
+    prepare_ready,
+    prepare_failed,
+    locale_system,
+    locale_zh,
+    locale_en,
+
+    pub fn text(self: ToastKind, lang: core.locale.Lang) []const u8 {
+        return switch (self) {
+            .no_folder_picker => core.locale.pick(lang, "未找到 zenity/kdialog，可直接点击输入框键入目录路径", "zenity/kdialog not found; click the box to type a path"),
+            .svc_done => core.locale.pick(lang, "已执行后台服务操作", "Background service command executed"),
+            .applied => core.locale.pick(lang, "已应用壁纸", "Wallpaper applied"),
+            .applied_pinned => core.locale.pick(lang, "已应用并锁定当前壁纸", "Wallpaper applied & pinned"),
+            .pinned => core.locale.pick(lang, "已锁定只放这一项", "Current wallpaper pinned"),
+            .unpinned => core.locale.pick(lang, "已取消锁定", "Wallpaper unpinned"),
+            .rescan_done => core.locale.pick(lang, "已完成媒体库扫描", "Media library rescan complete"),
+            .reload_done => core.locale.pick(lang, "已重新读取并应用配置", "Configuration reloaded & applied"),
+            .src_added => core.locale.pick(lang, "已添加媒体目录并扫描", "Media folder added & scanned"),
+            .src_removed => core.locale.pick(lang, "已移除媒体目录", "Media folder removed"),
+            .media_removed => core.locale.pick(lang, "已从媒体库移除（源文件未删除）", "Removed from library (source file kept)"),
+            .playlist_created => core.locale.pick(lang, "已新建播放列表", "Playlist created"),
+            .playlist_saved => core.locale.pick(lang, "播放列表已保存", "Playlist saved"),
+            .playlist_deleted => core.locale.pick(lang, "已删除播放列表", "Playlist deleted"),
+            .no_history => core.locale.pick(lang, "没有更早的壁纸可回退", "No previous wallpaper in history"),
+            .setup_verified => core.locale.pick(lang, "已确认目录与默认配置", "Directories and default config verified"),
+            .need_src_path => core.locale.pick(lang, "请先选择或输入媒体目录路径", "Choose or enter a media folder path first"),
+            .autostart_on => core.locale.pick(lang, "已开启控制面板开机自启", "Control panel autostart enabled"),
+            .autostart_off => core.locale.pick(lang, "已关闭控制面板开机自启", "Control panel autostart disabled"),
+            .prepare_ready => core.locale.pick(lang, "视频准备完成，可直接流畅播放", "Video prepared and ready to play"),
+            .prepare_failed => core.locale.pick(lang, "转码失败，请检查 ffmpeg 与解码配置", "Transcode failed; check ffmpeg & decoder settings"),
+            .locale_system => core.locale.pick(lang, "界面语言：跟随系统", "Interface language: Follow system"),
+            .locale_zh => "界面语言：简体中文",
+            .locale_en => "Interface language: English",
+        };
+    }
+};
+pub const FocusedField = enum { none, search, src_path, pl_name, vaapi_node, game_procs, game_ignore };
+pub const AppState = struct {
+    gpa: std.mem.Allocator,
+    socket_path: []const u8,
+    config_path: []const u8,
+    prefs_path: []const u8,
+    persona: core.persona.Persona,
+    lang_pref: core.locale.Pref = .system,
+    lang: core.locale.Lang = .en,
+    page: Page = .library,
+    config: cfg.Config,
+    prefs: cfg.Prefs,
+    pal: theme.Palette = .{},
+    status_snap: JsonSnap = .{},
+    media_snap: JsonSnap = .{},
+    sources_snap: JsonSnap = .{},
+    playlists_snap: JsonSnap = .{},
+    thumb_snap: JsonSnap = .{},
+    media: std.ArrayList(MediaItem) = .empty,
+    filtered: std.ArrayList(usize) = .empty,
+    channels: std.ArrayList(ChannelInfo) = .empty,
+    sources: std.ArrayList(SourceInfo) = .empty,
+    playlists: std.ArrayList(PlaylistItem) = .empty,
+    selected_id_buf: [4096]u8 = undefined,
+    selected_id_len: usize = 0,
+    selected_playlist_idx: ?usize = null,
+    active_output_idx: usize = 0, // 0 = all outputs
+    focused: FocusedField = .none,
+    search_buf: [128]u8 = @splat(0),
+    search_len: usize = 0,
+    src_path_buf: [256]u8 = @splat(0),
+    src_path_len: usize = 0,
+    src_kind_idx: u8 = 0, // 0=image, 1=video, 2=all
+    pl_name_buf: [128]u8 = @splat(0),
+    pl_name_len: usize = 0,
+    vaapi_buf: [128]u8 = @splat(0),
+    vaapi_len: usize = 0,
+    games_buf: [256]u8 = @splat(0),
+    games_len: usize = 0,
+    ignore_buf: [256]u8 = @splat(0),
+    ignore_len: usize = 0,
+    search_focused: bool = false,
+    // Transform live controls
+    fit: cfg.FitMode = .cover,
+    zoom: f64 = 1.0,
+    offset_x: f64 = 0.0,
+    offset_y: f64 = 0.0,
+    rotation: cfg.Rotation = .r0,
+    brightness: f64 = 1.0,
+    details_expanded: bool = false,
+    // Virtual scroll states (GPU-driven glide + overscan windowing per scrollable region)
+    scrolls: [virtual.SLOT_COUNT]virtual.ScrollState = @splat(.{}),
+    scrollbar_drag_slot: virtual.ScrollSlot = .none,
+    scrollbar_drag_grab: f32 = 0,
+    // Cached Mondrian editorial grid layout (avoids O(N) recompute & alloc per scroll frame)
+    filtered_version: u64 = 0,
+    grid_cache: grid_mod.EditorialLayout = .{},
+    grid_cache_ver: u64 = std.math.maxInt(u64),
+    grid_cache_w: i32 = 0,
+    grid_cache_card: i32 = 0,
+    dragging_id: u32 = 0,
+    zoom_slider_x: f32 = 482,
+    zoom_slider_w: f32 = 108,
+    bri_slider_x: f32 = 1135,
+    bri_slider_w: f32 = 287,
+    hover_card_idx: ?usize = null,
+    hover_since_ns: u64 = 0,
+    hover_preview_at_ms: u64 = 0,
+    ctx_menu_idx: ?usize = null,
+    ctx_menu_x: f32 = 0,
+    ctx_menu_y: f32 = 0,
+    show_shortcuts: bool = false,
+    show_about_modal: bool = false,
+    show_telemetry: bool = false,
+    open_dropdown: u32 = 0,
+    dd_x: f32 = 0,
+    dd_y: f32 = 0,
+    dd_w: f32 = 0,
+    dd_h: f32 = 0,
+    settings_dirty: bool = false,
+    daemon_online: bool = false,
+    svc_enabled: bool = false,
+    autostart_enabled: bool = false,
+    paused: bool = false,
+    fps: f64 = 0.0,
+    cpu_pct: f64 = 0.0,
+    rss_bytes: u64 = 0,
+    thumb_disk_bytes: u64 = 0,
+    transcode_disk_bytes: u64 = 0,
+    prepare_progress: u8 = 0,
+    prepare_active: bool = false,
+    demo_prepare_arg: ?[]const u8 = null,
+    demo_apply_arg: ?[]const u8 = null,
+    demo_done: bool = false,
+    decoder_str: []const u8 = "",
+    // History stack (64 items, ← key)
+    history: std.ArrayList([]u8) = .empty,
+    offline_notice: bool = false,
+    toast_kind: ?ToastKind = null,
+    toast_until_ns: u64 = 0,
+    // In-flight thumbnail timestamps (auto-recovers evicted/dropped thumbs!) & dynamic accent cache.
+    requested_thumbs: std.StringHashMapUnmanaged(u64) = .empty,
+    thumb_accents: std.StringHashMapUnmanaged([3]u8) = .empty,
+    pub fn init(
+        gpa: std.mem.Allocator,
+        persona: core.persona.Persona,
+        sock_path: []const u8,
+        cfg_path: []const u8,
+        prefs_path: []const u8,
+        lang_cli: ?[]const u8,
+        env: *const std.process.Environ.Map,
+    ) !AppState {
+        const config = try cfg.Config.loadFile(gpa, cfg_path);
+        const prefs = try cfg.Prefs.loadFile(gpa, prefs_path);
+        const lpref = core.locale.Pref.parse(prefs.locale) orelse .system;
+        const lang = core.locale.resolve(lang_cli, prefs.locale, env);
+        var st: AppState = .{
+            .gpa = gpa,
+            .socket_path = sock_path,
+            .config_path = cfg_path,
+            .prefs_path = prefs_path,
+            .persona = persona,
+            .lang_pref = lpref,
+            .lang = lang,
+            .page = Page.parse(prefs.show_page) orelse .library,
+            .config = config,
+            .prefs = prefs,
+            .pal = .{ .frosted = prefs.frosted_glass },
+        };
+        if (st.config.outputs.items.len > 0) {
+            const o = st.config.outputs.items[0];
+            st.fit = o.fit;
+            st.zoom = o.zoom;
+            st.offset_x = o.offset_x;
+            st.offset_y = o.offset_y;
+            st.rotation = o.rotation;
+            st.brightness = o.brightness;
+        }
+        return st;
+    }
+    pub inline fn t(self: *const AppState, zh: []const u8, en: []const u8) []const u8 {
+        return core.locale.pick(self.lang, zh, en);
+    }
+    pub fn setLocalePref(self: *AppState, pref: core.locale.Pref, env: *const std.process.Environ.Map) void {
+        self.lang_pref = pref;
+        self.prefs.locale = pref.wire();
+        self.lang = core.locale.resolvePref(pref, env);
+        self.prefs.saveAtomic(self.gpa, self.prefs_path) catch {};
+    }
+    pub fn deinit(self: *AppState) void {
+        self.grid_cache.deinit(self.gpa);
+        self.media.deinit(self.gpa);
+        self.filtered.deinit(self.gpa);
+        self.channels.deinit(self.gpa);
+        self.sources.deinit(self.gpa);
+        for (self.playlists.items) |*p| p.deinit(self.gpa);
+        self.playlists.deinit(self.gpa);
+        for (self.history.items) |h| self.gpa.free(h);
+        self.history.deinit(self.gpa);
+        self.requested_thumbs.deinit(self.gpa);
+        self.thumb_accents.deinit(self.gpa);
+        self.status_snap.reset(self.gpa);
+        self.media_snap.reset(self.gpa);
+        self.sources_snap.reset(self.gpa);
+        self.playlists_snap.reset(self.gpa);
+        self.thumb_snap.reset(self.gpa);
+        self.config.deinit(self.gpa);
+        self.prefs.deinit(self.gpa);
+    }
+    pub fn selectedId(self: *const AppState) ?[]const u8 {
+        return if (self.selected_id_len > 0) self.selected_id_buf[0..self.selected_id_len] else null;
+    }
+    pub fn currentMediaPath(self: *const AppState) ?[]const u8 {
+        if (self.channels.items.len > 0) return self.channels.items[0].media;
+        return null;
+    }
+    pub fn selectedItem(self: *const AppState) ?*const MediaItem {
+        if (self.selectedId()) |sid| {
+            for (self.media.items) |*m| {
+                if (std.mem.eql(u8, m.id, sid) or std.mem.eql(u8, m.path, sid)) return m;
+            }
+        }
+        if (self.currentMediaPath()) |cp| {
+            for (self.media.items) |*m| {
+                if (std.mem.eql(u8, m.path, cp)) return m;
+            }
+        }
+        if (self.media.items.len > 0) return &self.media.items[0];
+        return null;
+    }
+    pub fn isFavorite(self: *const AppState, id: []const u8) bool {
+        for (self.prefs.favorites.items) |f| {
+            if (std.mem.eql(u8, f, id)) return true;
+        }
+        return false;
+    }
+    /// Toggles favorite and saves prefs ONCE (fixes GUI Bug #8 double save).
+    pub fn toggleFavorite(self: *AppState, id: []const u8) void {
+        for (self.prefs.favorites.items, 0..) |f, i| {
+            if (std.mem.eql(u8, f, id)) {
+                _ = self.prefs.favorites.orderedRemove(i);
+                self.prefs.saveAtomic(self.gpa, self.prefs_path) catch {};
+                self.rebuildFiltered();
+                return;
+            }
+        }
+        const stored = self.prefs.intern(id) catch return;
+        self.prefs.favorites.append(self.gpa, stored) catch return;
+        self.prefs.saveAtomic(self.gpa, self.prefs_path) catch {};
+        self.rebuildFiltered();
+    }
+    pub fn setSelected(self: *AppState, id: []const u8) void {
+        const n = @min(self.selected_id_buf.len, id.len);
+        self.selected_id_len = if (std.fmt.bufPrint(&self.selected_id_buf, "{s}", .{id[0..n]})) |s| s.len else |_| 0;
+    }
+    pub fn targetOutput(self: *const AppState) ?[]const u8 {
+        if (self.active_output_idx == 0 or self.active_output_idx > self.channels.items.len) return null;
+        return self.channels.items[self.active_output_idx - 1].output;
+    }
+    pub fn pushHistory(self: *AppState, path: []const u8) void {
+        if (self.history.items.len > 0 and std.mem.eql(u8, self.history.items[self.history.items.len - 1], path)) return;
+        if (self.history.items.len >= 64) self.gpa.free(self.history.orderedRemove(0));
+        const stored = core.pathguard.fmtInto(self.gpa, "{s}", .{path}) catch return;
+        self.history.append(self.gpa, stored) catch self.gpa.free(stored);
+    }
+    pub fn scrollPtr(self: *AppState, slot: virtual.ScrollSlot) *virtual.ScrollState {
+        return &self.scrolls[slot.idx()];
+    }
+    pub fn invalidateAllScrolls(self: *AppState) void {
+        for (&self.scrolls) |*sc| sc.invalidate();
+    }
+    pub fn ensureEditorialLayout(self: *AppState, avail_w: i32) ?*const grid_mod.EditorialLayout {
+        if (self.grid_cache_ver == self.filtered_version and
+            self.grid_cache_w == avail_w and
+            self.grid_cache_card == self.prefs.card_size)
+        {
+            return &self.grid_cache;
+        }
+        const n = self.filtered.items.len;
+        const aspects = self.gpa.alloc(f32, n) catch return null;
+        defer self.gpa.free(aspects);
+        for (self.filtered.items, 0..) |midx, i| aspects[i] = self.media.items[midx].aspect();
+        const next_lay = grid_mod.planEditorial(self.gpa, aspects, avail_w, self.prefs.card_size, 3) catch return null;
+        self.grid_cache.deinit(self.gpa);
+        self.grid_cache = next_lay;
+        self.grid_cache_ver = self.filtered_version;
+        self.grid_cache_w = avail_w;
+        self.grid_cache_card = self.prefs.card_size;
+        return &self.grid_cache;
+    }
+    pub fn markThumbRequested(self: *AppState, tkey: []const u8, now_ns: u64) bool {
+        if (self.requested_thumbs.getPtr(tkey)) |ts| {
+            // Allow re-request if previous request was dropped or evicted > 4s ago.
+            if (now_ns -| ts.* < 4 * std.time.ns_per_s) return false;
+            ts.* = now_ns;
+            return true;
+        }
+        const stored = core.pathguard.fmtInto(self.thumb_snap.ensure(self.gpa), "{s}", .{tkey}) catch return false;
+        self.requested_thumbs.put(self.gpa, stored, now_ns) catch return false;
+        return true;
+    }
+    pub fn markThumbDone(self: *AppState, tkey: []const u8) void {
+        _ = self.requested_thumbs.remove(tkey);
+    }
+    pub fn cacheThumbAccent(self: *AppState, media_id: []const u8, rgb: [3]u8) void {
+        if (self.thumb_accents.getPtr(media_id)) |slot| {
+            slot.* = rgb;
+        } else {
+            const stored = core.pathguard.fmtInto(self.thumb_snap.ensure(self.gpa), "{s}", .{media_id}) catch return;
+            self.thumb_accents.put(self.gpa, stored, rgb) catch {};
+        }
+        self.syncDynamicTheme();
+    }
+    pub fn syncDynamicTheme(self: *AppState) void {
+        const cp = self.currentMediaPath() orelse return;
+        if (self.thumb_accents.get(cp)) |rgb| {
+            self.pal.setDynamicAccent(rgb[0], rgb[1], rgb[2]);
+        }
+    }
+    pub fn syncTextBuffersFromConfig(self: *AppState) void {
+        self.vaapi_len = copyBuf(&self.vaapi_buf, self.config.video_vaapi);
+        self.games_len = joinBuf(&self.games_buf, self.config.game_processes.items);
+        self.ignore_len = joinBuf(&self.ignore_buf, self.config.game_ignore_processes.items);
+    }
+    pub fn syncPlaylistNameBuf(self: *AppState) void {
+        if (self.selected_playlist_idx) |idx| {
+            if (idx < self.playlists.items.len) {
+                self.pl_name_len = copyBuf(&self.pl_name_buf, self.playlists.items[idx].name);
+                return;
+            }
+        }
+        self.pl_name_len = 0;
+    }
+    pub fn rebuildFiltered(self: *AppState) void {
+        self.filtered.clearRetainingCapacity();
+        const q = self.search_buf[0..self.search_len];
+        const flt = self.prefs.filter;
+        for (self.media.items, 0..) |*m, idx| {
+            const long_edge = @max(m.width, m.height);
+            if (std.mem.eql(u8, flt, "image") and m.isVideo()) continue;
+            if (std.mem.eql(u8, flt, "video") and !m.isVideo()) continue;
+            if (std.mem.eql(u8, flt, "fav") and !self.isFavorite(m.id)) continue;
+            if (std.mem.eql(u8, flt, "1080p") and long_edge < 1920) continue;
+            if (std.mem.eql(u8, flt, "1440p") and long_edge < 2560) continue;
+            if (std.mem.eql(u8, flt, "2160p") and long_edge < 3840) continue;
+            if (std.mem.eql(u8, flt, "4320p") and long_edge < 7680) continue;
+            if (q.len > 0 and !containsIgnoreCase(m.name, q) and !containsIgnoreCase(m.path, q) and !containsIgnoreCase(m.kind, q)) continue;
+            self.filtered.append(self.gpa, idx) catch {};
+        }
+        const Ctx = struct { items: []const MediaItem, sort: []const u8 };
+        std.mem.sort(usize, self.filtered.items, Ctx{ .items = self.media.items, .sort = self.prefs.sort }, struct {
+            fn lt(ctx: Ctx, a: usize, b: usize) bool {
+                const ma = ctx.items[a];
+                const mb = ctx.items[b];
+                if (std.mem.eql(u8, ctx.sort, "size")) return ma.size_bytes > mb.size_bytes;
+                if (std.mem.eql(u8, ctx.sort, "mtime")) return ma.modified_unix > mb.modified_unix;
+                if (std.mem.eql(u8, ctx.sort, "resolution")) return (@as(u64, ma.width) * ma.height) > (@as(u64, mb.width) * mb.height);
+                if (std.mem.eql(u8, ctx.sort, "fps")) return ma.fps_millihz > mb.fps_millihz;
+                return std.ascii.lessThanIgnoreCase(ma.name, mb.name);
+            }
+        }.lt);
+        self.filtered_version +%= 1;
+        self.scrolls[virtual.ScrollSlot.lib.idx()].invalidate();
+    }
+    pub fn invalidateThumbs(self: *AppState) void {
+        self.requested_thumbs.clearRetainingCapacity();
+        self.thumb_accents.clearRetainingCapacity();
+        self.thumb_snap.reset(self.gpa);
+    }
+};
+fn copyBuf(dst: []u8, src: []const u8) usize {
+    const n = @min(dst.len, src.len);
+    return if (std.fmt.bufPrint(dst[0..n], "{s}", .{src[0..n]})) |s| s.len else |_| 0;
+}
+fn joinBuf(dst: []u8, items: []const []const u8) usize {
+    var pos: usize = 0;
+    for (items, 0..) |it, i| {
+        if (i > 0 and pos + 2 <= dst.len) {
+            dst[pos] = ',';
+            dst[pos + 1] = ' ';
+            pos += 2;
+        }
+        const n = @min(dst.len - pos, it.len);
+        pos += if (std.fmt.bufPrint(dst[pos..][0..n], "{s}", .{it[0..n]})) |s| s.len else |_| 0;
+    }
+    return pos;
+}
+pub fn popUtf8(buf: []u8, len: *usize) void {
+    if (len.* == 0) return;
+    len.* -= 1;
+    while (len.* > 0 and (buf[len.*] & 0xC0) == 0x80) len.* -= 1;
+}
+fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}

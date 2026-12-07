@@ -1,22 +1,28 @@
 {
-  description = "流光 Liuguang — Linux 动态壁纸引擎（Wayland 壁纸层 / DRM-KMS）";
+  description = "流光 Liuguang — Zero-copy Wayland live wallpaper daemon & ZUI/Vulkan control panel";
 
-  inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    zui = {
+      url = "path:../zui";
+      flake = false;
+    };
+  };
 
   outputs =
-    { self, nixpkgs }:
+    { self, nixpkgs, zui }:
     let
-      systems = [
-        "x86_64-linux"
-        "aarch64-linux"
-      ];
+      systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      version = (builtins.fromTOML (builtins.readFile ./Cargo.toml)).workspace.package.version;
+      version = "0.4.0";
     in
     {
       overlays.default = final: _prev: {
         liuguang = final.callPackage ./nix/liuguang.nix { inherit version; };
-        liuguang-gui = final.callPackage ./nix/liuguang-gui.nix { inherit version; };
+        liuguang-gui = final.callPackage ./nix/liuguang-gui.nix {
+          inherit version;
+          zuiSrc = zui;
+        };
       };
 
       packages = forAllSystems (
@@ -37,11 +43,6 @@
           inputsFrom = [
             self.packages.${pkgs.stdenv.hostPlatform.system}.liuguang
             self.packages.${pkgs.stdenv.hostPlatform.system}.liuguang-gui
-          ];
-          packages = with pkgs; [
-            rustfmt
-            clippy
-            rust-analyzer
           ];
         };
       });

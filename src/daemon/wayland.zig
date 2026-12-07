@@ -1,0 +1,887 @@
+// Copyright (c) 2026 Liuguang contributors
+// SPDX-License-Identifier: MIT
+const std = @import("std");
+const linux = std.os.linux;
+const c = @import("c");
+const core = @import("core");
+const cfg = core.config;
+const vaapi = @import("vaapi.zig");
+const vk_video = @import("vk_video.zig");
+const media = @import("media.zig");
+pub const OutputTransform = struct {
+    fit: cfg.FitMode = .cover,
+    zoom: f64 = 1.0,
+    offset_x: f64 = 0.0,
+    offset_y: f64 = 0.0,
+    rotation: cfg.Rotation = .r0,
+    brightness: f64 = 1.0,
+};
+const BufferRelease = struct {
+    gpa: std.mem.Allocator,
+    av_frame: ?*c.AVFrame = null,
+    shm_pool: ?*c.wl_shm_pool = null,
+    shm_fd: i32 = -1,
+    active: bool = true,
+};
+pub const WlOutput = struct {
+    wl_global_name: u32 = 0,
+    wl_output: *c.wl_output,
+    name: [64]u8 = @splat(0),
+    name_len: usize = 0,
+    phys_w: i32 = 1920,
+    phys_h: i32 = 1080,
+    refresh_mhz: i32 = 60000,
+    logical_w: i32 = 1920,
+    logical_h: i32 = 1080,
+    scale_120: u32 = 120,
+    configured: bool = false,
+    dpms_on: bool = true,
+    parent_surface: ?*c.wl_surface = null,
+    parent_viewport: ?*c.wp_viewport = null,
+    layer_surface: ?*c.zwlr_layer_surface_v1 = null,
+    frac_scale: ?*c.wp_fractional_scale_v1 = null,
+    output_power: ?*c.zwlr_output_power_v1 = null,
+    sub_surface: ?*c.wl_surface = null,
+    sub_obj: ?*c.wl_subsurface = null,
+    sub_viewport: ?*c.wp_viewport = null,
+    sub_alpha: ?*c.wp_alpha_modifier_surface_v1 = null,
+    prev_surface: ?*c.wl_surface = null,
+    prev_obj: ?*c.wl_subsurface = null,
+    prev_viewport: ?*c.wp_viewport = null,
+    prev_alpha: ?*c.wp_alpha_modifier_surface_v1 = null,
+    parent: *WaylandHost = undefined,
+    src_w: u32 = 0,
+    src_h: u32 = 0,
+    buf_w: u32 = 0,
+    buf_h: u32 = 0,
+    transform: OutputTransform = .{},
+    transition_alpha: f64 = 1.0,
+    transition_effect: []const u8 = "fade",
+    transition_dir: []const u8 = "left",
+    has_prev: bool = false,
+    vk_bufs: [vk_video.EXPORT_SLOTS]?*c.wl_buffer = @splat(null),
+    vk_fds: [vk_video.EXPORT_SLOTS]i32 = @splat(-1),
+    vk_busy: [vk_video.EXPORT_SLOTS]bool = @splat(false),
+    vk_w: u32 = 0,
+    vk_h: u32 = 0,
+    pub fn busyMask(self: *const WlOutput) u8 {
+        var m: u8 = 0;
+        for (0..vk_video.EXPORT_SLOTS) |i| if (self.vk_busy[i]) {
+            m |= @as(u8, 1) << @intCast(i);
+        };
+        return m;
+    }
+    pub fn nameSlice(self: *const WlOutput) []const u8 {
+        return self.name[0..self.name_len];
+    }
+    pub fn modeString(self: *const WlOutput, buf: []u8) []const u8 {
+        const hz: f64 = @as(f64, @floatFromInt(self.refresh_mhz)) / 1000.0;
+        return std.fmt.bufPrint(buf, "{d}x{d}@{d:.3}", .{ self.phys_w, self.phys_h, hz }) catch "preferred";
+    }
+};
+pub const WaylandHost = struct {
+    gpa: std.mem.Allocator,
+    display: *c.wl_display,
+    registry: *c.wl_registry,
+    compositor: ?*c.wl_compositor = null,
+    subcompositor: ?*c.wl_subcompositor = null,
+    shm: ?*c.wl_shm = null,
+    layer_shell: ?*c.zwlr_layer_shell_v1 = null,
+    dmabuf: ?*c.zwp_linux_dmabuf_v1 = null,
+    viewporter: ?*c.wp_viewporter = null,
+    fractional_mgr: ?*c.wp_fractional_scale_manager_v1 = null,
+    single_pixel_mgr: ?*c.wp_single_pixel_buffer_manager_v1 = null,
+    alpha_mgr: ?*c.wp_alpha_modifier_v1 = null,
+    toplevel_mgr: ?*c.zwlr_foreign_toplevel_manager_v1 = null,
+    power_mgr: ?*c.zwlr_output_power_manager_v1 = null,
+    black_buf: ?*c.wl_buffer = null,
+    black_pool: ?*c.wl_shm_pool = null,
+    black_fd: i32 = -1,
+    outputs: std.ArrayList(*WlOutput) = .empty,
+    fullscreen_count: u32 = 0,
+    maximized_count: u32 = 0,
+    any_dpms_off: bool = false,
+    outputs_dirty: bool = false,
+    dmabuf_releases_pending: u32 = 0,
+    dmabuf_fb: ?*c.zwp_linux_dmabuf_feedback_v1 = null,
+    dmabuf_main_dev: u64 = 0,
+    dmabuf_tbl_ptr: ?[*]align(4096) const u8 = null,
+    dmabuf_tbl_sz: usize = 0,
+    dmabuf_xrgb_mods: [32]u64 = @splat(0),
+    dmabuf_xrgb_cnt: usize = 0,
+    pub fn dmabufHints(self: *const WaylandHost) vk_video.DmabufHints {
+        return .{ .main_dev = self.dmabuf_main_dev, .xrgb_mods = self.dmabuf_xrgb_mods[0..self.dmabuf_xrgb_cnt] };
+    }
+    pub fn init(gpa: std.mem.Allocator) !*WaylandHost {
+        const dpy = c.wl_display_connect(null) orelse return error.WaylandConnect;
+        errdefer c.wl_display_disconnect(dpy);
+        const reg = c.wl_display_get_registry(dpy) orelse return error.WaylandRegistry;
+        const self = try gpa.create(WaylandHost);
+        self.* = .{ .gpa = gpa, .display = dpy, .registry = reg };
+        _ = c.wl_registry_add_listener(reg, &registry_listener, self);
+        _ = c.wl_display_roundtrip(dpy);
+        _ = c.wl_display_roundtrip(dpy);
+        self.initBlackBuffer();
+        for (self.outputs.items) |out| self.setupOutputSurface(out);
+        _ = c.wl_display_roundtrip(dpy);
+        _ = c.wl_display_roundtrip(dpy);
+        return self;
+    }
+    fn destroyOutput(self: *WaylandHost, out: *WlOutput) void {
+        self.clearPersistentBuffers(out);
+        if (out.prev_alpha) |p| c.wp_alpha_modifier_surface_v1_destroy(p);
+        if (out.prev_viewport) |p| c.wp_viewport_destroy(p);
+        if (out.prev_obj) |p| c.wl_subsurface_destroy(p);
+        if (out.prev_surface) |p| c.wl_surface_destroy(p);
+        if (out.sub_alpha) |p| c.wp_alpha_modifier_surface_v1_destroy(p);
+        if (out.sub_viewport) |p| c.wp_viewport_destroy(p);
+        if (out.sub_obj) |p| c.wl_subsurface_destroy(p);
+        if (out.sub_surface) |p| c.wl_surface_destroy(p);
+        if (out.output_power) |p| c.zwlr_output_power_v1_destroy(p);
+        if (out.frac_scale) |p| c.wp_fractional_scale_v1_destroy(p);
+        if (out.layer_surface) |p| c.zwlr_layer_surface_v1_destroy(p);
+        if (out.parent_viewport) |p| c.wp_viewport_destroy(p);
+        if (out.parent_surface) |p| c.wl_surface_destroy(p);
+        c.wl_output_destroy(out.wl_output);
+        self.gpa.destroy(out);
+    }
+    pub fn deinit(self: *WaylandHost) void {
+        for (self.outputs.items) |out| self.destroyOutput(out);
+        self.outputs.deinit(self.gpa);
+        if (self.black_buf) |b| c.wl_buffer_destroy(b);
+        if (self.black_pool) |p| c.wl_shm_pool_destroy(p);
+        if (self.black_fd >= 0) _ = linux.close(self.black_fd);
+        if (self.power_mgr) |p| c.zwlr_output_power_manager_v1_destroy(p);
+        if (self.toplevel_mgr) |p| c.zwlr_foreign_toplevel_manager_v1_destroy(p);
+        if (self.alpha_mgr) |p| c.wp_alpha_modifier_v1_destroy(p);
+        if (self.single_pixel_mgr) |p| c.wp_single_pixel_buffer_manager_v1_destroy(p);
+        if (self.fractional_mgr) |p| c.wp_fractional_scale_manager_v1_destroy(p);
+        if (self.viewporter) |p| c.wp_viewporter_destroy(p);
+        if (self.dmabuf_tbl_ptr) |p| {
+            _ = linux.munmap(p, self.dmabuf_tbl_sz);
+            self.dmabuf_tbl_ptr = null;
+            self.dmabuf_tbl_sz = 0;
+        }
+        if (self.dmabuf_fb) |fb| {
+            c.zwp_linux_dmabuf_feedback_v1_destroy(fb);
+            self.dmabuf_fb = null;
+        }
+        if (self.dmabuf) |p| c.zwp_linux_dmabuf_v1_destroy(p);
+        if (self.layer_shell) |p| c.zwlr_layer_shell_v1_destroy(p);
+        if (self.shm) |p| c.wl_shm_destroy(p);
+        if (self.subcompositor) |p| c.wl_subcompositor_destroy(p);
+        if (self.compositor) |p| c.wl_compositor_destroy(p);
+        c.wl_registry_destroy(self.registry);
+        c.wl_display_disconnect(self.display);
+        self.gpa.destroy(self);
+    }
+    pub fn fd(self: *const WaylandHost) i32 {
+        return c.wl_display_get_fd(self.display);
+    }
+    pub fn dispatchPending(self: *WaylandHost) bool {
+        if (c.wl_display_prepare_read(self.display) == 0) {
+            if (c.wl_display_read_events(self.display) < 0) return false;
+        }
+        return c.wl_display_dispatch_pending(self.display) >= 0;
+    }
+    pub fn flush(self: *WaylandHost) void {
+        _ = c.wl_display_flush(self.display);
+    }
+    fn initBlackBuffer(self: *WaylandHost) void {
+        if (self.single_pixel_mgr) |spm| {
+            self.black_buf = c.wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(spm, 0, 0, 0, 0xffff_ffff);
+            return;
+        }
+        const shm = self.shm orelse return;
+        const m = media.createMemfd(4) catch return;
+        @memset(m.mem, 0);
+        m.mem[3] = 0xff;
+        _ = linux.munmap(m.mem.ptr, m.mem.len);
+        const pool = c.wl_shm_create_pool(shm, m.fd, 4) orelse {
+            _ = linux.close(m.fd);
+            return;
+        };
+        self.black_fd = m.fd;
+        self.black_pool = pool;
+        self.black_buf = c.wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, c.WL_SHM_FORMAT_XRGB8888);
+    }
+    fn setupOutputSurface(self: *WaylandHost, out: *WlOutput) void {
+        const comp = self.compositor orelse return;
+        const ls = self.layer_shell orelse return;
+        const surf = c.wl_compositor_create_surface(comp) orelse return;
+        out.parent_surface = surf;
+        if (c.wl_compositor_create_region(comp)) |reg| {
+            c.wl_surface_set_input_region(surf, reg);
+            c.wl_region_destroy(reg);
+        }
+        if (self.viewporter) |vp| {
+            out.parent_viewport = c.wp_viewporter_get_viewport(vp, surf);
+        }
+        if (self.fractional_mgr) |fm| {
+            out.frac_scale = c.wp_fractional_scale_manager_v1_get_fractional_scale(fm, surf);
+            if (out.frac_scale) |fs| _ = c.wp_fractional_scale_v1_add_listener(fs, &frac_listener, out);
+        }
+        if (self.power_mgr) |pm| {
+            out.output_power = c.zwlr_output_power_manager_v1_get_output_power(pm, out.wl_output);
+            if (out.output_power) |op| _ = c.zwlr_output_power_v1_add_listener(op, &power_listener, out);
+        }
+        const lsurf = c.zwlr_layer_shell_v1_get_layer_surface(
+            ls,
+            surf,
+            out.wl_output,
+            c.ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM,
+            "liuguang",
+        ) orelse return;
+        out.layer_surface = lsurf;
+        c.zwlr_layer_surface_v1_set_anchor(
+            lsurf,
+            c.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                c.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+        );
+        c.zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);
+        c.zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, c.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        _ = c.zwlr_layer_surface_v1_add_listener(lsurf, &layer_listener, out);
+        if (self.subcompositor) |subc| {
+            if (c.wl_compositor_create_surface(comp)) |prev_s| {
+                out.prev_surface = prev_s;
+                if (c.wl_compositor_create_region(comp)) |reg| {
+                    c.wl_surface_set_input_region(prev_s, reg);
+                    c.wl_region_destroy(reg);
+                }
+                if (c.wl_subcompositor_get_subsurface(subc, prev_s, surf)) |po| {
+                    out.prev_obj = po;
+                    c.wl_subsurface_set_desync(po);
+                }
+                if (self.viewporter) |vp| out.prev_viewport = c.wp_viewporter_get_viewport(vp, prev_s);
+                if (self.alpha_mgr) |am| out.prev_alpha = c.wp_alpha_modifier_v1_get_surface(am, prev_s);
+            }
+            if (c.wl_compositor_create_surface(comp)) |sub_s| {
+                out.sub_surface = sub_s;
+                if (c.wl_compositor_create_region(comp)) |reg| {
+                    c.wl_surface_set_input_region(sub_s, reg);
+                    c.wl_region_destroy(reg);
+                }
+                if (c.wl_subcompositor_get_subsurface(subc, sub_s, surf)) |so| {
+                    out.sub_obj = so;
+                    c.wl_subsurface_set_desync(so);
+                    if (out.prev_surface) |ps| c.wl_subsurface_place_above(so, ps);
+                }
+                if (self.viewporter) |vp| out.sub_viewport = c.wp_viewporter_get_viewport(vp, sub_s);
+                if (self.alpha_mgr) |am| out.sub_alpha = c.wp_alpha_modifier_v1_get_surface(am, sub_s);
+            }
+        }
+        c.wl_surface_commit(surf);
+    }
+    pub fn beginTransition(self: *WaylandHost, out: *WlOutput, effect: []const u8, dir: []const u8) void {
+        _ = self;
+        out.transition_effect = effect;
+        out.transition_dir = dir;
+        if (out.prev_surface != null and out.sub_surface != null and out.src_w > 0) {
+            std.mem.swap(?*c.wl_surface, &out.sub_surface, &out.prev_surface);
+            std.mem.swap(?*c.wl_subsurface, &out.sub_obj, &out.prev_obj);
+            std.mem.swap(?*c.wp_viewport, &out.sub_viewport, &out.prev_viewport);
+            std.mem.swap(?*c.wp_alpha_modifier_surface_v1, &out.sub_alpha, &out.prev_alpha);
+            if (out.sub_obj != null and out.prev_surface != null) {
+                c.wl_subsurface_place_above(out.sub_obj.?, out.prev_surface.?);
+            }
+            out.has_prev = true;
+        }
+    }
+    pub fn endTransition(self: *WaylandHost, out: *WlOutput) void {
+        _ = self;
+        out.transition_alpha = 1.0;
+        if (out.has_prev) {
+            out.has_prev = false;
+            if (out.prev_surface) |ps| {
+                c.wl_surface_attach(ps, null, 0, 0);
+                c.wl_surface_commit(ps);
+            }
+        }
+    }
+    pub fn applyGeometry(self: *WaylandHost, out: *WlOutput) void {
+        if (!out.configured or out.logical_w <= 0 or out.logical_h <= 0) return;
+        if (out.parent_surface) |ps| {
+            if (self.black_buf) |bb| {
+                c.wl_surface_attach(ps, bb, 0, 0);
+                if (out.parent_viewport) |pv| {
+                    c.wp_viewport_set_destination(pv, out.logical_w, out.logical_h);
+                }
+                c.wl_surface_damage_buffer(ps, 0, 0, 1, 1);
+                c.wl_surface_commit(ps);
+            }
+        }
+        const sub_s = out.sub_surface orelse return;
+        if (out.src_w == 0 or out.src_h == 0) return;
+        const wl_tr: i32 = switch (out.transform.rotation) {
+            .r0 => c.WL_OUTPUT_TRANSFORM_NORMAL,
+            .r90 => c.WL_OUTPUT_TRANSFORM_270,
+            .r180 => c.WL_OUTPUT_TRANSFORM_180,
+            .r270 => c.WL_OUTPUT_TRANSFORM_90,
+        };
+        c.wl_surface_set_buffer_transform(sub_s, wl_tr);
+        const rotated = out.transform.rotation == .r90 or out.transform.rotation == .r270;
+        const bw = @max(out.src_w, out.buf_w);
+        const bh = @max(out.src_h, out.buf_h);
+        const pad_x: f64 = @floatFromInt(bw - out.src_w);
+        const pad_y: f64 = @floatFromInt(bh - out.src_h);
+        const base_x: f64 = switch (out.transform.rotation) {
+            .r0, .r270 => 0.0,
+            .r90 => pad_y,
+            .r180 => pad_x,
+        };
+        const base_y: f64 = switch (out.transform.rotation) {
+            .r0, .r90 => 0.0,
+            .r180 => pad_y,
+            .r270 => pad_x,
+        };
+        const eff_sw: f64 = @floatFromInt(if (rotated) out.src_h else out.src_w);
+        const eff_sh: f64 = @floatFromInt(if (rotated) out.src_w else out.src_h);
+        const lw: f64 = @floatFromInt(out.logical_w);
+        const lh: f64 = @floatFromInt(out.logical_h);
+        const zoom = std.math.clamp(out.transform.zoom, 0.05, 10.0);
+        var src_x: f64 = 0.0;
+        var src_y: f64 = 0.0;
+        var src_w: f64 = eff_sw;
+        var src_h: f64 = eff_sh;
+        var dst_xf: f64 = 0.0;
+        var dst_yf: f64 = 0.0;
+        var dst_wf: f64 = lw;
+        var dst_hf: f64 = lh;
+        switch (out.transform.fit) {
+            .cover => {
+                const scale = @max(lw / eff_sw, lh / eff_sh) * zoom;
+                src_w = @min(eff_sw, lw / scale);
+                src_h = @min(eff_sh, lh / scale);
+                src_x = std.math.clamp((eff_sw - src_w) * 0.5 - out.transform.offset_x / scale, 0.0, eff_sw - src_w);
+                src_y = std.math.clamp((eff_sh - src_h) * 0.5 - out.transform.offset_y / scale, 0.0, eff_sh - src_h);
+            },
+            .contain => {
+                const scale = @min(lw / eff_sw, lh / eff_sh) * zoom;
+                dst_wf = eff_sw * scale;
+                dst_hf = eff_sh * scale;
+                dst_xf = (lw - dst_wf) * 0.5 + out.transform.offset_x;
+                dst_yf = (lh - dst_hf) * 0.5 + out.transform.offset_y;
+            },
+            .stretch => {
+                src_w = @min(eff_sw, eff_sw / zoom);
+                src_h = @min(eff_sh, eff_sh / zoom);
+                src_x = std.math.clamp((eff_sw - src_w) * 0.5 - out.transform.offset_x * (eff_sw / lw), 0.0, eff_sw - src_w);
+                src_y = std.math.clamp((eff_sh - src_h) * 0.5 - out.transform.offset_y * (eff_sh / lh), 0.0, eff_sh - src_h);
+            },
+            .center => {
+                dst_wf = eff_sw * zoom;
+                dst_hf = eff_sh * zoom;
+                dst_xf = (lw - dst_wf) * 0.5 + out.transform.offset_x;
+                dst_yf = (lh - dst_hf) * 0.5 + out.transform.offset_y;
+            },
+        }
+        const t = std.math.clamp(out.transition_alpha, 0.0, 1.0);
+        var fade_mult: f64 = 1.0;
+        if (t < 1.0) {
+            if (std.mem.eql(u8, out.transition_effect, "slide")) {
+                if (std.mem.eql(u8, out.transition_dir, "right")) dst_xf -= (1.0 - t) * lw else if (std.mem.eql(u8, out.transition_dir, "up")) dst_yf += (1.0 - t) * lh else if (std.mem.eql(u8, out.transition_dir, "down")) dst_yf -= (1.0 - t) * lh else dst_xf += (1.0 - t) * lw;
+            } else if (std.mem.eql(u8, out.transition_effect, "wipe")) {
+                const keep = @max(0.01, t);
+                if (std.mem.eql(u8, out.transition_dir, "up") or std.mem.eql(u8, out.transition_dir, "down")) {
+                    src_h *= keep;
+                    dst_hf *= keep;
+                } else {
+                    src_w *= keep;
+                    dst_wf *= keep;
+                }
+            } else {
+                fade_mult = t;
+            }
+        }
+        if (dst_wf > 0 and dst_hf > 0) {
+            const sx_per_px = src_w / dst_wf;
+            const sy_per_px = src_h / dst_hf;
+            if (dst_xf < 0) {
+                const clip = -dst_xf;
+                src_x += clip * sx_per_px;
+                src_w -= clip * sx_per_px;
+                dst_wf -= clip;
+                dst_xf = 0;
+            }
+            if (dst_yf < 0) {
+                const clip = -dst_yf;
+                src_y += clip * sy_per_px;
+                src_h -= clip * sy_per_px;
+                dst_hf -= clip;
+                dst_yf = 0;
+            }
+            if (dst_xf + dst_wf > lw) {
+                const clip = (dst_xf + dst_wf) - lw;
+                src_w -= clip * sx_per_px;
+                dst_wf -= clip;
+            }
+            if (dst_yf + dst_hf > lh) {
+                const clip = (dst_yf + dst_hf) - lh;
+                src_h -= clip * sy_per_px;
+                dst_hf -= clip;
+            }
+        }
+        const dst_x: i32 = @intFromFloat(@round(std.math.clamp(dst_xf, 0.0, lw - 1.0)));
+        const dst_y: i32 = @intFromFloat(@round(std.math.clamp(dst_yf, 0.0, lh - 1.0)));
+        const dst_w: i32 = @max(1, @as(i32, @intFromFloat(@round(@max(1.0, dst_wf)))));
+        const dst_h: i32 = @max(1, @as(i32, @intFromFloat(@round(@max(1.0, dst_hf)))));
+        if (out.sub_obj) |so| c.wl_subsurface_set_position(so, dst_x, dst_y);
+        if (out.sub_viewport) |vp| {
+            c.wp_viewport_set_source(
+                vp,
+                c.wl_fixed_from_double(base_x + std.math.clamp(src_x, 0.0, eff_sw - 1.0)),
+                c.wl_fixed_from_double(base_y + std.math.clamp(src_y, 0.0, eff_sh - 1.0)),
+                c.wl_fixed_from_double(std.math.clamp(src_w, 1.0, eff_sw)),
+                c.wl_fixed_from_double(std.math.clamp(src_h, 1.0, eff_sh)),
+            );
+            c.wp_viewport_set_destination(vp, dst_w, dst_h);
+        }
+        if (out.sub_alpha) |am| {
+            const mult = std.math.clamp(out.transform.brightness * fade_mult, 0.0, 1.0);
+            const u32_val: u32 = @intFromFloat(@round(mult * @as(f64, 0xffff_ffff)));
+            c.wp_alpha_modifier_surface_v1_set_multiplier(am, u32_val);
+        }
+        c.wl_surface_commit(sub_s);
+    }
+    pub fn clearPersistentBuffers(self: *WaylandHost, out: *WlOutput) void {
+        _ = self;
+        for (&out.vk_bufs, &out.vk_fds, &out.vk_busy) |*bp, *fp, *bs| {
+            if (bp.*) |b| {
+                c.wl_buffer_destroy(b);
+                bp.* = null;
+            }
+            fp.* = -1;
+            bs.* = false;
+        }
+        out.vk_w = 0;
+        out.vk_h = 0;
+    }
+    pub fn presentBlack(self: *WaylandHost, out: *WlOutput) void {
+        const sub_s = out.sub_surface orelse return;
+        const bb = self.black_buf orelse return;
+        out.src_w = 1;
+        out.src_h = 1;
+        out.buf_w = 1;
+        out.buf_h = 1;
+        c.wl_surface_attach(sub_s, bb, 0, 0);
+        c.wl_surface_damage_buffer(sub_s, 0, 0, 1, 1);
+        self.applyGeometry(out);
+        self.flush();
+    }
+    pub fn presentExportSlot(self: *WaylandHost, out: *WlOutput, info: vk_video.ExportSlotInfo) bool {
+        const dmabuf = self.dmabuf orelse return false;
+        const sub_s = out.sub_surface orelse return false;
+        if (info.slot >= vk_video.EXPORT_SLOTS) return false;
+        if (out.vk_w != info.width or out.vk_h != info.height) self.clearPersistentBuffers(out);
+        if (out.vk_bufs[info.slot] == null or out.vk_fds[info.slot] != info.fd) {
+            if (out.vk_bufs[info.slot]) |old| c.wl_buffer_destroy(old);
+            out.vk_bufs[info.slot] = null;
+            const params = c.zwp_linux_dmabuf_v1_create_params(dmabuf) orelse return false;
+            defer c.zwp_linux_buffer_params_v1_destroy(params);
+            c.zwp_linux_buffer_params_v1_add(
+                params,
+                info.fd,
+                0,
+                info.offset,
+                info.stride,
+                @truncate(info.modifier >> 32),
+                @truncate(info.modifier & 0xffff_ffff),
+            );
+            const buf = c.zwp_linux_buffer_params_v1_create_immed(
+                params,
+                @intCast(info.width),
+                @intCast(info.height),
+                info.fourcc,
+                0,
+            ) orelse return false;
+            _ = c.wl_buffer_add_listener(buf, &vk_buf_listener, &out.vk_busy[info.slot]);
+            out.vk_bufs[info.slot] = buf;
+            out.vk_fds[info.slot] = info.fd;
+            out.vk_busy[info.slot] = false;
+            out.vk_w = info.width;
+            out.vk_h = info.height;
+        }
+        out.src_w = info.width;
+        out.src_h = info.height;
+        out.buf_w = info.width;
+        out.buf_h = info.height;
+        out.vk_busy[info.slot] = true;
+        c.wl_surface_attach(sub_s, out.vk_bufs[info.slot].?, 0, 0);
+        c.wl_surface_damage_buffer(sub_s, 0, 0, @intCast(info.width), @intCast(info.height));
+        self.applyGeometry(out);
+        self.flush();
+        return true;
+    }
+    pub fn presentShm(self: *WaylandHost, out: *WlOutput, img: media.ShmImage) bool {
+        const shm = self.shm orelse return false;
+        const sub_s = out.sub_surface orelse return false;
+        const pool = c.wl_shm_create_pool(shm, img.fd, @intCast(img.size)) orelse return false;
+        const buf = c.wl_shm_pool_create_buffer(
+            pool,
+            0,
+            @intCast(img.width),
+            @intCast(img.height),
+            @intCast(img.stride),
+            c.WL_SHM_FORMAT_XRGB8888,
+        ) orelse {
+            c.wl_shm_pool_destroy(pool);
+            return false;
+        };
+        const rel = self.gpa.create(BufferRelease) catch {
+            c.wl_buffer_destroy(buf);
+            c.wl_shm_pool_destroy(pool);
+            return false;
+        };
+        rel.* = .{ .gpa = self.gpa, .shm_pool = pool, .shm_fd = img.fd };
+        _ = c.wl_buffer_add_listener(buf, &buffer_listener, rel);
+        out.src_w = img.width;
+        out.src_h = img.height;
+        out.buf_w = img.width;
+        out.buf_h = img.height;
+        c.wl_surface_attach(sub_s, buf, 0, 0);
+        c.wl_surface_damage_buffer(sub_s, 0, 0, @intCast(img.width), @intCast(img.height));
+        self.applyGeometry(out);
+        self.flush();
+        return true;
+    }
+    pub fn presentDmaBuf(
+        self: *WaylandHost,
+        out: *WlOutput,
+        desc_in: vaapi.VaDrmPrimeDescriptor,
+        av_frame: *c.AVFrame,
+        visible_w: u32,
+        visible_h: u32,
+    ) bool {
+        var desc = desc_in;
+        defer desc.closeFds();
+        const dmabuf = self.dmabuf orelse return false;
+        const sub_s = out.sub_surface orelse return false;
+        const params = c.zwp_linux_dmabuf_v1_create_params(dmabuf) orelse return false;
+        defer c.zwp_linux_buffer_params_v1_destroy(params);
+        var plane_idx: u32 = 0;
+        const nlayers = @min(desc.num_layers, 4);
+        for (0..nlayers) |li| {
+            const layer = desc.layers[li];
+            const nplanes = @min(layer.num_planes, 4);
+            for (0..nplanes) |pi| {
+                const oi = layer.object_index[pi];
+                if (oi >= desc.num_objects or oi >= 4) continue;
+                const obj = desc.objects[oi];
+                const mod = obj.drm_format_modifier;
+                c.zwp_linux_buffer_params_v1_add(
+                    params,
+                    obj.fd,
+                    plane_idx,
+                    layer.offset[pi],
+                    layer.pitch[pi],
+                    @truncate(mod >> 32),
+                    @truncate(mod & 0xffff_ffff),
+                );
+                plane_idx += 1;
+            }
+        }
+        const drm_fmt = if (desc.num_layers == 1 and desc.layers[0].drm_format != 0) desc.layers[0].drm_format else desc.fourcc;
+        const buf = c.zwp_linux_buffer_params_v1_create_immed(
+            params,
+            @intCast(desc.width),
+            @intCast(desc.height),
+            drm_fmt,
+            0,
+        ) orelse return false;
+        const rel = self.gpa.create(BufferRelease) catch {
+            c.wl_buffer_destroy(buf);
+            return false;
+        };
+        rel.* = .{ .gpa = self.gpa, .av_frame = av_frame };
+        _ = c.wl_buffer_add_listener(buf, &buffer_listener, rel);
+        self.dmabuf_releases_pending += 1;
+        out.src_w = visible_w;
+        out.src_h = visible_h;
+        out.buf_w = desc.width;
+        out.buf_h = desc.height;
+        c.wl_surface_attach(sub_s, buf, 0, 0);
+        c.wl_surface_damage_buffer(sub_s, 0, 0, @intCast(visible_w), @intCast(visible_h));
+        self.applyGeometry(out);
+        self.flush();
+        return true;
+    }
+    pub fn findOutput(self: *WaylandHost, name: ?[]const u8) ?*WlOutput {
+        if (self.outputs.items.len == 0) return null;
+        const want = name orelse return self.outputs.items[0];
+        for (self.outputs.items) |o| {
+            if (std.mem.eql(u8, o.nameSlice(), want)) return o;
+        }
+        return null;
+    }
+};
+fn onBufferRelease(data: ?*anyopaque, buf: ?*c.wl_buffer) callconv(.c) void {
+    const rel: *BufferRelease = @ptrCast(@alignCast(data orelse return));
+    if (buf) |b| c.wl_buffer_destroy(b);
+    if (rel.av_frame) |f| media.freeAvFrame(f);
+    if (rel.shm_pool) |p| c.wl_shm_pool_destroy(p);
+    if (rel.shm_fd >= 0) _ = linux.close(rel.shm_fd);
+    rel.gpa.destroy(rel);
+}
+
+const buffer_listener: c.wl_buffer_listener = .{ .release = onBufferRelease };
+fn onVkBufRelease(data: ?*anyopaque, _: ?*c.wl_buffer) callconv(.c) void {
+    const busy: *bool = @ptrCast(@alignCast(data orelse return));
+    busy.* = false;
+}
+const vk_buf_listener: c.wl_buffer_listener = .{ .release = onVkBufRelease };
+fn addDmabufMod(self: *WaylandHost, fourcc: u32, mod: u64) void {
+    if (fourcc != c.DRM_FORMAT_XRGB8888 or mod == 0x00ff_ffff_ffff_ffff or self.dmabuf_xrgb_cnt >= self.dmabuf_xrgb_mods.len) return;
+    for (self.dmabuf_xrgb_mods[0..self.dmabuf_xrgb_cnt]) |m| if (m == mod) return;
+    self.dmabuf_xrgb_mods[self.dmabuf_xrgb_cnt] = mod;
+    self.dmabuf_xrgb_cnt += 1;
+}
+fn onDbFmt(_: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_v1, _: u32) callconv(.c) void {}
+fn onDbMod(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_v1, fmt: u32, hi: u32, lo: u32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    addDmabufMod(self, fmt, (@as(u64, hi) << 32) | lo);
+}
+const dmabuf_v3_listener: c.zwp_linux_dmabuf_v1_listener = .{ .format = onDbFmt, .modifier = onDbMod };
+fn onDbFbDone(data: ?*anyopaque, fb: ?*c.zwp_linux_dmabuf_feedback_v1) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (self.dmabuf_tbl_ptr) |p| {
+        _ = linux.munmap(p, self.dmabuf_tbl_sz);
+        self.dmabuf_tbl_ptr = null;
+        self.dmabuf_tbl_sz = 0;
+    }
+    if (fb) |p| {
+        c.zwp_linux_dmabuf_feedback_v1_destroy(p);
+        if (self.dmabuf_fb == p) self.dmabuf_fb = null;
+    }
+}
+fn onDbFbTable(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, fd: i32, size: u32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    defer if (fd >= 0) {
+        _ = linux.close(fd);
+    };
+    if (self.dmabuf_tbl_ptr) |p| {
+        _ = linux.munmap(p, self.dmabuf_tbl_sz);
+        self.dmabuf_tbl_ptr = null;
+        self.dmabuf_tbl_sz = 0;
+    }
+    if (fd < 0 or size < 16) return;
+    const rc = linux.mmap(null, size, .{ .READ = true }, .{ .TYPE = .PRIVATE }, fd, 0);
+    if (linux.errno(rc) == .SUCCESS) {
+        self.dmabuf_tbl_ptr = @ptrFromInt(rc);
+        self.dmabuf_tbl_sz = size;
+    }
+}
+fn onDbFbMainDev(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, arr: ?*c.wl_array) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (arr) |a| if (a.size >= 8 and a.data != null) {
+        self.dmabuf_main_dev = std.mem.readInt(u64, @as([*]const u8, @ptrCast(a.data))[0..8], .little);
+    };
+}
+fn onDbFbTrDone(_: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1) callconv(.c) void {}
+fn onDbFbTrDev(_: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, _: ?*c.wl_array) callconv(.c) void {}
+fn onDbFbTrFlags(_: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, _: u32) callconv(.c) void {}
+fn onDbFbTrFmts(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, arr: ?*c.wl_array) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    const tbl = self.dmabuf_tbl_ptr orelse return;
+    const a = arr orelse return;
+    if (a.data == null or a.size < 2) return;
+    const idxs: [*]const u16 = @ptrCast(@alignCast(a.data));
+    for (idxs[0 .. a.size / 2]) |idx| {
+        const off = @as(usize, idx) * 16;
+        if (off + 16 > self.dmabuf_tbl_sz) continue;
+        const fmt = std.mem.readInt(u32, tbl[off .. off + 4][0..4], .little);
+        const mod = std.mem.readInt(u64, tbl[off + 8 .. off + 16][0..8], .little);
+        addDmabufMod(self, fmt, mod);
+    }
+}
+const dmabuf_fb_listener: c.zwp_linux_dmabuf_feedback_v1_listener = .{
+    .done = onDbFbDone,
+    .format_table = onDbFbTable,
+    .main_device = onDbFbMainDev,
+    .tranche_done = onDbFbTrDone,
+    .tranche_target_device = onDbFbTrDev,
+    .tranche_formats = onDbFbTrFmts,
+    .tranche_flags = onDbFbTrFlags,
+};
+fn onOutputGeom(_: ?*anyopaque, _: ?*c.wl_output, _: i32, _: i32, _: i32, _: i32, _: i32, _: [*c]const u8, _: [*c]const u8, _: i32) callconv(.c) void {}
+fn onOutputMode(data: ?*anyopaque, _: ?*c.wl_output, flags: u32, w: i32, h: i32, refresh: i32) callconv(.c) void {
+    const out: *WlOutput = @ptrCast(@alignCast(data orelse return));
+    if ((flags & c.WL_OUTPUT_MODE_CURRENT) != 0) {
+        out.phys_w = w;
+        out.phys_h = h;
+        out.refresh_mhz = refresh;
+    }
+}
+fn onOutputDone(_: ?*anyopaque, _: ?*c.wl_output) callconv(.c) void {}
+fn onOutputScale(data: ?*anyopaque, _: ?*c.wl_output, factor: i32) callconv(.c) void {
+    const out: *WlOutput = @ptrCast(@alignCast(data orelse return));
+    if (out.scale_120 == 120 and factor > 0) out.scale_120 = @intCast(factor * 120);
+}
+fn onOutputName(data: ?*anyopaque, _: ?*c.wl_output, name_c: [*c]const u8) callconv(.c) void {
+    const out: *WlOutput = @ptrCast(@alignCast(data orelse return));
+    if (name_c == null) return;
+    const s = std.mem.span(name_c);
+    out.name_len = @import("core").pathguard.copyToBuf(&out.name, s);
+}
+fn onOutputDesc(_: ?*anyopaque, _: ?*c.wl_output, _: [*c]const u8) callconv(.c) void {}
+const output_listener: c.wl_output_listener = .{ .geometry = onOutputGeom, .mode = onOutputMode, .done = onOutputDone, .scale = onOutputScale, .name = onOutputName, .description = onOutputDesc };
+fn onLayerConfigure(data: ?*anyopaque, lsurf: ?*c.zwlr_layer_surface_v1, serial: u32, w: u32, h: u32) callconv(.c) void {
+    const out: *WlOutput = @ptrCast(@alignCast(data orelse return));
+    c.zwlr_layer_surface_v1_ack_configure(lsurf, serial);
+    if (w > 0) out.logical_w = @intCast(w);
+    if (h > 0) out.logical_h = @intCast(h);
+    out.configured = true;
+    out.parent.applyGeometry(out);
+}
+fn onLayerClosed(_: ?*anyopaque, _: ?*c.zwlr_layer_surface_v1) callconv(.c) void {}
+const layer_listener: c.zwlr_layer_surface_v1_listener = .{ .configure = onLayerConfigure, .closed = onLayerClosed };
+fn onFracScale(data: ?*anyopaque, _: ?*c.wp_fractional_scale_v1, scale: u32) callconv(.c) void {
+    const out: *WlOutput = @ptrCast(@alignCast(data orelse return));
+    if (scale > 0) out.scale_120 = scale;
+}
+const frac_listener: c.wp_fractional_scale_v1_listener = .{ .preferred_scale = onFracScale };
+fn onPowerMode(data: ?*anyopaque, _: ?*c.zwlr_output_power_v1, mode: u32) callconv(.c) void {
+    const out: *WlOutput = @ptrCast(@alignCast(data orelse return));
+    out.dpms_on = mode == c.ZWLR_OUTPUT_POWER_V1_MODE_ON;
+    var any_off = false;
+    for (out.parent.outputs.items) |o| {
+        if (!o.dpms_on) any_off = true;
+    }
+    out.parent.any_dpms_off = any_off;
+}
+fn onPowerFailed(_: ?*anyopaque, _: ?*c.zwlr_output_power_v1) callconv(.c) void {}
+const power_listener: c.zwlr_output_power_v1_listener = .{ .mode = onPowerMode, .failed = onPowerFailed };
+fn onRegistryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface_c: [*c]const u8, ver: u32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    const iface = std.mem.span(iface_c);
+    if (std.mem.eql(u8, iface, "wl_compositor")) {
+        self.compositor = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_compositor_interface, @min(ver, 5)));
+    } else if (std.mem.eql(u8, iface, "wl_subcompositor")) {
+        self.subcompositor = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_subcompositor_interface, 1));
+    } else if (std.mem.eql(u8, iface, "wl_shm")) {
+        self.shm = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_shm_interface, 1));
+    } else if (std.mem.eql(u8, iface, "zwlr_layer_shell_v1")) {
+        self.layer_shell = @ptrCast(c.wl_registry_bind(reg, name, &c.zwlr_layer_shell_v1_interface, @min(ver, 4)));
+    } else if (std.mem.eql(u8, iface, "zwp_linux_dmabuf_v1")) {
+        const bv = @min(ver, 4);
+        self.dmabuf = @ptrCast(c.wl_registry_bind(reg, name, &c.zwp_linux_dmabuf_v1_interface, bv));
+        if (self.dmabuf) |db| {
+            if (bv >= 4) {
+                self.dmabuf_fb = c.zwp_linux_dmabuf_v1_get_default_feedback(db);
+                if (self.dmabuf_fb) |fb| _ = c.zwp_linux_dmabuf_feedback_v1_add_listener(fb, &dmabuf_fb_listener, self);
+            } else if (bv >= 3) _ = c.zwp_linux_dmabuf_v1_add_listener(db, &dmabuf_v3_listener, self);
+        }
+    } else if (std.mem.eql(u8, iface, "wp_viewporter")) {
+        self.viewporter = @ptrCast(c.wl_registry_bind(reg, name, &c.wp_viewporter_interface, 1));
+    } else if (std.mem.eql(u8, iface, "wp_fractional_scale_manager_v1")) {
+        self.fractional_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.wp_fractional_scale_manager_v1_interface, 1));
+    } else if (std.mem.eql(u8, iface, "wp_single_pixel_buffer_manager_v1")) {
+        self.single_pixel_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.wp_single_pixel_buffer_manager_v1_interface, 1));
+    } else if (std.mem.eql(u8, iface, "wp_alpha_modifier_v1")) {
+        self.alpha_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.wp_alpha_modifier_v1_interface, 1));
+    } else if (std.mem.eql(u8, iface, "zwlr_foreign_toplevel_manager_v1")) {
+        self.toplevel_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.zwlr_foreign_toplevel_manager_v1_interface, @min(ver, 3)));
+        if (self.toplevel_mgr) |tm| _ = c.zwlr_foreign_toplevel_manager_v1_add_listener(tm, &toplevel_mgr_listener, self);
+    } else if (std.mem.eql(u8, iface, "zwlr_output_power_manager_v1")) {
+        self.power_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.zwlr_output_power_manager_v1_interface, 1));
+    } else if (std.mem.eql(u8, iface, "wl_output")) {
+        const wlo: *c.wl_output = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_output_interface, @min(ver, 4)) orelse return);
+        const out = self.gpa.create(WlOutput) catch return;
+        out.* = .{ .wl_global_name = name, .wl_output = wlo, .parent = self };
+        _ = c.wl_output_add_listener(wlo, &output_listener, out);
+        self.outputs.append(self.gpa, out) catch {
+            self.gpa.destroy(out);
+            return;
+        };
+        if (self.black_buf != null) {
+            self.setupOutputSurface(out);
+            self.outputs_dirty = true;
+        }
+    }
+}
+
+fn onRegistryRemove(data: ?*anyopaque, _: ?*c.wl_registry, name: u32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    for (self.outputs.items, 0..) |out, idx| {
+        if (out.wl_global_name != name) continue;
+        self.destroyOutput(self.outputs.orderedRemove(idx));
+        self.outputs_dirty = true;
+        break;
+    }
+}
+
+const ToplevelTrack = struct { host: *WaylandHost, fullscreen: bool = false, maximized: bool = false };
+fn onTlStr(_: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, _: [*c]const u8) callconv(.c) void {}
+fn onTlOut(_: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, _: ?*c.wl_output) callconv(.c) void {}
+fn onTlParent(_: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, _: ?*c.zwlr_foreign_toplevel_handle_v1) callconv(.c) void {}
+fn onTlDone(_: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1) callconv(.c) void {}
+fn onTlState(data: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, arr: ?*c.wl_array) callconv(.c) void {
+    const tr: *ToplevelTrack = @ptrCast(@alignCast(data orelse return));
+    var fs = false;
+    var mx = false;
+    var mn = false;
+    if (arr) |a| {
+        const ptr: [*]const u32 = @ptrCast(@alignCast(a.data));
+        for (ptr[0 .. a.size / @sizeOf(u32)]) |st| {
+            if (st == c.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_FULLSCREEN) fs = true;
+            if (st == c.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MAXIMIZED) mx = true;
+            if (st == c.ZWLR_FOREIGN_TOPLEVEL_HANDLE_V1_STATE_MINIMIZED) mn = true;
+        }
+    }
+    if (mn) {
+        fs = false;
+        mx = false;
+    }
+    if (fs != tr.fullscreen) {
+        if (fs) tr.host.fullscreen_count += 1 else if (tr.host.fullscreen_count > 0) tr.host.fullscreen_count -= 1;
+        tr.fullscreen = fs;
+    }
+    if (mx != tr.maximized) {
+        if (mx) tr.host.maximized_count += 1 else if (tr.host.maximized_count > 0) tr.host.maximized_count -= 1;
+        tr.maximized = mx;
+    }
+}
+fn onTlClosed(data: ?*anyopaque, h: ?*c.zwlr_foreign_toplevel_handle_v1) callconv(.c) void {
+    const tr: *ToplevelTrack = @ptrCast(@alignCast(data orelse return));
+    if (tr.fullscreen and tr.host.fullscreen_count > 0) tr.host.fullscreen_count -= 1;
+    if (tr.maximized and tr.host.maximized_count > 0) tr.host.maximized_count -= 1;
+    if (h) |p| c.zwlr_foreign_toplevel_handle_v1_destroy(p);
+    tr.host.gpa.destroy(tr);
+}
+const toplevel_handle_listener: c.zwlr_foreign_toplevel_handle_v1_listener = .{ .title = onTlStr, .app_id = onTlStr, .output_enter = onTlOut, .output_leave = onTlOut, .state = onTlState, .done = onTlDone, .closed = onTlClosed, .parent = onTlParent };
+fn onTlNew(data: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_manager_v1, h: ?*c.zwlr_foreign_toplevel_handle_v1) callconv(.c) void {
+    const host: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    const tr = host.gpa.create(ToplevelTrack) catch return;
+    tr.* = .{ .host = host };
+    if (h) |p| _ = c.zwlr_foreign_toplevel_handle_v1_add_listener(p, &toplevel_handle_listener, tr);
+}
+fn onTlFinished(_: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_manager_v1) callconv(.c) void {}
+const toplevel_mgr_listener: c.zwlr_foreign_toplevel_manager_v1_listener = .{ .toplevel = onTlNew, .finished = onTlFinished };
+pub const CapsReport = struct { layer_shell: bool = false, viewporter: bool = false, dmabuf: bool = false, interfaces: u32 = 0 };
+pub fn probeCaps() !CapsReport {
+    const dpy = c.wl_display_connect(null) orelse return error.WaylandConnect;
+    defer c.wl_display_disconnect(dpy);
+    const reg = c.wl_display_get_registry(dpy) orelse return error.WaylandRegistry;
+    defer c.wl_registry_destroy(reg);
+    var rep: CapsReport = .{};
+    const l: c.wl_registry_listener = .{
+        .global = struct {
+            fn f(d: ?*anyopaque, _: ?*c.wl_registry, _: u32, ic: [*c]const u8, _: u32) callconv(.c) void {
+                const r: *CapsReport = @ptrCast(@alignCast(d orelse return));
+                r.interfaces += 1;
+                const s = std.mem.span(ic);
+                if (std.mem.eql(u8, s, "zwlr_layer_shell_v1")) r.layer_shell = true else if (std.mem.eql(u8, s, "wp_viewporter")) r.viewporter = true else if (std.mem.eql(u8, s, "zwp_linux_dmabuf_v1")) r.dmabuf = true;
+            }
+        }.f,
+        .global_remove = struct {
+            fn f(_: ?*anyopaque, _: ?*c.wl_registry, _: u32) callconv(.c) void {}
+        }.f,
+    };
+    _ = c.wl_registry_add_listener(reg, &l, &rep);
+    _ = c.wl_display_roundtrip(dpy);
+    return rep;
+}
+
+const registry_listener: c.wl_registry_listener = .{
+    .global = onRegistryGlobal,
+    .global_remove = onRegistryRemove,
+};

@@ -1,0 +1,727 @@
+// Copyright (c) 2026 Liuguang contributors
+// SPDX-License-Identifier: MIT
+//! Media probing & decoding: Pure-Zig Vulkan Video H.264 fast path (zero FFmpeg/LLVM!)
+//! with lazy dlopen FFmpeg fallback for HEVC/AV1/VP9/MKV/WebM and static images.
+const std = @import("std");
+const linux = std.os.linux;
+const c = @import("c");
+const core = @import("core");
+const vaapi = @import("vaapi.zig");
+const mp4 = @import("mp4.zig");
+const vk_video = @import("vk_video.zig");
+pub const FfmpegDyn = struct {
+    lib_fmt: std.DynLib,
+    lib_cod: std.DynLib,
+    lib_utl: std.DynLib,
+    lib_sws: std.DynLib,
+    open_input: *const fn (*?*c.AVFormatContext, [*:0]const u8, ?*const c.AVInputFormat, ?*?*c.AVDictionary) callconv(.c) c_int,
+    close_input: *const fn (*?*c.AVFormatContext) callconv(.c) void,
+    find_stream_info: *const fn (*c.AVFormatContext, ?*?*c.AVDictionary) callconv(.c) c_int,
+    find_best_stream: *const fn (*c.AVFormatContext, c.enum_AVMediaType, c_int, c_int, ?*?*const c.AVCodec, c_int) callconv(.c) c_int,
+    read_frame: *const fn (*c.AVFormatContext, *c.AVPacket) callconv(.c) c_int,
+    seek_frame: *const fn (*c.AVFormatContext, c_int, i64, c_int) callconv(.c) c_int,
+    codec_get_name: *const fn (c.enum_AVCodecID) callconv(.c) ?[*:0]const u8,
+    find_decoder_by_name: *const fn ([*:0]const u8) callconv(.c) ?*const c.AVCodec,
+    alloc_context3: *const fn (?*const c.AVCodec) callconv(.c) ?*c.AVCodecContext,
+    free_context: *const fn (*?*c.AVCodecContext) callconv(.c) void,
+    params_to_ctx: *const fn (*c.AVCodecContext, *const c.AVCodecParameters) callconv(.c) c_int,
+    codec_open2: *const fn (*c.AVCodecContext, ?*const c.AVCodec, ?*?*c.AVDictionary) callconv(.c) c_int,
+    send_packet: *const fn (*c.AVCodecContext, ?*const c.AVPacket) callconv(.c) c_int,
+    receive_frame: *const fn (*c.AVCodecContext, *c.AVFrame) callconv(.c) c_int,
+    flush_buffers: *const fn (*c.AVCodecContext) callconv(.c) void,
+    packet_alloc: *const fn () callconv(.c) ?*c.AVPacket,
+    packet_free: *const fn (*?*c.AVPacket) callconv(.c) void,
+    packet_unref: *const fn (*c.AVPacket) callconv(.c) void,
+    frame_alloc: *const fn () callconv(.c) ?*c.AVFrame,
+    frame_free: *const fn (*?*c.AVFrame) callconv(.c) void,
+    buffer_ref: *const fn (*c.AVBufferRef) callconv(.c) ?*c.AVBufferRef,
+    buffer_unref: *const fn (*?*c.AVBufferRef) callconv(.c) void,
+    hwdevice_ctx_alloc: *const fn (c.enum_AVHWDeviceType) callconv(.c) ?*c.AVBufferRef,
+    hwdevice_ctx_init: *const fn (*c.AVBufferRef) callconv(.c) c_int,
+    hwdevice_ctx_create: *const fn (*?*c.AVBufferRef, c.enum_AVHWDeviceType, ?[*:0]const u8, ?*c.AVDictionary, c_int) callconv(.c) c_int,
+    hwframe_transfer_data: *const fn (*c.AVFrame, *const c.AVFrame, c_int) callconv(.c) c_int,
+    get_pix_fmt_name: *const fn (c.enum_AVPixelFormat) callconv(.c) ?[*:0]const u8,
+    color_transfer_name: *const fn (c.enum_AVColorTransferCharacteristic) callconv(.c) ?[*:0]const u8,
+    color_primaries_name: *const fn (c.enum_AVColorPrimaries) callconv(.c) ?[*:0]const u8,
+    sws_getContext: *const fn (c_int, c_int, c.enum_AVPixelFormat, c_int, c_int, c.enum_AVPixelFormat, c_int, ?*c.SwsFilter, ?*c.SwsFilter, ?[*]const f64) callconv(.c) ?*c.SwsContext,
+    sws_getCachedContext: *const fn (?*c.SwsContext, c_int, c_int, c.enum_AVPixelFormat, c_int, c_int, c.enum_AVPixelFormat, c_int, ?*c.SwsFilter, ?*c.SwsFilter, ?[*]const f64) callconv(.c) ?*c.SwsContext,
+    sws_freeContext: *const fn (?*c.SwsContext) callconv(.c) void,
+    sws_scale: *const fn (*c.SwsContext, [*c]const [*c]const u8, [*c]const c_int, c_int, c_int, [*c]const [*c]u8, [*c]const c_int) callconv(.c) c_int,
+};
+var g_ff: ?FfmpegDyn = null;
+var g_ff_tried = false;
+fn openAny(names: []const []const u8) ?std.DynLib {
+    for (names) |n| if (std.DynLib.open(n)) |l| return l else |_| {};
+    return null;
+}
+pub fn ffmpegLoaded() ?*FfmpegDyn {
+    return if (g_ff != null) &g_ff.? else null;
+}
+pub fn ensureFfmpeg() ?*FfmpegDyn {
+    if (g_ff != null) return &g_ff.?;
+    if (g_ff_tried) return null;
+    g_ff_tried = true;
+    var lf = openAny(&.{ "libavformat.so.63", "libavformat.so.62", "libavformat.so.61", "libavformat.so" }) orelse return null;
+    var lc = openAny(&.{ "libavcodec.so.63", "libavcodec.so.62", "libavcodec.so.61", "libavcodec.so" }) orelse {
+        lf.close();
+        return null;
+    };
+    var lu = openAny(&.{ "libavutil.so.61", "libavutil.so.60", "libavutil.so.59", "libavutil.so" }) orelse {
+        lc.close();
+        lf.close();
+        return null;
+    };
+    var ls = openAny(&.{ "libswscale.so.10", "libswscale.so.9", "libswscale.so.8", "libswscale.so" }) orelse {
+        lu.close();
+        lc.close();
+        lf.close();
+        return null;
+    };
+    g_ff = .{
+        .lib_fmt = lf,
+        .lib_cod = lc,
+        .lib_utl = lu,
+        .lib_sws = ls,
+        .open_input = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).open_input), "avformat_open_input") orelse return null,
+        .close_input = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).close_input), "avformat_close_input") orelse return null,
+        .find_stream_info = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).find_stream_info), "avformat_find_stream_info") orelse return null,
+        .find_best_stream = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).find_best_stream), "av_find_best_stream") orelse return null,
+        .read_frame = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).read_frame), "av_read_frame") orelse return null,
+        .seek_frame = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).seek_frame), "av_seek_frame") orelse return null,
+        .codec_get_name = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).codec_get_name), "avcodec_get_name") orelse return null,
+        .find_decoder_by_name = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).find_decoder_by_name), "avcodec_find_decoder_by_name") orelse return null,
+        .alloc_context3 = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).alloc_context3), "avcodec_alloc_context3") orelse return null,
+        .free_context = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).free_context), "avcodec_free_context") orelse return null,
+        .params_to_ctx = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).params_to_ctx), "avcodec_parameters_to_context") orelse return null,
+        .codec_open2 = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).codec_open2), "avcodec_open2") orelse return null,
+        .send_packet = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).send_packet), "avcodec_send_packet") orelse return null,
+        .receive_frame = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).receive_frame), "avcodec_receive_frame") orelse return null,
+        .flush_buffers = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).flush_buffers), "avcodec_flush_buffers") orelse return null,
+        .packet_alloc = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).packet_alloc), "av_packet_alloc") orelse return null,
+        .packet_free = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).packet_free), "av_packet_free") orelse return null,
+        .packet_unref = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).packet_unref), "av_packet_unref") orelse return null,
+        .frame_alloc = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).frame_alloc), "av_frame_alloc") orelse return null,
+        .frame_free = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).frame_free), "av_frame_free") orelse return null,
+        .buffer_ref = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).buffer_ref), "av_buffer_ref") orelse return null,
+        .buffer_unref = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).buffer_unref), "av_buffer_unref") orelse return null,
+        .hwdevice_ctx_alloc = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwdevice_ctx_alloc), "av_hwdevice_ctx_alloc") orelse return null,
+        .hwdevice_ctx_init = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwdevice_ctx_init), "av_hwdevice_ctx_init") orelse return null,
+        .hwdevice_ctx_create = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwdevice_ctx_create), "av_hwdevice_ctx_create") orelse return null,
+        .hwframe_transfer_data = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwframe_transfer_data), "av_hwframe_transfer_data") orelse return null,
+        .get_pix_fmt_name = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).get_pix_fmt_name), "av_get_pix_fmt_name") orelse return null,
+        .color_transfer_name = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).color_transfer_name), "av_color_transfer_name") orelse return null,
+        .color_primaries_name = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).color_primaries_name), "av_color_primaries_name") orelse return null,
+        .sws_getContext = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_getContext), "sws_getContext") orelse return null,
+        .sws_getCachedContext = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_getCachedContext), "sws_getCachedContext") orelse return null,
+        .sws_freeContext = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_freeContext), "sws_freeContext") orelse return null,
+        .sws_scale = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_scale), "sws_scale") orelse return null,
+    };
+    return &g_ff.?;
+}
+pub fn freeAvFrame(frame: *c.AVFrame) void {
+    if (ffmpegLoaded()) |ff| {
+        var fp: ?*c.AVFrame = frame;
+        ff.frame_free(&fp);
+    }
+}
+pub const ProbeInfo = struct {
+    width: u32 = 0,
+    height: u32 = 0,
+    fps_millihz: u32 = 0,
+    duration_ms: u64 = 0,
+    codec: [32]u8 = @splat(0),
+    codec_len: usize = 0,
+    pix_fmt: [32]u8 = @splat(0),
+    pix_fmt_len: usize = 0,
+    color_transfer: [24]u8 = @splat(0),
+    color_transfer_len: usize = 0,
+    color_primaries: [24]u8 = @splat(0),
+    color_primaries_len: usize = 0,
+    codec_id: c.enum_AVCodecID = c.AV_CODEC_ID_NONE,
+    raw_pix_fmt: c_int = c.AV_PIX_FMT_NONE,
+    is_hdr: bool = false,
+    pub fn codecSlice(self: *const ProbeInfo) []const u8 {
+        return self.codec[0..self.codec_len];
+    }
+    pub fn pixFmtSlice(self: *const ProbeInfo) []const u8 {
+        return self.pix_fmt[0..self.pix_fmt_len];
+    }
+    pub fn transferSlice(self: *const ProbeInfo) []const u8 {
+        return self.color_transfer[0..self.color_transfer_len];
+    }
+    pub fn primariesSlice(self: *const ProbeInfo) []const u8 {
+        return self.color_primaries[0..self.color_primaries_len];
+    }
+};
+fn copySlice(dst: []u8, src: []const u8) usize {
+    return @import("core").pathguard.copyToBuf(dst, src);
+}
+fn copyName(dst: []u8, src_opt: ?[*:0]const u8) usize {
+    return if (src_opt) |p| copySlice(dst, std.mem.span(p)) else 0;
+}
+/// Zero-FFmpeg fast probe for MP4/MOV/PNG/JPEG/WebP/BMP/GIF; falls back to lazy dlopen FFmpeg only for MKV/WebM/etc.
+pub fn probeFile(gpa: std.mem.Allocator, path: []const u8) !ProbeInfo {
+    var info: ProbeInfo = .{};
+    if (mp4.probeImageFast(path)) |im| {
+        info.width = im.w;
+        info.height = im.h;
+        info.codec_len = copySlice(&info.codec, im.codec);
+        info.pix_fmt_len = copySlice(&info.pix_fmt, "rgba");
+        return info;
+    }
+    if (mp4.openMp4(gpa, path, false)) |trk_const| {
+        var trk = trk_const;
+        defer trk.deinit(gpa);
+        if (trk.width > 0 and trk.height > 0) {
+            info.width = trk.width;
+            info.height = trk.height;
+            info.fps_millihz = trk.fpsMillihz();
+            info.duration_ms = trk.durationMs();
+            const is_avc = std.mem.eql(u8, &trk.codec, "avc1") or std.mem.eql(u8, &trk.codec, "avc3");
+            const is_hevc = std.mem.eql(u8, &trk.codec, "hvc1") or std.mem.eql(u8, &trk.codec, "hev1");
+            const is_av1 = std.mem.eql(u8, &trk.codec, "av01");
+            const is_vp9 = std.mem.eql(u8, &trk.codec, "vp09");
+            info.codec_len = copySlice(&info.codec, if (is_avc) "h264" else if (is_hevc) "hevc" else if (is_av1) "av1" else if (is_vp9) "vp9" else &trk.codec);
+            info.codec_id = if (is_avc) c.AV_CODEC_ID_H264 else if (is_hevc) c.AV_CODEC_ID_HEVC else if (is_av1) c.AV_CODEC_ID_AV1 else if (is_vp9) c.AV_CODEC_ID_VP9 else c.AV_CODEC_ID_NONE;
+            info.is_hdr = trk.color.transfer == 16 or trk.color.transfer == 18;
+            info.pix_fmt_len = copySlice(&info.pix_fmt, if (info.is_hdr) "yuv420p10le" else "yuv420p");
+            info.color_transfer_len = copySlice(&info.color_transfer, if (trk.color.transfer == 16) "smpte2084" else if (trk.color.transfer == 18) "arib-std-b67" else "bt709");
+            info.color_primaries_len = copySlice(&info.color_primaries, if (trk.color.primaries == 9) "bt2020" else "bt709");
+            return info;
+        }
+    } else |_| {}
+    const ff = ensureFfmpeg() orelse return error.ProbeOpenFailed;
+    var zbuf: [4096]u8 = undefined;
+    const z = try @import("core").pathguard.toZ(&zbuf, path);
+    var fmt_ctx: ?*c.AVFormatContext = null;
+    if (ff.open_input(&fmt_ctx, z.ptr, null, null) < 0 or fmt_ctx == null) return error.ProbeOpenFailed;
+    defer ff.close_input(&fmt_ctx);
+    fmt_ctx.?.*.probesize = 32768;
+    fmt_ctx.?.*.max_analyze_duration = 0;
+    _ = ff.find_stream_info(fmt_ctx.?, null);
+    const sidx = ff.find_best_stream(fmt_ctx.?, c.AVMEDIA_TYPE_VIDEO, -1, -1, null, 0);
+    if (sidx < 0) return info;
+    const st = fmt_ctx.?.*.streams[@intCast(sidx)];
+    const par = st.*.codecpar;
+    info.width = if (par.*.width > 0) @intCast(par.*.width) else 0;
+    info.height = if (par.*.height > 0) @intCast(par.*.height) else 0;
+    info.codec_id = par.*.codec_id;
+    info.raw_pix_fmt = par.*.format;
+    if (st.*.avg_frame_rate.den > 0 and st.*.avg_frame_rate.num > 0) {
+        const mhz = @divTrunc(@as(i64, st.*.avg_frame_rate.num) * 1000, st.*.avg_frame_rate.den);
+        if (mhz > 0 and mhz <= 240_000) info.fps_millihz = @intCast(mhz);
+    }
+    if (fmt_ctx.?.*.duration > 0) info.duration_ms = @intCast(@divTrunc(fmt_ctx.?.*.duration, 1000));
+    info.codec_len = copyName(&info.codec, ff.codec_get_name(par.*.codec_id));
+    info.pix_fmt_len = copyName(&info.pix_fmt, ff.get_pix_fmt_name(par.*.format));
+    info.color_transfer_len = copyName(&info.color_transfer, ff.color_transfer_name(par.*.color_trc));
+    info.color_primaries_len = copyName(&info.color_primaries, ff.color_primaries_name(par.*.color_primaries));
+    info.is_hdr = par.*.color_trc == c.AVCOL_TRC_SMPTE2084 or par.*.color_trc == c.AVCOL_TRC_ARIB_STD_B67;
+    return info;
+}
+pub const ShmImage = struct {
+    fd: i32,
+    width: u32,
+    height: u32,
+    stride: u32,
+    size: usize,
+    pub fn deinit(self: *ShmImage) void {
+        if (self.fd >= 0) {
+            _ = linux.close(self.fd);
+            self.fd = -1;
+        }
+    }
+};
+pub fn createMemfd(size: usize) !struct { fd: i32, mem: []align(4096) u8 } {
+    const rc = linux.memfd_create("liuguang-shm", linux.MFD.CLOEXEC);
+    if (linux.errno(rc) != .SUCCESS) return error.MemfdCreate;
+    const fd: i32 = @intCast(rc);
+    errdefer _ = linux.close(fd);
+    if (linux.errno(linux.ftruncate(fd, @intCast(size))) != .SUCCESS) return error.Truncate;
+    const m = linux.mmap(null, size, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, fd, 0);
+    if (linux.errno(m) != .SUCCESS) return error.Mmap;
+    const ptr: [*]align(4096) u8 = @ptrFromInt(m);
+    return .{ .fd = fd, .mem = ptr[0..size] };
+}
+pub fn decodeImageToShm(_: std.mem.Allocator, path: []const u8, max_w: u32, max_h: u32) !ShmImage {
+    const ff = ensureFfmpeg() orelse return error.ImageOpen;
+    var zbuf: [4096]u8 = undefined;
+    const z = try @import("core").pathguard.toZ(&zbuf, path);
+    var fmt_ctx: ?*c.AVFormatContext = null;
+    if (ff.open_input(&fmt_ctx, z.ptr, null, null) < 0 or fmt_ctx == null) return error.ImageOpen;
+    defer ff.close_input(&fmt_ctx);
+    _ = ff.find_stream_info(fmt_ctx.?, null);
+    var dec: ?*const c.AVCodec = null;
+    const sidx = ff.find_best_stream(fmt_ctx.?, c.AVMEDIA_TYPE_VIDEO, -1, -1, &dec, 0);
+    if (sidx < 0 or dec == null) return error.ImageNoStream;
+    const st = fmt_ctx.?.*.streams[@intCast(sidx)];
+    var ctx_opt: ?*c.AVCodecContext = ff.alloc_context3(dec) orelse return error.Oom;
+    defer ff.free_context(&ctx_opt);
+    const ctx = ctx_opt.?;
+    if (ff.params_to_ctx(ctx, st.*.codecpar) < 0) return error.CodecParams;
+    if (ff.codec_open2(ctx, dec, null) < 0) return error.CodecOpen;
+    var pkt_opt: ?*c.AVPacket = ff.packet_alloc() orelse return error.Oom;
+    defer ff.packet_free(&pkt_opt);
+    const pkt = pkt_opt.?;
+    var frame_opt: ?*c.AVFrame = ff.frame_alloc() orelse return error.Oom;
+    defer ff.frame_free(&frame_opt);
+    const frame = frame_opt.?;
+    var got = false;
+    while (ff.read_frame(fmt_ctx.?, pkt) >= 0) {
+        defer ff.packet_unref(pkt);
+        if (pkt.*.stream_index != sidx) continue;
+        if (ff.send_packet(ctx, pkt) < 0) continue;
+        if (ff.receive_frame(ctx, frame) == 0) {
+            got = true;
+            break;
+        }
+    }
+    if (!got) {
+        _ = ff.send_packet(ctx, null);
+        if (ff.receive_frame(ctx, frame) == 0) got = true;
+    }
+    if (!got or frame.*.width <= 0 or frame.*.height <= 0) return error.ImageDecode;
+    var dst_w: u32 = @intCast(frame.*.width);
+    var dst_h: u32 = @intCast(frame.*.height);
+    if (max_w > 0 and max_h > 0 and (dst_w > max_w or dst_h > max_h)) {
+        const sc = @min(@as(f64, @floatFromInt(max_w)) / @as(f64, @floatFromInt(dst_w)), @as(f64, @floatFromInt(max_h)) / @as(f64, @floatFromInt(dst_h)));
+        dst_w = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(dst_w)) * sc))));
+        dst_h = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(dst_h)) * sc))));
+    }
+    const stride = dst_w * 4;
+    const size: usize = @as(usize, stride) * dst_h;
+    const shm = try createMemfd(size);
+    defer _ = linux.munmap(shm.mem.ptr, shm.mem.len);
+    const sws = ff.sws_getContext(frame.*.width, frame.*.height, frame.*.format, @intCast(dst_w), @intCast(dst_h), c.AV_PIX_FMT_BGR0, c.SWS_BILINEAR, null, null, null) orelse {
+        _ = linux.close(shm.fd);
+        return error.SwsInit;
+    };
+    defer ff.sws_freeContext(sws);
+    var dst_data = [4]?[*]u8{ shm.mem.ptr, null, null, null };
+    var dst_lines = [4]c_int{ @intCast(stride), 0, 0, 0 };
+    _ = ff.sws_scale(sws, @ptrCast(&frame.*.data), &frame.*.linesize, 0, frame.*.height, @ptrCast(&dst_data), &dst_lines);
+    return .{ .fd = shm.fd, .width = dst_w, .height = dst_h, .stride = stride, .size = size };
+}
+fn selectHwFmt(comptime want: c.enum_AVPixelFormat) fn (?*c.AVCodecContext, [*c]const c.enum_AVPixelFormat) callconv(.c) c.enum_AVPixelFormat {
+    return struct {
+        fn f(_: ?*c.AVCodecContext, pix_fmts: [*c]const c.enum_AVPixelFormat) callconv(.c) c.enum_AVPixelFormat {
+            var i: usize = 0;
+            while (pix_fmts[i] != c.AV_PIX_FMT_NONE) : (i += 1) if (pix_fmts[i] == want) return want;
+            return pix_fmts[0];
+        }
+    }.f;
+}
+fn ffVkLockQueue(ctx: ?*c.AVHWDeviceContext, _: u32, _: u32) callconv(.c) void {
+    const vk: *vk_video.VkVideoContext = @ptrCast(@alignCast((ctx orelse return).user_opaque orelse return));
+    vk.lockQueue();
+}
+fn ffVkUnlockQueue(ctx: ?*c.AVHWDeviceContext, _: u32, _: u32) callconv(.c) void {
+    const vk: *vk_video.VkVideoContext = @ptrCast(@alignCast((ctx orelse return).user_opaque orelse return));
+    vk.unlockQueue();
+}
+fn createSharedVulkanHwDev(ff: *FfmpegDyn, vk: *vk_video.VkVideoContext) ?*c.AVBufferRef {
+    const ref = ff.hwdevice_ctx_alloc(c.AV_HWDEVICE_TYPE_VULKAN) orelse return null;
+    const dctx: *c.AVHWDeviceContext = @ptrCast(@alignCast(ref.*.data));
+    dctx.user_opaque = vk;
+    const vctx: *c.AVVulkanDeviceContext = @ptrCast(@alignCast(dctx.hwctx));
+    vctx.get_proc_addr = vk.fn_.getInstProc;
+    vctx.inst = vk.inst;
+    vctx.phys_dev = vk.pd;
+    vctx.act_dev = vk.dev;
+    vctx.enabled_dev_extensions = @ptrCast(&vk.enabled_exts);
+    vctx.nb_enabled_dev_extensions = @intCast(vk.enabled_ext_cnt);
+    vctx.lock_queue = ffVkLockQueue;
+    vctx.unlock_queue = ffVkUnlockQueue;
+    vctx.qf[0] = .{ .idx = @intCast(vk.gfx_qf), .num = 1, .flags = @intCast(vk.gfx_q_flags), .video_caps = 0 };
+    if (vk.dec_qf != vk.gfx_qf) {
+        vctx.qf[1] = .{ .idx = @intCast(vk.dec_qf), .num = 1, .flags = @intCast(vk.dec_q_flags), .video_caps = @intCast(vk.dec_video_caps) };
+        vctx.nb_qf = 2;
+    } else {
+        vctx.qf[0].video_caps = @intCast(vk.dec_video_caps);
+        vctx.nb_qf = 1;
+    }
+    if (ff.hwdevice_ctx_init(ref) < 0) {
+        var r: ?*c.AVBufferRef = ref;
+        ff.buffer_unref(&r);
+        return null;
+    }
+    return ref;
+}
+fn vkSupportsCodec(vk: *const vk_video.VkVideoContext, cid: c.enum_AVCodecID) bool {
+    return switch (cid) {
+        c.AV_CODEC_ID_H264 => vk.h264_ok,
+        c.AV_CODEC_ID_HEVC => vk.has_h265,
+        c.AV_CODEC_ID_AV1 => vk.has_av1,
+        c.AV_CODEC_ID_VP9 => vk.has_vp9,
+        else => false,
+    };
+}
+pub const HwMode = enum { sw, vulkan, cuda, vaapi };
+pub const DecodedFrame = union(enum) {
+    vk_slot: struct { info: vk_video.ExportSlotInfo, pts_ns: u64 },
+    dmabuf: struct { desc: vaapi.VaDrmPrimeDescriptor, av_frame: *c.AVFrame, visible_w: u32, visible_h: u32, pts_ns: u64 },
+    shm: struct { img: ShmImage, pts_ns: u64 },
+};
+const FfmpegVideo = struct {
+    ff: *FfmpegDyn,
+    fmt_ctx: *c.AVFormatContext,
+    codec_ctx: *c.AVCodecContext,
+    pkt: *c.AVPacket,
+    sws: ?*c.SwsContext = null,
+    stream_idx: c_int,
+    hw_mode: HwMode = .sw,
+    prefer_rgb: bool,
+    allow_dmabuf: bool = true,
+    visible_w: u32,
+    visible_h: u32,
+    frame_interval_ns: u64,
+    frame_index: u64 = 0,
+    loop_on_eof: bool = true,
+    va: *vaapi.VaRuntime,
+    shared_vk: ?*vk_video.VkVideoContext = null,
+    vk_pool: ?vk_video.VkExportPool = null,
+    hints: vk_video.DmabufHints = .{},
+    is_full_range: bool = false,
+    matrix_coeffs: u16 = 1,
+    fn open(
+        _: std.mem.Allocator,
+        path: []const u8,
+        vk: *vk_video.VkVideoContext,
+        va: *vaapi.VaRuntime,
+        fps_limit: u32,
+        allow_sw: bool,
+        prefer_rgb: bool,
+        allow_vk: bool,
+        allow_dmabuf: bool,
+        pref_dec: []const u8,
+        hints: vk_video.DmabufHints,
+    ) !FfmpegVideo {
+        const ff = ensureFfmpeg() orelse return error.VideoOpen;
+        var zbuf: [4096]u8 = undefined;
+        const z = try @import("core").pathguard.toZ(&zbuf, path);
+        var fmt_ctx: ?*c.AVFormatContext = null;
+        if (ff.open_input(&fmt_ctx, z.ptr, null, null) < 0 or fmt_ctx == null) return error.VideoOpen;
+        errdefer ff.close_input(&fmt_ctx);
+        fmt_ctx.?.*.probesize = 32768;
+        fmt_ctx.?.*.max_analyze_duration = 0;
+        if (ff.find_stream_info(fmt_ctx.?, null) < 0) return error.StreamInfo;
+        var base_dec: ?*const c.AVCodec = null;
+        const sidx = ff.find_best_stream(fmt_ctx.?, c.AVMEDIA_TYPE_VIDEO, -1, -1, &base_dec, 0);
+        if (sidx < 0 or base_dec == null) return error.NoVideoStream;
+        const st = fmt_ctx.?.*.streams[@intCast(sidx)];
+        const cid = st.*.codecpar.*.codec_id;
+        const hw_dec: ?*const c.AVCodec = if (cid == c.AV_CODEC_ID_AV1) (ff.find_decoder_by_name("av1") orelse base_dec) else base_dec;
+        const want_hw = !std.ascii.eqlIgnoreCase(pref_dec, "software");
+        const order: [3]HwMode = if (std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec"))
+            .{ .cuda, .vulkan, .vaapi }
+        else
+            .{ .vulkan, .cuda, .vaapi };
+        var opened_ctx: ?*c.AVCodecContext = null;
+        var hw_mode: HwMode = .sw;
+        var shared_vk: ?*vk_video.VkVideoContext = null;
+        if (want_hw) for (order) |cand| {
+            var hw_ref: ?*c.AVBufferRef = null;
+            var cand_shared: ?*vk_video.VkVideoContext = null;
+            switch (cand) {
+                .vulkan => {
+                    if (!allow_vk) continue;
+                    if (vk.ensureReadyHints(hints) and vkSupportsCodec(vk, cid)) {
+                        if (createSharedVulkanHwDev(ff, vk)) |r| {
+                            hw_ref = r;
+                            cand_shared = vk;
+                        }
+                    }
+                    if (hw_ref == null) {
+                        vk_video.filterVulkanIcd("");
+                        if (ff.hwdevice_ctx_create(&hw_ref, c.AV_HWDEVICE_TYPE_VULKAN, null, null, 0) < 0) hw_ref = null;
+                    }
+                },
+                .cuda => {
+                    if (ff.hwdevice_ctx_create(&hw_ref, c.AV_HWDEVICE_TYPE_CUDA, null, null, 0) < 0) hw_ref = null;
+                },
+                .vaapi => {
+                    if (va.supportsCodec(cid, st.*.codecpar.*.format)) if (va.hw_dev_ctx) |hw| {
+                        hw_ref = ff.buffer_ref(hw);
+                    };
+                },
+                .sw => continue,
+            }
+            if (hw_ref == null) continue;
+            var c_opt: ?*c.AVCodecContext = ff.alloc_context3(hw_dec);
+            if (c_opt == null) {
+                ff.buffer_unref(&hw_ref);
+                continue;
+            }
+            if (ff.params_to_ctx(c_opt.?, st.*.codecpar) < 0) {
+                ff.buffer_unref(&hw_ref);
+                ff.free_context(&c_opt);
+                continue;
+            }
+            c_opt.?.*.hw_device_ctx = hw_ref;
+            c_opt.?.*.get_format = switch (cand) {
+                .vulkan => selectHwFmt(c.AV_PIX_FMT_VULKAN),
+                .cuda => selectHwFmt(c.AV_PIX_FMT_CUDA),
+                .vaapi => selectHwFmt(c.AV_PIX_FMT_VAAPI),
+                .sw => null,
+            };
+            c_opt.?.*.thread_count = 1;
+            if (ff.codec_open2(c_opt.?, hw_dec, null) == 0) {
+                opened_ctx = c_opt;
+                hw_mode = cand;
+                shared_vk = cand_shared;
+                break;
+            }
+            ff.free_context(&c_opt);
+        };
+        if (opened_ctx == null) {
+            if (!allow_sw) return error.HardwareUnsupported;
+            var c_opt: ?*c.AVCodecContext = ff.alloc_context3(base_dec);
+            if (c_opt == null) return error.Oom;
+            errdefer ff.free_context(&c_opt);
+            if (ff.params_to_ctx(c_opt.?, st.*.codecpar) < 0) return error.CodecParams;
+            c_opt.?.*.thread_count = 2;
+            if (ff.codec_open2(c_opt.?, base_dec, null) < 0) return error.CodecOpen;
+            opened_ctx = c_opt;
+            hw_mode = .sw;
+        }
+        errdefer ff.free_context(&opened_ctx);
+        const pkt = ff.packet_alloc() orelse return error.Oom;
+        var fps: f64 = 30.0;
+        if (st.*.avg_frame_rate.den > 0 and st.*.avg_frame_rate.num > 0) {
+            const f = @as(f64, @floatFromInt(st.*.avg_frame_rate.num)) / @as(f64, @floatFromInt(st.*.avg_frame_rate.den));
+            if (f >= 1.0 and f <= 240.0) fps = f;
+        }
+        if (fps_limit > 0) fps = @min(fps, @as(f64, @floatFromInt(fps_limit)));
+        const iv: u64 = @intFromFloat(@as(f64, std.time.ns_per_s) / fps);
+        return .{
+            .ff = ff,
+            .fmt_ctx = fmt_ctx.?,
+            .codec_ctx = opened_ctx.?,
+            .pkt = pkt,
+            .stream_idx = sidx,
+            .hw_mode = hw_mode,
+            .prefer_rgb = prefer_rgb,
+            .allow_dmabuf = allow_dmabuf,
+            .visible_w = if (st.*.codecpar.*.width > 0) @intCast(st.*.codecpar.*.width) else 1920,
+            .visible_h = if (st.*.codecpar.*.height > 0) @intCast(st.*.codecpar.*.height) else 1080,
+            .frame_interval_ns = @max(iv, 4 * std.time.ns_per_ms),
+            .va = va,
+            .shared_vk = shared_vk,
+            .hints = hints,
+            .is_full_range = st.*.codecpar.*.color_range == c.AVCOL_RANGE_JPEG,
+            .matrix_coeffs = @intCast(if (st.*.codecpar.*.color_space >= 0) st.*.codecpar.*.color_space else 1),
+        };
+    }
+    fn deinit(self: *FfmpegVideo) void {
+        if (self.vk_pool) |*p| {
+            p.deinit();
+            self.vk_pool = null;
+        }
+        if (self.sws) |s| self.ff.sws_freeContext(s);
+        var p: ?*c.AVPacket = self.pkt;
+        self.ff.packet_free(&p);
+        var cc: ?*c.AVCodecContext = self.codec_ctx;
+        self.ff.free_context(&cc);
+        var fc: ?*c.AVFormatContext = self.fmt_ctx;
+        self.ff.close_input(&fc);
+    }
+    fn nextFrame(self: *FfmpegVideo, busy_mask: u8) !DecodedFrame {
+        const ff = self.ff;
+        const frame = ff.frame_alloc() orelse return error.Oom;
+        errdefer {
+            var f: ?*c.AVFrame = frame;
+            ff.frame_free(&f);
+        }
+        var loops: u32 = 0;
+        while (loops < 4) {
+            if (ff.receive_frame(self.codec_ctx, frame) == 0) {
+                self.frame_index += 1;
+                const vw: u32 = if (frame.*.width > 0) @intCast(frame.*.width) else self.visible_w;
+                const vh: u32 = if (frame.*.height > 0) @intCast(frame.*.height) else self.visible_h;
+                const tb = self.fmt_ctx.streams[@intCast(self.stream_idx)].*.time_base;
+                const pts_ns: u64 = if (frame.*.best_effort_timestamp != c.AV_NOPTS_VALUE and tb.den > 0 and frame.*.best_effort_timestamp >= 0)
+                    @intCast(@divTrunc(@as(i128, frame.*.best_effort_timestamp) * tb.num * std.time.ns_per_s, tb.den))
+                else
+                    self.frame_index * self.frame_interval_ns;
+                if (self.hw_mode == .vulkan and frame.*.format == c.AV_PIX_FMT_VULKAN) {
+                    if (self.shared_vk) |vk| if (self.allow_dmabuf and frame.*.hw_frames_ctx != null and frame.*.data[0] != null) {
+                        const fc: *c.AVHWFramesContext = @ptrCast(@alignCast(frame.*.hw_frames_ctx.?.*.data));
+                        if (fc.sw_format == c.AV_PIX_FMT_NV12) {
+                            if (self.vk_pool == null) self.vk_pool = vk_video.VkExportPool.init(vk, vw, vh, self.hints) catch null;
+                            if (self.vk_pool) |*pool| {
+                                const fc_hw: *c.AVVulkanFramesContext = @ptrCast(@alignCast(fc.hwctx));
+                                const vkf: *c.AVVkFrame = @ptrCast(@alignCast(frame.*.data[0]));
+                                if (fc_hw.lock_frame) |lf| lf(fc, vkf);
+                                const cw: u32 = if (fc.width > 0) @intCast(fc.width) else vw;
+                                const ch: u32 = if (fc.height > 0) @intCast(fc.height) else vh;
+                                const push = vk_video.makePushParams(vw, vh, cw, ch, self.is_full_range, self.matrix_coeffs);
+                                const conv = pool.convertAvVkFrame(vkf, &push, busy_mask);
+                                if (fc_hw.unlock_frame) |uf| uf(fc, vkf);
+                                if (conv) |info| {
+                                    var f: ?*c.AVFrame = frame;
+                                    ff.frame_free(&f);
+                                    return .{ .vk_slot = .{ .info = info, .pts_ns = pts_ns } };
+                                } else |_| {}
+                            }
+                        }
+                    };
+                    const swf = ff.frame_alloc() orelse return error.Oom;
+                    defer {
+                        var fp: ?*c.AVFrame = swf;
+                        ff.frame_free(&fp);
+                    }
+                    if (ff.hwframe_transfer_data(swf, frame, 0) < 0) return error.ExportFailed;
+                    const shm = try self.frameToShm(swf, vw, vh);
+                    var f: ?*c.AVFrame = frame;
+                    ff.frame_free(&f);
+                    return .{ .shm = .{ .img = shm, .pts_ns = pts_ns } };
+                }
+                if (self.hw_mode == .cuda and frame.*.format == c.AV_PIX_FMT_CUDA) {
+                    const swf = ff.frame_alloc() orelse return error.Oom;
+                    defer {
+                        var fp: ?*c.AVFrame = swf;
+                        ff.frame_free(&fp);
+                    }
+                    if (ff.hwframe_transfer_data(swf, frame, 0) < 0) return error.ExportFailed;
+                    const shm = try self.frameToShm(swf, vw, vh);
+                    var f: ?*c.AVFrame = frame;
+                    ff.frame_free(&f);
+                    return .{ .shm = .{ .img = shm, .pts_ns = pts_ns } };
+                }
+                if (self.hw_mode == .vaapi and frame.*.format == c.AV_PIX_FMT_VAAPI) {
+                    if (self.allow_dmabuf) {
+                        if (self.va.exportFrame(frame, self.prefer_rgb)) |desc| {
+                            return .{ .dmabuf = .{ .desc = desc, .av_frame = frame, .visible_w = vw, .visible_h = vh, .pts_ns = pts_ns } };
+                        } else |_| {}
+                    }
+                    const swf = ff.frame_alloc() orelse return error.Oom;
+                    defer {
+                        var fp: ?*c.AVFrame = swf;
+                        ff.frame_free(&fp);
+                    }
+                    if (ff.hwframe_transfer_data(swf, frame, 0) < 0) return error.ExportFailed;
+                    const shm = try self.frameToShm(swf, vw, vh);
+                    var f: ?*c.AVFrame = frame;
+                    ff.frame_free(&f);
+                    return .{ .shm = .{ .img = shm, .pts_ns = pts_ns } };
+                }
+                const shm = try self.frameToShm(frame, vw, vh);
+                var f: ?*c.AVFrame = frame;
+                ff.frame_free(&f);
+                return .{ .shm = .{ .img = shm, .pts_ns = pts_ns } };
+            }
+            if (ff.read_frame(self.fmt_ctx, self.pkt) < 0) {
+                if (!self.loop_on_eof) return error.EndOfStream;
+                _ = ff.seek_frame(self.fmt_ctx, self.stream_idx, 0, c.AVSEEK_FLAG_BACKWARD);
+                ff.flush_buffers(self.codec_ctx);
+                loops += 1;
+                continue;
+            }
+            defer ff.packet_unref(self.pkt);
+            if (self.pkt.*.stream_index != self.stream_idx) continue;
+            _ = ff.send_packet(self.codec_ctx, self.pkt);
+        }
+        return error.DecodeStalled;
+    }
+    fn frameToShm(self: *FfmpegVideo, frame: *c.AVFrame, w: u32, h: u32) !ShmImage {
+        const stride = w * 4;
+        const size: usize = @as(usize, stride) * h;
+        const shm = try createMemfd(size);
+        defer _ = linux.munmap(shm.mem.ptr, shm.mem.len);
+        self.sws = self.ff.sws_getCachedContext(self.sws, frame.*.width, frame.*.height, frame.*.format, @intCast(w), @intCast(h), c.AV_PIX_FMT_BGR0, c.SWS_FAST_BILINEAR, null, null, null);
+        const sws = self.sws orelse {
+            _ = linux.close(shm.fd);
+            return error.SwsInit;
+        };
+        var dst_data = [4]?[*]u8{ shm.mem.ptr, null, null, null };
+        var dst_lines = [4]c_int{ @intCast(stride), 0, 0, 0 };
+        _ = self.ff.sws_scale(sws, @ptrCast(&frame.*.data), &frame.*.linesize, 0, frame.*.height, @ptrCast(&dst_data), &dst_lines);
+        return .{ .fd = shm.fd, .width = w, .height = h, .stride = stride, .size = size };
+    }
+};
+pub const VideoDecoder = union(enum) {
+    vk_h264: *vk_video.VkH264Decoder,
+    ffmpeg: FfmpegVideo,
+    pub fn open(
+        gpa: std.mem.Allocator,
+        path: []const u8,
+        vk: *vk_video.VkVideoContext,
+        va: *vaapi.VaRuntime,
+        fps_limit: u32,
+        allow_sw: bool,
+        prefer_rgb: bool,
+        allow_vk: bool,
+        allow_dmabuf: bool,
+        pref_dec: []const u8,
+        hints: vk_video.DmabufHints,
+    ) !VideoDecoder {
+        const force_cuda = std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec");
+        if (allow_vk and !force_cuda) {
+            if (vk_video.VkH264Decoder.openWithHints(gpa, path, vk, fps_limit, hints)) |vkd| return .{ .vk_h264 = vkd } else |_| {}
+        }
+        return .{ .ffmpeg = try FfmpegVideo.open(gpa, path, vk, va, fps_limit, allow_sw, prefer_rgb, allow_vk, allow_dmabuf, pref_dec, hints) };
+    }
+    pub fn readbackVkFrame(self: *VideoDecoder) ?[]const u8 {
+        return switch (self.*) {
+            .vk_h264 => |v| v.readbackLastFrame(),
+            .ffmpeg => |*f| if (f.vk_pool) |*p| p.readbackLastFrame() else null,
+        };
+    }
+    pub fn deinit(self: *VideoDecoder) void {
+        switch (self.*) {
+            .vk_h264 => |v| v.deinit(),
+            .ffmpeg => |*f| f.deinit(),
+        }
+    }
+    pub fn frameIntervalNs(self: *const VideoDecoder) u64 {
+        return switch (self.*) {
+            .vk_h264 => |v| v.frame_interval_ns,
+            .ffmpeg => |*f| f.frame_interval_ns,
+        };
+    }
+    pub fn setLoopOnEof(self: *VideoDecoder, v: bool) void {
+        switch (self.*) {
+            .vk_h264 => |vkd| vkd.loop_on_eof = v,
+            .ffmpeg => |*f| f.loop_on_eof = v,
+        }
+    }
+    pub fn decoderLabel(self: *const VideoDecoder) []const u8 {
+        return switch (self.*) {
+            .vk_h264 => |v| if (v.pool.use_staging) "vulkan:h264(dmabuf-copy)" else "vulkan:h264(dmabuf-xrgb)",
+            .ffmpeg => |*f| switch (f.hw_mode) {
+                .vulkan => if (f.shared_vk != null and f.allow_dmabuf) "ffmpeg:vulkan(dmabuf-xrgb)" else "ffmpeg:vulkan(hw-shm)",
+                .cuda => "ffmpeg:cuda(nvdec)",
+                .vaapi => if (f.va.vpp_ready) "vaapi:zero-copy(dmabuf-xrgb)" else "vaapi:zero-copy(dmabuf-nv12)",
+                .sw => "ffmpeg:sw(shm)",
+            },
+        };
+    }
+    pub fn nextFrame(self: *VideoDecoder, busy_mask: u8) !DecodedFrame {
+        return switch (self.*) {
+            .vk_h264 => |v| blk: {
+                const f = try v.nextFrameBusy(busy_mask);
+                break :blk .{ .vk_slot = .{ .info = v.exportInfo(f.slot), .pts_ns = f.pts_ns } };
+            },
+            .ffmpeg => |*f| f.nextFrame(busy_mask),
+        };
+    }
+    pub fn capturePauseSnapshot(self: *VideoDecoder) ?ShmImage {
+        const pool_opt: ?*vk_video.VkExportPool = switch (self.*) {
+            .vk_h264 => |v| if (v.has_pool) &v.pool else null,
+            .ffmpeg => |*f| if (f.vk_pool != null) &f.vk_pool.? else null,
+        };
+        const p = pool_opt orelse return null;
+        const src = p.readbackLastFrame() orelse return null;
+        const stride = p.visible_w * 4;
+        const size: usize = @as(usize, stride) * p.visible_h;
+        if (src.len < size) return null;
+        const rc = linux.memfd_create("liuguang-shm", linux.MFD.CLOEXEC);
+        if (linux.errno(rc) != .SUCCESS) return null;
+        const fd: i32 = @intCast(rc);
+        @import("core").ipc.writeAll(fd, src[0..size]) catch {
+            _ = linux.close(fd);
+            return null;
+        };
+        return .{ .fd = fd, .width = p.visible_w, .height = p.visible_h, .stride = stride, .size = size };
+    }
+};

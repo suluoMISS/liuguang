@@ -1,104 +1,85 @@
 {
   lib,
-  rustPlatform,
+  stdenv,
+  zig,
   pkg-config,
   makeWrapper,
   wayland,
+  wayland-scanner,
+  wayland-protocols,
+  wlr-protocols,
   libdrm,
   libva,
-  libgbm,
-  libGL,
+  vulkan-headers,
+  vulkan-loader,
   ffmpeg,
-  gst_all_1,
   version,
-  withVaapi ? true,
 }:
 
-let
-  gstPlugins = with gst_all_1; [
-    gstreamer
-    gst-plugins-base
-    gst-plugins-good
-    gst-plugins-bad
-    gst-libav
-  ];
-in
-rustPlatform.buildRustPackage {
+stdenv.mkDerivation {
   pname = "liuguang";
   inherit version;
 
   src = lib.cleanSource ./..;
-  cargoLock.lockFile = ../Cargo.lock;
 
   nativeBuildInputs = [
+    zig
     pkg-config
     makeWrapper
+    wayland-scanner
   ];
 
   buildInputs = [
     wayland
+    wayland-protocols
+    wlr-protocols
     libdrm
-    libgbm
-    libGL # libEGL / libGLESv2（khronos-egl dynamic 运行期 dlopen）
-    gst_all_1.gstreamer
-  ]
-  ++ gstPlugins
-  ++ lib.optionals withVaapi [
     libva
+    vulkan-headers
+    vulkan-loader
     ffmpeg
   ];
 
-  cargoBuildFlags = [
-    "-p"
-    "liuguang"
-    "-p"
-    "liuguangctl"
-  ]
-  ++ lib.optionals withVaapi [
-    "--features"
-    "liuguang/vaapi"
-  ];
-  # 上游测试依赖 debug_assert!（should_panic），须与 CI 一致在 debug 构型下运行。
-  checkType = "debug";
-  cargoTestFlags = [
-    "-p"
-    "liuguang-core"
-    "-p"
-    "liuguang-ipc"
-  ];
+  dontConfigure = true;
 
-  postInstall = ''
+  buildPhase = ''
+    runHook preBuild
+    export HOME="$TMPDIR"
+    export ZIG_GLOBAL_CACHE_DIR="$TMPDIR/zig-cache"
+    export LIUGUANG_WAYLAND_PROTOCOLS="${wayland-protocols}/share/wayland-protocols"
+    export LIUGUANG_WLR_PROTOCOLS="${wlr-protocols}/share/wlr-protocols"
+    export RYN_VULKAN_INCLUDE="${vulkan-headers}/include"
+    export LIUGUANG_VULKAN_LOADER_LIB="${vulkan-loader}/lib"
+    export LIUGUANG_LIBVA_LIB="${libva}/lib"
+    zig build -Dgui=false -Doptimize=ReleaseFast --prefix "$out"
+    runHook postBuild
+  '';
+
+  dontInstall = true;
+
+  postFixup = ''
     install -Dm0644 packaging/liuguang.service $out/lib/systemd/system/liuguang.service
     install -Dm0644 packaging/liuguang-user.service $out/lib/systemd/user/liuguang.service
+    install -Dm0644 packaging/liuguang-user.service $out/share/systemd/user/liuguang.service
     install -Dm0644 packaging/liuguang.sysusers $out/lib/sysusers.d/liuguang.conf
     install -Dm0644 packaging/liuguang.tmpfiles $out/lib/tmpfiles.d/liuguang.conf
-    substituteInPlace $out/lib/systemd/system/liuguang.service $out/lib/systemd/user/liuguang.service \
+    substituteInPlace $out/lib/systemd/system/liuguang.service $out/lib/systemd/user/liuguang.service $out/share/systemd/user/liuguang.service \
       --replace-quiet /usr/bin/ $out/bin/ \
       --replace-quiet /usr/share/doc/liuguang/ $out/share/doc/liuguang/
     install -Dm0644 config/example.toml $out/share/liuguang/config.example.toml
     install -Dm0644 README.md $out/share/doc/liuguang/README.md
     install -Dm0644 -t $out/share/doc/liuguang docs/*.md
-  '';
-
-  # GStreamer 插件与 EGL/GBM 都是运行期加载的，并设置 glibc malloc 默认阈值以抑制线程 arena 与未收缩堆导致的 RSS 膨胀。
-  postFixup = ''
     wrapProgram $out/bin/liuguang \
       --set-default MALLOC_ARENA_MAX 2 \
       --set-default MALLOC_MMAP_THRESHOLD_ 131072 \
       --set-default MALLOC_TRIM_THRESHOLD_ 65536 \
-      --prefix GST_PLUGIN_SYSTEM_PATH_1_0 : "${
-        lib.makeSearchPathOutput "lib" "lib/gstreamer-1.0" gstPlugins
-      }" \
-      --prefix LD_LIBRARY_PATH : "${
-        lib.makeLibraryPath [
-          libGL
-          libgbm
-        ]
-      }"
+      --set-default MESA_SHADER_CACHE_DISABLE 1 \
+      --prefix PATH : "${lib.makeBinPath [ ffmpeg ]}" \
+      --prefix LD_LIBRARY_PATH : "${lib.makeLibraryPath [ vulkan-loader libva ffmpeg.lib ]}"
   '';
 
   meta = {
-    description = "High-performance Linux live wallpaper engine (Wayland layer-shell / DRM-KMS)";
+    description = "Zero-copy Wayland live wallpaper daemon (Zig + VA-API DMA-BUF)";
     homepage = "https://github.com/suluoMISS/liuguang";
     license = lib.licenses.mit;
     platforms = lib.platforms.linux;
