@@ -1195,11 +1195,15 @@ pub const VkExportPool = struct {
         defer f.destroyImgView.?(d, uvv, null);
         const info = try self.convertNv12Views(yv, uvv, vkf.img[0], vkf.img[1], 0, vkf.layout[0], vkf.layout[1], null, push, busy_mask, vkf.sem[0], vkf.sem_value[0]);
         if (vkf.sem[0] != null and f.queueSubmit2 != null and self.vk.has_sync2) vkf.sem_value[0] += 1;
+        const sampled_access: @TypeOf(vkf.access[0]) = if (@bitSizeOf(@TypeOf(vkf.access[0])) >= 64)
+            c.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT
+        else
+            c.VK_ACCESS_SHADER_READ_BIT;
         vkf.layout[0] = c.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-        vkf.access[0] = c.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+        vkf.access[0] = sampled_access;
         if (multi_img) {
             vkf.layout[1] = c.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            vkf.access[1] = c.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
+            vkf.access[1] = sampled_access;
         }
         return info;
     }
