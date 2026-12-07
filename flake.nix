@@ -3,14 +3,10 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
-    zui = {
-      url = "path:../zui";
-      flake = false;
-    };
   };
 
   outputs =
-    { self, nixpkgs, zui }:
+    { self, nixpkgs }:
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
@@ -19,10 +15,7 @@
     {
       overlays.default = final: _prev: {
         liuguang = final.callPackage ./nix/liuguang.nix { inherit version; };
-        liuguang-gui = final.callPackage ./nix/liuguang-gui.nix {
-          inherit version;
-          zuiSrc = zui;
-        };
+        liuguang-gui = final.callPackage ./nix/liuguang-gui.nix { inherit version; };
       };
 
       packages = forAllSystems (

@@ -15,7 +15,7 @@
   libpng,
   vulkan-headers,
   vulkan-loader,
-  zuiSrc,
+  zuiSrc ? null,
   version,
 }:
 
@@ -55,7 +55,7 @@ stdenv.mkDerivation {
     export LIUGUANG_WLR_PROTOCOLS="${wlr-protocols}/share/wlr-protocols"
     export RYN_VULKAN_INCLUDE="${vulkan-headers}/include"
     export LIUGUANG_VULKAN_LOADER_LIB="${vulkan-loader}/lib"
-    zig build -Ddaemon=false -Dctl=false -Doptimize=ReleaseSmall -Dzui-dir="${zuiSrc}" --prefix "$out"
+    zig build -Ddaemon=false -Dctl=false -Doptimize=ReleaseSmall ${lib.optionalString (zuiSrc != null) ''-Dzui-dir="${zuiSrc}"''} --prefix "$out"
     runHook postBuild
   '';
 

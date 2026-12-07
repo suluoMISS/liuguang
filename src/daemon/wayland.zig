@@ -8,14 +8,8 @@ const cfg = core.config;
 const vaapi = @import("vaapi.zig");
 const vk_video = @import("vk_video.zig");
 const media = @import("media.zig");
-pub const OutputTransform = struct {
-    fit: cfg.FitMode = .cover,
-    zoom: f64 = 1.0,
-    offset_x: f64 = 0.0,
-    offset_y: f64 = 0.0,
-    rotation: cfg.Rotation = .r0,
-    brightness: f64 = 1.0,
-};
+const policy = @import("policy.zig");
+pub const OutputTransform = cfg.OutputTransform;
 const BufferRelease = struct {
     gpa: std.mem.Allocator,
     av_frame: ?*c.AVFrame = null,
@@ -64,6 +58,26 @@ pub const WlOutput = struct {
     vk_busy: [vk_video.EXPORT_SLOTS]bool = @splat(false),
     vk_w: u32 = 0,
     vk_h: u32 = 0,
+    frame_cb: ?*c.wl_callback = null,
+    frame_armed_ns: u64 = 0,
+    pub fn isFrameThrottled(self: *WlOutput, now_ns: u64) bool {
+        if (self.frame_cb == null) return false;
+        if (now_ns -| self.frame_armed_ns >= 250 * std.time.ns_per_ms) {
+            c.wl_callback_destroy(self.frame_cb.?);
+            self.frame_cb = null;
+            return false;
+        }
+        return true;
+    }
+    pub fn armFrameCallback(self: *WlOutput, now_ns: u64) void {
+        if (self.frame_cb != null) return;
+        const sub_s = self.sub_surface orelse return;
+        self.frame_cb = c.wl_surface_frame(sub_s);
+        if (self.frame_cb) |cb| {
+            _ = c.wl_callback_add_listener(cb, &out_frame_listener, self);
+            self.frame_armed_ns = now_ns;
+        }
+    }
     pub fn busyMask(self: *const WlOutput) u8 {
         var m: u8 = 0;
         for (0..vk_video.EXPORT_SLOTS) |i| if (self.vk_busy[i]) {
@@ -98,10 +112,12 @@ pub const WaylandHost = struct {
     black_pool: ?*c.wl_shm_pool = null,
     black_fd: i32 = -1,
     outputs: std.ArrayList(*WlOutput) = .empty,
+    toplevels: std.ArrayList(*ToplevelTrack) = .empty,
     fullscreen_count: u32 = 0,
     maximized_count: u32 = 0,
     any_dpms_off: bool = false,
     outputs_dirty: bool = false,
+    vsync_enabled: bool = true,
     dmabuf_releases_pending: u32 = 0,
     dmabuf_fb: ?*c.zwp_linux_dmabuf_feedback_v1 = null,
     dmabuf_main_dev: u64 = 0,
@@ -112,8 +128,16 @@ pub const WaylandHost = struct {
     pub fn dmabufHints(self: *const WaylandHost) vk_video.DmabufHints {
         return .{ .main_dev = self.dmabuf_main_dev, .xrgb_mods = self.dmabuf_xrgb_mods[0..self.dmabuf_xrgb_cnt] };
     }
+    fn connectDisplay() ?*c.wl_display {
+        if (c.wl_display_connect(null)) |d| return d;
+        var sbuf: [64]u8 = undefined;
+        if (core.proc.discoverWaylandSocketBuf(&sbuf)) |sock| {
+            return c.wl_display_connect(sock.ptr);
+        }
+        return null;
+    }
     pub fn init(gpa: std.mem.Allocator) !*WaylandHost {
-        const dpy = c.wl_display_connect(null) orelse return error.WaylandConnect;
+        const dpy = connectDisplay() orelse return error.WaylandConnect;
         errdefer c.wl_display_disconnect(dpy);
         const reg = c.wl_display_get_registry(dpy) orelse return error.WaylandRegistry;
         const self = try gpa.create(WaylandHost);
@@ -128,6 +152,11 @@ pub const WaylandHost = struct {
         return self;
     }
     fn destroyOutput(self: *WaylandHost, out: *WlOutput) void {
+        if (out.frame_cb) |cb| {
+            c.wl_callback_destroy(cb);
+            out.frame_cb = null;
+        }
+        for (self.toplevels.items) |tr| tr.removeOutput(out.wl_output);
         self.clearPersistentBuffers(out);
         if (out.prev_alpha) |p| c.wp_alpha_modifier_surface_v1_destroy(p);
         if (out.prev_viewport) |p| c.wp_viewport_destroy(p);
@@ -146,6 +175,11 @@ pub const WaylandHost = struct {
         self.gpa.destroy(out);
     }
     pub fn deinit(self: *WaylandHost) void {
+        for (self.toplevels.items) |tr| {
+            if (tr.handle) |h| c.zwlr_foreign_toplevel_handle_v1_destroy(h);
+            self.gpa.destroy(tr);
+        }
+        self.toplevels.deinit(self.gpa);
         for (self.outputs.items) |out| self.destroyOutput(out);
         self.outputs.deinit(self.gpa);
         if (self.black_buf) |b| c.wl_buffer_destroy(b);
@@ -389,6 +423,22 @@ pub const WaylandHost = struct {
                     src_w *= keep;
                     dst_wf *= keep;
                 }
+            } else if (std.mem.eql(u8, out.transition_effect, "circle")) {
+                // Zero-copy center-iris expansion: grows symmetrically from center over prev_surface.
+                const keep = @max(0.02, t);
+                const cx_s = src_x + src_w * 0.5;
+                const cy_s = src_y + src_h * 0.5;
+                const cx_d = dst_xf + dst_wf * 0.5;
+                const cy_d = dst_yf + dst_hf * 0.5;
+                src_w *= keep;
+                src_h *= keep;
+                src_x = cx_s - src_w * 0.5;
+                src_y = cy_s - src_h * 0.5;
+                dst_wf *= keep;
+                dst_hf *= keep;
+                dst_xf = cx_d - dst_wf * 0.5;
+                dst_yf = cy_d - dst_hf * 0.5;
+                fade_mult = std.math.clamp(t * 1.35, 0.0, 1.0);
             } else {
                 fade_mult = t;
             }
@@ -506,6 +556,7 @@ pub const WaylandHost = struct {
         out.buf_w = info.width;
         out.buf_h = info.height;
         out.vk_busy[info.slot] = true;
+        if (self.vsync_enabled) out.armFrameCallback(core.loop.monoNs());
         c.wl_surface_attach(sub_s, out.vk_bufs[info.slot].?, 0, 0);
         c.wl_surface_damage_buffer(sub_s, 0, 0, @intCast(info.width), @intCast(info.height));
         self.applyGeometry(out);
@@ -538,6 +589,7 @@ pub const WaylandHost = struct {
         out.src_h = img.height;
         out.buf_w = img.width;
         out.buf_h = img.height;
+        if (self.vsync_enabled) out.armFrameCallback(core.loop.monoNs());
         c.wl_surface_attach(sub_s, buf, 0, 0);
         c.wl_surface_damage_buffer(sub_s, 0, 0, @intCast(img.width), @intCast(img.height));
         self.applyGeometry(out);
@@ -599,11 +651,33 @@ pub const WaylandHost = struct {
         out.src_h = visible_h;
         out.buf_w = desc.width;
         out.buf_h = desc.height;
+        if (self.vsync_enabled) out.armFrameCallback(core.loop.monoNs());
         c.wl_surface_attach(sub_s, buf, 0, 0);
         c.wl_surface_damage_buffer(sub_s, 0, 0, @intCast(visible_w), @intCast(visible_h));
         self.applyGeometry(out);
         self.flush();
         return true;
+    }
+    pub fn outputPolicyState(self: *const WaylandHost, wo: *const WlOutput) policy.WlOutState {
+        var fs = false;
+        var mx = false;
+        for (self.toplevels.items) |tr| {
+            if (!tr.fullscreen and !tr.maximized) continue;
+            if (tr.appliesTo(wo.wl_output)) {
+                if (tr.fullscreen) fs = true;
+                if (tr.maximized) mx = true;
+            }
+        }
+        return .{ .fullscreen = fs, .maximized = mx, .dpms_off = !wo.dpms_on };
+    }
+    pub fn firstFullscreenInfo(self: *const WaylandHost) ?struct { app_id: []const u8, title: []const u8 } {
+        for (self.toplevels.items) |tr| {
+            if (tr.fullscreen) return .{
+                .app_id = tr.app_id[0..tr.app_id_len],
+                .title = tr.title[0..tr.title_len],
+            };
+        }
+        return null;
     }
     pub fn findOutput(self: *WaylandHost, name: ?[]const u8) ?*WlOutput {
         if (self.outputs.items.len == 0) return null;
@@ -624,6 +698,12 @@ fn onBufferRelease(data: ?*anyopaque, buf: ?*c.wl_buffer) callconv(.c) void {
 }
 
 const buffer_listener: c.wl_buffer_listener = .{ .release = onBufferRelease };
+fn onOutFrameDone(data: ?*anyopaque, cb: ?*c.wl_callback, _: u32) callconv(.c) void {
+    const out: *WlOutput = @ptrCast(@alignCast(data orelse return));
+    if (cb) |p| c.wl_callback_destroy(p);
+    if (out.frame_cb == cb) out.frame_cb = null;
+}
+const out_frame_listener: c.wl_callback_listener = .{ .done = onOutFrameDone };
 fn onVkBufRelease(data: ?*anyopaque, _: ?*c.wl_buffer) callconv(.c) void {
     const busy: *bool = @ptrCast(@alignCast(data orelse return));
     busy.* = false;
@@ -809,9 +889,58 @@ fn onRegistryRemove(data: ?*anyopaque, _: ?*c.wl_registry, name: u32) callconv(.
     }
 }
 
-const ToplevelTrack = struct { host: *WaylandHost, fullscreen: bool = false, maximized: bool = false };
-fn onTlStr(_: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, _: [*c]const u8) callconv(.c) void {}
-fn onTlOut(_: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, _: ?*c.wl_output) callconv(.c) void {}
+const ToplevelTrack = struct {
+    host: *WaylandHost,
+    handle: ?*c.zwlr_foreign_toplevel_handle_v1 = null,
+    fullscreen: bool = false,
+    maximized: bool = false,
+    outputs: [8]?*c.wl_output = @splat(null),
+    out_cnt: u8 = 0,
+    app_id: [64]u8 = @splat(0),
+    app_id_len: usize = 0,
+    title: [64]u8 = @splat(0),
+    title_len: usize = 0,
+
+    fn addOutput(self: *ToplevelTrack, out: *c.wl_output) void {
+        for (self.outputs[0..self.out_cnt]) |ex| if (ex == out) return;
+        if (self.out_cnt < self.outputs.len) {
+            self.outputs[self.out_cnt] = out;
+            self.out_cnt += 1;
+        }
+    }
+    fn removeOutput(self: *ToplevelTrack, out: *c.wl_output) void {
+        var i: usize = 0;
+        while (i < self.out_cnt) : (i += 1) {
+            if (self.outputs[i] == out) {
+                self.out_cnt -= 1;
+                self.outputs[i] = self.outputs[self.out_cnt];
+                self.outputs[self.out_cnt] = null;
+                return;
+            }
+        }
+    }
+    fn appliesTo(self: *const ToplevelTrack, out: *c.wl_output) bool {
+        if (self.out_cnt == 0) return true;
+        for (self.outputs[0..self.out_cnt]) |ex| if (ex == out) return true;
+        return false;
+    }
+};
+fn onTlTitle(data: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, s: [*c]const u8) callconv(.c) void {
+    const tr: *ToplevelTrack = @ptrCast(@alignCast(data orelse return));
+    tr.title_len = if (s != null) core.pathguard.copyToBuf(&tr.title, std.mem.span(s)) else 0;
+}
+fn onTlAppId(data: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, s: [*c]const u8) callconv(.c) void {
+    const tr: *ToplevelTrack = @ptrCast(@alignCast(data orelse return));
+    tr.app_id_len = if (s != null) core.pathguard.copyToBuf(&tr.app_id, std.mem.span(s)) else 0;
+}
+fn onTlOutEnter(data: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, out: ?*c.wl_output) callconv(.c) void {
+    const tr: *ToplevelTrack = @ptrCast(@alignCast(data orelse return));
+    if (out) |o| tr.addOutput(o);
+}
+fn onTlOutLeave(data: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, out: ?*c.wl_output) callconv(.c) void {
+    const tr: *ToplevelTrack = @ptrCast(@alignCast(data orelse return));
+    if (out) |o| tr.removeOutput(o);
+}
 fn onTlParent(_: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, _: ?*c.zwlr_foreign_toplevel_handle_v1) callconv(.c) void {}
 fn onTlDone(_: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1) callconv(.c) void {}
 fn onTlState(data: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_handle_v1, arr: ?*c.wl_array) callconv(.c) void {
@@ -844,21 +973,31 @@ fn onTlClosed(data: ?*anyopaque, h: ?*c.zwlr_foreign_toplevel_handle_v1) callcon
     const tr: *ToplevelTrack = @ptrCast(@alignCast(data orelse return));
     if (tr.fullscreen and tr.host.fullscreen_count > 0) tr.host.fullscreen_count -= 1;
     if (tr.maximized and tr.host.maximized_count > 0) tr.host.maximized_count -= 1;
+    for (tr.host.toplevels.items, 0..) |it, idx| {
+        if (it == tr) {
+            _ = tr.host.toplevels.swapRemove(idx);
+            break;
+        }
+    }
     if (h) |p| c.zwlr_foreign_toplevel_handle_v1_destroy(p);
     tr.host.gpa.destroy(tr);
 }
-const toplevel_handle_listener: c.zwlr_foreign_toplevel_handle_v1_listener = .{ .title = onTlStr, .app_id = onTlStr, .output_enter = onTlOut, .output_leave = onTlOut, .state = onTlState, .done = onTlDone, .closed = onTlClosed, .parent = onTlParent };
+const toplevel_handle_listener: c.zwlr_foreign_toplevel_handle_v1_listener = .{ .title = onTlTitle, .app_id = onTlAppId, .output_enter = onTlOutEnter, .output_leave = onTlOutLeave, .state = onTlState, .done = onTlDone, .closed = onTlClosed, .parent = onTlParent };
 fn onTlNew(data: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_manager_v1, h: ?*c.zwlr_foreign_toplevel_handle_v1) callconv(.c) void {
     const host: *WaylandHost = @ptrCast(@alignCast(data orelse return));
     const tr = host.gpa.create(ToplevelTrack) catch return;
-    tr.* = .{ .host = host };
+    tr.* = .{ .host = host, .handle = h };
+    host.toplevels.append(host.gpa, tr) catch {
+        host.gpa.destroy(tr);
+        return;
+    };
     if (h) |p| _ = c.zwlr_foreign_toplevel_handle_v1_add_listener(p, &toplevel_handle_listener, tr);
 }
 fn onTlFinished(_: ?*anyopaque, _: ?*c.zwlr_foreign_toplevel_manager_v1) callconv(.c) void {}
 const toplevel_mgr_listener: c.zwlr_foreign_toplevel_manager_v1_listener = .{ .toplevel = onTlNew, .finished = onTlFinished };
 pub const CapsReport = struct { layer_shell: bool = false, viewporter: bool = false, dmabuf: bool = false, interfaces: u32 = 0 };
 pub fn probeCaps() !CapsReport {
-    const dpy = c.wl_display_connect(null) orelse return error.WaylandConnect;
+    const dpy = WaylandHost.connectDisplay() orelse return error.WaylandConnect;
     defer c.wl_display_disconnect(dpy);
     const reg = c.wl_display_get_registry(dpy) orelse return error.WaylandRegistry;
     defer c.wl_registry_destroy(reg);

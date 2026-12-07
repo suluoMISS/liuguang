@@ -35,6 +35,8 @@ pub const Method = enum {
     save_config,
     get_media_options,
     set_media_options,
+    get_settings,
+    set_settings,
     set_static_wallpaper,
     clear_static_wallpaper,
 

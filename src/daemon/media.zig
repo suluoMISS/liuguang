@@ -34,6 +34,8 @@ pub const FfmpegDyn = struct {
     packet_unref: *const fn (*c.AVPacket) callconv(.c) void,
     frame_alloc: *const fn () callconv(.c) ?*c.AVFrame,
     frame_free: *const fn (*?*c.AVFrame) callconv(.c) void,
+    frame_ref: *const fn (*c.AVFrame, *const c.AVFrame) callconv(.c) c_int,
+    frame_unref: *const fn (*c.AVFrame) callconv(.c) void,
     buffer_ref: *const fn (*c.AVBufferRef) callconv(.c) ?*c.AVBufferRef,
     buffer_unref: *const fn (*?*c.AVBufferRef) callconv(.c) void,
     hwdevice_ctx_alloc: *const fn (c.enum_AVHWDeviceType) callconv(.c) ?*c.AVBufferRef,
@@ -49,73 +51,197 @@ pub const FfmpegDyn = struct {
     sws_scale: *const fn (*c.SwsContext, [*c]const [*c]const u8, [*c]const c_int, c_int, c_int, [*c]const [*c]u8, [*c]const c_int) callconv(.c) c_int,
 };
 var g_ff: ?FfmpegDyn = null;
-var g_ff_tried = false;
+// 0 = uninit, 1 = loading, 2 = ready, 3 = failed (thread-safe for async background library scan)
+var g_ff_state = std.atomic.Value(u8).init(0);
 fn openAny(names: []const []const u8) ?std.DynLib {
     for (names) |n| if (std.DynLib.open(n)) |l| return l else |_| {};
     return null;
 }
 pub fn ffmpegLoaded() ?*FfmpegDyn {
-    return if (g_ff != null) &g_ff.? else null;
+    return if (g_ff_state.load(.acquire) == 2) &g_ff.? else null;
 }
 pub fn ensureFfmpeg() ?*FfmpegDyn {
-    if (g_ff != null) return &g_ff.?;
-    if (g_ff_tried) return null;
-    g_ff_tried = true;
-    var lf = openAny(&.{ "libavformat.so.63", "libavformat.so.62", "libavformat.so.61", "libavformat.so" }) orelse return null;
-    var lc = openAny(&.{ "libavcodec.so.63", "libavcodec.so.62", "libavcodec.so.61", "libavcodec.so" }) orelse {
-        lf.close();
+    const st = g_ff_state.load(.acquire);
+    if (st == 2) return &g_ff.?;
+    if (st == 3) return null;
+    if (g_ff_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) != null) {
+        while (g_ff_state.load(.acquire) == 1) std.atomic.spinLoopHint();
+        return if (g_ff_state.load(.acquire) == 2) &g_ff.? else null;
+    }
+    const fmt_compile = std.fmt.comptimePrint("libavformat.so.{d}", .{c.LIBAVFORMAT_VERSION_MAJOR});
+    const cod_compile = std.fmt.comptimePrint("libavcodec.so.{d}", .{c.LIBAVCODEC_VERSION_MAJOR});
+    const utl_compile = std.fmt.comptimePrint("libavutil.so.{d}", .{c.LIBAVUTIL_VERSION_MAJOR});
+    const sws_compile = std.fmt.comptimePrint("libswscale.so.{d}", .{c.LIBSWSCALE_VERSION_MAJOR});
+    var lf = openAny(&.{ fmt_compile, "libavformat.so.63", "libavformat.so.62", "libavformat.so.61", "libavformat.so.60", "libavformat.so.59", "libavformat.so" }) orelse {
+        g_ff_state.store(3, .release);
         return null;
     };
-    var lu = openAny(&.{ "libavutil.so.61", "libavutil.so.60", "libavutil.so.59", "libavutil.so" }) orelse {
+    var lc = openAny(&.{ cod_compile, "libavcodec.so.63", "libavcodec.so.62", "libavcodec.so.61", "libavcodec.so.60", "libavcodec.so.59", "libavcodec.so" }) orelse {
+        lf.close();
+        g_ff_state.store(3, .release);
+        return null;
+    };
+    var lu = openAny(&.{ utl_compile, "libavutil.so.61", "libavutil.so.60", "libavutil.so.59", "libavutil.so.58", "libavutil.so.57", "libavutil.so" }) orelse {
         lc.close();
         lf.close();
+        g_ff_state.store(3, .release);
         return null;
     };
-    var ls = openAny(&.{ "libswscale.so.10", "libswscale.so.9", "libswscale.so.8", "libswscale.so" }) orelse {
+    var ls = openAny(&.{ sws_compile, "libswscale.so.10", "libswscale.so.9", "libswscale.so.8", "libswscale.so.7", "libswscale.so.6", "libswscale.so" }) orelse {
         lu.close();
         lc.close();
         lf.close();
+        g_ff_state.store(3, .release);
         return null;
     };
-    g_ff = .{
+    const loaded: FfmpegDyn = .{
         .lib_fmt = lf,
         .lib_cod = lc,
         .lib_utl = lu,
         .lib_sws = ls,
-        .open_input = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).open_input), "avformat_open_input") orelse return null,
-        .close_input = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).close_input), "avformat_close_input") orelse return null,
-        .find_stream_info = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).find_stream_info), "avformat_find_stream_info") orelse return null,
-        .find_best_stream = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).find_best_stream), "av_find_best_stream") orelse return null,
-        .read_frame = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).read_frame), "av_read_frame") orelse return null,
-        .seek_frame = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).seek_frame), "av_seek_frame") orelse return null,
-        .codec_get_name = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).codec_get_name), "avcodec_get_name") orelse return null,
-        .find_decoder_by_name = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).find_decoder_by_name), "avcodec_find_decoder_by_name") orelse return null,
-        .alloc_context3 = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).alloc_context3), "avcodec_alloc_context3") orelse return null,
-        .free_context = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).free_context), "avcodec_free_context") orelse return null,
-        .params_to_ctx = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).params_to_ctx), "avcodec_parameters_to_context") orelse return null,
-        .codec_open2 = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).codec_open2), "avcodec_open2") orelse return null,
-        .send_packet = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).send_packet), "avcodec_send_packet") orelse return null,
-        .receive_frame = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).receive_frame), "avcodec_receive_frame") orelse return null,
-        .flush_buffers = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).flush_buffers), "avcodec_flush_buffers") orelse return null,
-        .packet_alloc = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).packet_alloc), "av_packet_alloc") orelse return null,
-        .packet_free = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).packet_free), "av_packet_free") orelse return null,
-        .packet_unref = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).packet_unref), "av_packet_unref") orelse return null,
-        .frame_alloc = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).frame_alloc), "av_frame_alloc") orelse return null,
-        .frame_free = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).frame_free), "av_frame_free") orelse return null,
-        .buffer_ref = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).buffer_ref), "av_buffer_ref") orelse return null,
-        .buffer_unref = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).buffer_unref), "av_buffer_unref") orelse return null,
-        .hwdevice_ctx_alloc = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwdevice_ctx_alloc), "av_hwdevice_ctx_alloc") orelse return null,
-        .hwdevice_ctx_init = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwdevice_ctx_init), "av_hwdevice_ctx_init") orelse return null,
-        .hwdevice_ctx_create = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwdevice_ctx_create), "av_hwdevice_ctx_create") orelse return null,
-        .hwframe_transfer_data = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwframe_transfer_data), "av_hwframe_transfer_data") orelse return null,
-        .get_pix_fmt_name = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).get_pix_fmt_name), "av_get_pix_fmt_name") orelse return null,
-        .color_transfer_name = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).color_transfer_name), "av_color_transfer_name") orelse return null,
-        .color_primaries_name = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).color_primaries_name), "av_color_primaries_name") orelse return null,
-        .sws_getContext = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_getContext), "sws_getContext") orelse return null,
-        .sws_getCachedContext = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_getCachedContext), "sws_getCachedContext") orelse return null,
-        .sws_freeContext = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_freeContext), "sws_freeContext") orelse return null,
-        .sws_scale = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_scale), "sws_scale") orelse return null,
+        .open_input = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).open_input), "avformat_open_input") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .close_input = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).close_input), "avformat_close_input") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .find_stream_info = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).find_stream_info), "avformat_find_stream_info") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .find_best_stream = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).find_best_stream), "av_find_best_stream") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .read_frame = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).read_frame), "av_read_frame") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .seek_frame = lf.lookup(@TypeOf(@as(FfmpegDyn, undefined).seek_frame), "av_seek_frame") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .codec_get_name = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).codec_get_name), "avcodec_get_name") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .find_decoder_by_name = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).find_decoder_by_name), "avcodec_find_decoder_by_name") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .alloc_context3 = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).alloc_context3), "avcodec_alloc_context3") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .free_context = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).free_context), "avcodec_free_context") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .params_to_ctx = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).params_to_ctx), "avcodec_parameters_to_context") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .codec_open2 = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).codec_open2), "avcodec_open2") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .send_packet = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).send_packet), "avcodec_send_packet") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .receive_frame = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).receive_frame), "avcodec_receive_frame") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .flush_buffers = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).flush_buffers), "avcodec_flush_buffers") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .packet_alloc = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).packet_alloc), "av_packet_alloc") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .packet_free = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).packet_free), "av_packet_free") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .packet_unref = lc.lookup(@TypeOf(@as(FfmpegDyn, undefined).packet_unref), "av_packet_unref") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .frame_alloc = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).frame_alloc), "av_frame_alloc") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .frame_free = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).frame_free), "av_frame_free") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .frame_ref = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).frame_ref), "av_frame_ref") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .frame_unref = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).frame_unref), "av_frame_unref") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .buffer_ref = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).buffer_ref), "av_buffer_ref") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .buffer_unref = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).buffer_unref), "av_buffer_unref") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .hwdevice_ctx_alloc = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwdevice_ctx_alloc), "av_hwdevice_ctx_alloc") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .hwdevice_ctx_init = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwdevice_ctx_init), "av_hwdevice_ctx_init") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .hwdevice_ctx_create = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwdevice_ctx_create), "av_hwdevice_ctx_create") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .hwframe_transfer_data = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).hwframe_transfer_data), "av_hwframe_transfer_data") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .get_pix_fmt_name = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).get_pix_fmt_name), "av_get_pix_fmt_name") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .color_transfer_name = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).color_transfer_name), "av_color_transfer_name") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .color_primaries_name = lu.lookup(@TypeOf(@as(FfmpegDyn, undefined).color_primaries_name), "av_color_primaries_name") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .sws_getContext = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_getContext), "sws_getContext") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .sws_getCachedContext = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_getCachedContext), "sws_getCachedContext") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .sws_freeContext = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_freeContext), "sws_freeContext") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
+        .sws_scale = ls.lookup(@TypeOf(@as(FfmpegDyn, undefined).sws_scale), "sws_scale") orelse {
+            g_ff_state.store(3, .release);
+            return null;
+        },
     };
+    g_ff = loaded;
+    g_ff_state.store(2, .release);
     return &g_ff.?;
 }
 pub fn freeAvFrame(frame: *c.AVFrame) void {
@@ -383,6 +509,7 @@ const FfmpegVideo = struct {
     hints: vk_video.DmabufHints = .{},
     is_full_range: bool = false,
     matrix_coeffs: u16 = 1,
+    last_frame: ?*c.AVFrame = null,
     fn open(
         _: std.mem.Allocator,
         path: []const u8,
@@ -412,7 +539,9 @@ const FfmpegVideo = struct {
         const cid = st.*.codecpar.*.codec_id;
         const hw_dec: ?*const c.AVCodec = if (cid == c.AV_CODEC_ID_AV1) (ff.find_decoder_by_name("av1") orelse base_dec) else base_dec;
         const want_hw = !std.ascii.eqlIgnoreCase(pref_dec, "software");
-        const order: [3]HwMode = if (std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec"))
+        const order: [3]HwMode = if (std.ascii.eqlIgnoreCase(pref_dec, "vaapi"))
+            .{ .vaapi, .vulkan, .cuda }
+        else if (std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec"))
             .{ .cuda, .vulkan, .vaapi }
         else
             .{ .vulkan, .cuda, .vaapi };
@@ -513,6 +642,9 @@ const FfmpegVideo = struct {
         };
     }
     fn deinit(self: *FfmpegVideo) void {
+        if (self.last_frame != null) {
+            self.ff.frame_free(&self.last_frame);
+        }
         if (self.vk_pool) |*p| {
             p.deinit();
             self.vk_pool = null;
@@ -536,6 +668,12 @@ const FfmpegVideo = struct {
         while (loops < 4) {
             if (ff.receive_frame(self.codec_ctx, frame) == 0) {
                 self.frame_index += 1;
+                // Zero-copy refcount retain of last decoded AVFrame for pause-unload freeze-frame snapshot.
+                if (self.last_frame == null) self.last_frame = ff.frame_alloc();
+                if (self.last_frame) |lf| {
+                    ff.frame_unref(lf);
+                    _ = ff.frame_ref(lf, frame);
+                }
                 const vw: u32 = if (frame.*.width > 0) @intCast(frame.*.width) else self.visible_w;
                 const vh: u32 = if (frame.*.height > 0) @intCast(frame.*.height) else self.visible_h;
                 const tb = self.fmt_ctx.streams[@intCast(self.stream_idx)].*.time_base;
@@ -656,6 +794,12 @@ pub const VideoDecoder = union(enum) {
         hints: vk_video.DmabufHints,
     ) !VideoDecoder {
         const force_cuda = std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec");
+        const prefer_vaapi = std.ascii.eqlIgnoreCase(pref_dec, "vaapi");
+        if (prefer_vaapi and va.ensureReady()) {
+            if (FfmpegVideo.open(gpa, path, vk, va, fps_limit, false, prefer_rgb, false, allow_dmabuf, pref_dec, hints)) |ffv| {
+                return .{ .ffmpeg = ffv };
+            } else |_| {}
+        }
         if (allow_vk and !force_cuda) {
             if (vk_video.VkH264Decoder.openWithHints(gpa, path, vk, fps_limit, hints)) |vkd| return .{ .vk_h264 = vkd } else |_| {}
         }
@@ -710,18 +854,39 @@ pub const VideoDecoder = union(enum) {
             .vk_h264 => |v| if (v.has_pool) &v.pool else null,
             .ffmpeg => |*f| if (f.vk_pool != null) &f.vk_pool.? else null,
         };
-        const p = pool_opt orelse return null;
-        const src = p.readbackLastFrame() orelse return null;
-        const stride = p.visible_w * 4;
-        const size: usize = @as(usize, stride) * p.visible_h;
-        if (src.len < size) return null;
-        const rc = linux.memfd_create("liuguang-shm", linux.MFD.CLOEXEC);
-        if (linux.errno(rc) != .SUCCESS) return null;
-        const fd: i32 = @intCast(rc);
-        @import("core").ipc.writeAll(fd, src[0..size]) catch {
-            _ = linux.close(fd);
-            return null;
-        };
-        return .{ .fd = fd, .width = p.visible_w, .height = p.visible_h, .stride = stride, .size = size };
+        if (pool_opt) |p| {
+            const src = p.readbackLastFrame() orelse return null;
+            const stride = p.visible_w * 4;
+            const size: usize = @as(usize, stride) * p.visible_h;
+            if (src.len < size) return null;
+            const rc = linux.memfd_create("liuguang-shm", linux.MFD.CLOEXEC);
+            if (linux.errno(rc) != .SUCCESS) return null;
+            const fd: i32 = @intCast(rc);
+            @import("core").ipc.writeAll(fd, src[0..size]) catch {
+                _ = linux.close(fd);
+                return null;
+            };
+            return .{ .fd = fd, .width = p.visible_w, .height = p.visible_h, .stride = stride, .size = size };
+        }
+        // Fallback for VA-API / CUDA / Vulkan-non-pool / FFmpeg SW using refcounted last_frame (0 per-frame copy).
+        if (self.* == .ffmpeg) {
+            const f = &self.ffmpeg;
+            const lf = f.last_frame orelse return null;
+            const vw: u32 = if (lf.*.width > 0) @intCast(lf.*.width) else f.visible_w;
+            const vh: u32 = if (lf.*.height > 0) @intCast(lf.*.height) else f.visible_h;
+            if (vw == 0 or vh == 0) return null;
+            const is_hw = lf.*.format == c.AV_PIX_FMT_VAAPI or lf.*.format == c.AV_PIX_FMT_CUDA or lf.*.format == c.AV_PIX_FMT_VULKAN;
+            if (is_hw) {
+                const swf = f.ff.frame_alloc() orelse return null;
+                defer {
+                    var fp: ?*c.AVFrame = swf;
+                    f.ff.frame_free(&fp);
+                }
+                if (f.ff.hwframe_transfer_data(swf, lf, 0) < 0) return null;
+                return f.frameToShm(swf, vw, vh) catch null;
+            }
+            return f.frameToShm(lf, vw, vh) catch null;
+        }
+        return null;
     }
 };

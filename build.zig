@@ -64,10 +64,64 @@ fn addPkgConfig(b: *Build, c_step: ?*Build.Step.TranslateC, mod: ?*Build.Module,
     }
 }
 
+fn tryPkgQuery(b: *Build, flag: []const u8, pkgs: []const []const u8) ?[]const u8 {
+    var argv: std.ArrayList([]const u8) = .empty;
+    argv.append(b.allocator, "pkg-config") catch @panic("oom");
+    argv.append(b.allocator, flag) catch @panic("oom");
+    for (pkgs) |p| argv.append(b.allocator, p) catch @panic("oom");
+    var code: u8 = 0;
+    const out = b.runAllowFail(argv.items, &code, .ignore) catch return null;
+    return if (code == 0) out else null;
+}
+
+fn fileExists(path: []const u8) bool {
+    var zbuf: [4096]u8 = undefined;
+    const z = std.fmt.bufPrintSentinel(&zbuf, "{s}", .{path}, 0) catch return false;
+    var st: std.os.linux.Statx = undefined;
+    return std.os.linux.errno(std.os.linux.statx(std.os.linux.AT.FDCWD, z.ptr, 0, .{ .TYPE = true }, &st)) == .SUCCESS;
+}
+
+fn addVulkanInclude(b: *Build, tc: *Build.Step.TranslateC) void {
+    if (b.graph.environ_map.get("RYN_VULKAN_INCLUDE")) |inc| if (inc.len > 0) {
+        tc.addIncludePath(.{ .cwd_relative = inc });
+    };
+    if (b.graph.environ_map.get("LIUGUANG_VULKAN_INCLUDE")) |inc| if (inc.len > 0) {
+        tc.addIncludePath(.{ .cwd_relative = inc });
+    };
+    if (tryPkgQuery(b, "--cflags-only-I", &.{"vulkan"})) |flags| {
+        var it = std.mem.tokenizeAny(u8, flags, " \t\r\n");
+        while (it.next()) |flag| if (std.mem.startsWith(u8, flag, "-I")) {
+            tc.addIncludePath(.{ .cwd_relative = flag[2..] });
+        };
+    }
+}
+
+fn resolveProtocolXml(b: *Build, p: Protocol) Build.LazyPath {
+    const is_wp = std.mem.eql(u8, p.env, wp_env);
+    const pkg_name = if (is_wp) "wayland-protocols" else "wlr-protocols";
+    const sys_dir = if (is_wp) "/usr/share/wayland-protocols" else "/usr/share/wlr-protocols";
+    const bundled_sub = if (is_wp) "protocols/wayland" else "protocols/wlr";
+
+    if (b.graph.environ_map.get(p.env)) |root| if (root.len > 0) {
+        const full = b.pathJoin(&.{ root, p.rel });
+        if (fileExists(full)) return .{ .cwd_relative = full };
+    };
+    if (tryPkgQuery(b, "--variable=pkgdatadir", &.{pkg_name})) |raw| {
+        const root = std.mem.trim(u8, raw, " \t\r\n");
+        if (root.len > 0) {
+            const full = b.pathJoin(&.{ root, p.rel });
+            if (fileExists(full)) return .{ .cwd_relative = full };
+        }
+    }
+    const sys_full = b.pathJoin(&.{ sys_dir, p.rel });
+    if (fileExists(sys_full)) return .{ .cwd_relative = sys_full };
+
+    const bundled = b.pathJoin(&.{ bundled_sub, p.rel });
+    return b.path(bundled);
+}
+
 fn scanProtocol(b: *Build, p: Protocol, kind: []const u8, suffix: []const u8) Build.LazyPath {
-    const root = b.graph.environ_map.get(p.env) orelse
-        @panic("set LIUGUANG_WAYLAND_PROTOCOLS and LIUGUANG_WLR_PROTOCOLS (use ./dev.sh)");
-    const xml: Build.LazyPath = .{ .cwd_relative = b.pathJoin(&.{ root, p.rel }) };
+    const xml = resolveProtocolXml(b, p);
     const run = b.addSystemCommand(&.{ "wayland-scanner", kind });
     run.addFileArg(xml);
     return run.addOutputFileArg(b.fmt("{s}{s}", .{ p.name, suffix }));
@@ -78,26 +132,31 @@ fn buildZuiModule(
     target: Build.ResolvedTarget,
     optimize: std.builtin.Optimize,
 ) *Build.Module {
-    const zui_dir = b.option([]const u8, "zui-dir", "Read-only path to zui repository") orelse
-        b.graph.environ_map.get("LIUGUANG_ZUI_DIR") orelse "../zui";
-    const root_path = b.pathJoin(&.{ zui_dir, "src/root.zig" });
-    const vk_hdr = b.pathJoin(&.{ zui_dir, "src/gpu/vulkan.h" });
+    const zui_override = b.option([]const u8, "zui-dir", "Read-only path to zui repository") orelse
+        b.graph.environ_map.get("LIUGUANG_ZUI_DIR");
+    const use_override = zui_override != null and zui_override.?.len > 0;
+    const root_src: Build.LazyPath = if (use_override)
+        .{ .cwd_relative = b.pathJoin(&.{ zui_override.?, "src/root.zig" }) }
+    else
+        b.path("deps/zui/src/root.zig");
+    const vk_hdr: Build.LazyPath = if (use_override)
+        .{ .cwd_relative = b.pathJoin(&.{ zui_override.?, "src/gpu/vulkan.h" }) }
+    else
+        b.path("deps/zui/src/gpu/vulkan.h");
 
     const zui_mod = b.createModule(.{
-        .root_source_file = .{ .cwd_relative = root_path },
+        .root_source_file = root_src,
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
     const vk_c = b.addTranslateC(.{
-        .root_source_file = .{ .cwd_relative = vk_hdr },
+        .root_source_file = vk_hdr,
         .target = target,
         .optimize = optimize,
         .link_libc = true,
     });
-    if (b.graph.environ_map.get("RYN_VULKAN_INCLUDE")) |inc| {
-        vk_c.addIncludePath(.{ .cwd_relative = inc });
-    }
+    addVulkanInclude(b, vk_c);
     zui_mod.addImport("vulkan", vk_c.createModule());
     addPkgConfig(b, null, zui_mod, &.{"freetype2"});
     return zui_mod;
@@ -117,9 +176,7 @@ fn makeProtoTranslate(
         .optimize = optimize,
         .link_libc = true,
     });
-    if (b.graph.environ_map.get("RYN_VULKAN_INCLUDE")) |inc| {
-        tc.addIncludePath(.{ .cwd_relative = inc });
-    }
+    addVulkanInclude(b, tc);
     addPkgConfig(b, tc, null, pkgs);
     const sources = b.allocator.alloc(Build.LazyPath, protos.len) catch @panic("oom");
     for (protos, 0..) |p, i| {

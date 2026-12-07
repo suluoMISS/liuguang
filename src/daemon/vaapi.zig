@@ -26,6 +26,14 @@ const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 const VPP_SLOTS: usize = 2;
 const VaRect = extern struct { x: i16 = 0, y: i16 = 0, width: u16 = 0, height: u16 = 0 };
 const VaSurfaceAttrib = extern struct { type: c_int = 1, flags: u32 = 2, value_type: c_int = 1, _pad: u32 = 0, value_i: c_long = VA_FOURCC_BGRX };
+const VaColorProperties = extern struct {
+    chroma_sample_location: u8 = 0,
+    color_range: u8 = 0,
+    colour_primaries: u8 = 0,
+    transfer_characteristics: u8 = 0,
+    matrix_coefficients: u8 = 0,
+    reserved: [3]u8 = @splat(0),
+};
 const VaProcPipelineParam = extern struct {
     surface: c_uint = 0,
     _pad0: u32 = 0,
@@ -35,10 +43,40 @@ const VaProcPipelineParam = extern struct {
     output_region: ?*const VaRect = null,
     output_background_color: u32 = 0xff00_0000,
     output_color_standard: c_int = 8,
-    _rest: [184]u8 = @splat(0),
+    pipeline_flags: u32 = 0,
+    filter_flags: u32 = 0,
+    filters: ?[*]c_uint = null,
+    num_filters: u32 = 0,
+    _pad2: u32 = 0,
+    forward_references: ?[*]c_uint = null,
+    num_forward_references: u32 = 0,
+    _pad3: u32 = 0,
+    backward_references: ?[*]c_uint = null,
+    num_backward_references: u32 = 0,
+    rotation_state: u32 = 0,
+    blend_state: ?*const anyopaque = null,
+    mirror_state: u32 = 0,
+    _pad4: u32 = 0,
+    additional_outputs: ?[*]c_uint = null,
+    num_additional_outputs: u32 = 0,
+    input_surface_flag: u32 = 0,
+    output_surface_flag: u32 = 0,
+    input_color_properties: VaColorProperties = .{},
+    output_color_properties: VaColorProperties = .{},
+    processing_mode: c_int = 0,
+    output_hdr_metadata: ?*const anyopaque = null,
+    va_reserved: [16]u32 = @splat(0),
 };
 comptime {
-    if (@sizeOf(VaSurfaceAttrib) != 24 or @sizeOf(VaProcPipelineParam) != 224) @compileError("libva ABI mismatch");
+    if (@sizeOf(*anyopaque) == 8) {
+        if (@sizeOf(VaSurfaceAttrib) != 24 or
+            @sizeOf(VaProcPipelineParam) != 224 or
+            @offsetOf(VaProcPipelineParam, "input_color_properties") != 132 or
+            @offsetOf(VaProcPipelineParam, "output_color_properties") != 140)
+        {
+            @compileError("libva LP64 ABI mismatch");
+        }
+    }
 }
 pub const VaProfile = enum(c_int) { h264_main = 6, h264_high = 7, vp9_0 = 19, vp9_2 = 21, hevc_main = 17, hevc_main10 = 18, av1_0 = 32 };
 pub const VaDrmObject = extern struct { fd: c_int = -1, size: u32 = 0, drm_format_modifier: u64 = 0 };
@@ -260,9 +298,15 @@ pub const VaRuntime = struct {
             self.vpp_idx = (self.vpp_idx + 1) % @as(u8, VPP_SLOTS);
             const rect: VaRect = .{ .width = @intCast(fw), .height = @intCast(fh) };
             const cs: c_int = if (frame.colorspace == c.AVCOL_SPC_BT2020_NCL or frame.colorspace == c.AVCOL_SPC_BT2020_CL) 12 else if (frame.colorspace == c.AVCOL_SPC_BT470BG or frame.colorspace == c.AVCOL_SPC_SMPTE170M) 1 else 2;
-            var param: VaProcPipelineParam = .{ .surface = surf_id, .surface_region = &rect, .surface_color_standard = cs, .output_region = &rect, .output_color_standard = 8 };
-            param._rest[93] = if (frame.color_range == c.AVCOL_RANGE_JPEG) 2 else 1;
-            param._rest[101] = 2;
+            var param: VaProcPipelineParam = .{
+                .surface = surf_id,
+                .surface_region = &rect,
+                .surface_color_standard = cs,
+                .output_region = &rect,
+                .output_color_standard = 8,
+                .input_color_properties = .{ .color_range = if (frame.color_range == c.AVCOL_RANGE_JPEG) 2 else 1 },
+                .output_color_properties = .{ .color_range = 2 },
+            };
             var buf_id: c_uint = 0;
             if (self.fn_begin_pic.?(dpy, self.vpp_ctx, dst) != VA_STATUS_SUCCESS) return error.VppFailed;
             if (self.fn_create_buf.?(dpy, self.vpp_ctx, 41, @sizeOf(VaProcPipelineParam), 1, &param, &buf_id) != VA_STATUS_SUCCESS) {

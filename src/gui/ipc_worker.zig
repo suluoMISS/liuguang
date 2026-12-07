@@ -1,14 +1,17 @@
 // Copyright (c) 2026 Liuguang contributors
 // SPDX-License-Identifier: MIT
 const std = @import("std");
+const linux = std.os.linux;
 const core = @import("core");
 const proto = core.protocol;
 const ipc = core.ipc;
 const loop = core.loop;
+const proc = core.proc;
 const icons = @import("icons.zig");
 const theme = @import("theme.zig");
 const state_mod = @import("state.zig");
 extern "c" fn malloc_trim(pad: usize) c_int;
+extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 pub const ReqKind = enum {
     refresh_all,
     poll_live,
@@ -29,6 +32,7 @@ pub const ReqKind = enum {
     save_playlist,
     delete_playlist,
     set_media_options,
+    apply_settings,
     service_cmd,
     query_service,
     pick_folder,
@@ -64,6 +68,7 @@ pub const WorkerReply = union(enum) {
     sources_json: []u8,
     playlists_json: []u8,
     metrics_json: []u8,
+    settings_json: []u8,
     thumb: DecodedThumb,
     service_state: struct { active: bool, enabled: bool },
     picked_dir: []u8,
@@ -77,6 +82,7 @@ pub const IpcWorker = struct {
     gpa: std.mem.Allocator,
     io: std.Io,
     socket_path: []const u8,
+    config_path: []const u8,
     wake_fd: i32,
     lang: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(core.locale.Lang.en)),
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -86,7 +92,7 @@ pub const IpcWorker = struct {
     thumb_q: std.ArrayList(WorkReq) = .empty,
     replies: std.ArrayList(WorkerReply) = .empty,
     thread: ?std.Thread = null,
-    pub fn spawn(gpa: std.mem.Allocator, io: std.Io, socket_path: []const u8, lang: core.locale.Lang) !*IpcWorker {
+    pub fn spawn(gpa: std.mem.Allocator, io: std.Io, socket_path: []const u8, config_path: []const u8, lang: core.locale.Lang) !*IpcWorker {
         const w = try gpa.create(IpcWorker);
         errdefer gpa.destroy(w);
         const efd = try loop.eventCreate();
@@ -94,6 +100,7 @@ pub const IpcWorker = struct {
             .gpa = gpa,
             .io = io,
             .socket_path = socket_path,
+            .config_path = config_path,
             .wake_fd = efd,
             .lang = std.atomic.Value(u8).init(@backingInt(lang)),
         };
@@ -127,7 +134,7 @@ pub const IpcWorker = struct {
     }
     pub fn freeReply(self: *IpcWorker, rep: WorkerReply) void {
         switch (rep) {
-            .status_json, .media_json, .sources_json, .playlists_json, .metrics_json, .picked_dir => |s| self.gpa.free(s),
+            .status_json, .media_json, .sources_json, .playlists_json, .metrics_json, .settings_json, .picked_dir => |s| self.gpa.free(s),
             .thumb => |t| {
                 self.gpa.free(t.key);
                 self.gpa.free(t.rgba);
@@ -221,37 +228,42 @@ pub const IpcWorker = struct {
     fn process(self: *IpcWorker, req: WorkReq) void {
         switch (req.kind) {
             .open_dir => {
-                if (req.arg1) |dir| spawnDetached(&.{ "xdg-open", dir });
+                if (req.arg1) |dir| _ = proc.spawnDetached(&.{ "xdg-open", dir });
                 return;
             },
             .pick_folder => {
                 const title_arg = core.locale.pick(self.currentLang(), "--title=选择媒体目录", "--title=Select Media Folder");
-                if (runCapture(self.gpa, &.{ "zenity", "--file-selection", "--directory", title_arg }) orelse
-                    runCapture(self.gpa, &.{ "kdialog", "--getexistingdirectory" })) |dir|
+                if (proc.runCapture(self.gpa, &.{ "zenity", "--file-selection", "--directory", title_arg }) orelse
+                    proc.runCapture(self.gpa, &.{ "kdialog", "--getexistingdirectory" })) |dir|
                 {
                     if (dir.len > 0) self.pushReply(.{ .picked_dir = dir }) else self.gpa.free(dir);
                 } else self.pushToast(.no_folder_picker);
                 return;
             },
             .query_service => {
-                const act = runExit0(&.{ "systemctl", "--user", "is-active", "--quiet", "liuguang.service" });
-                const ena = runExit0(&.{ "systemctl", "--user", "is-enabled", "--quiet", "liuguang.service" });
-                self.pushReply(.{ .service_state = .{ .active = act, .enabled = ena } });
+                const st = self.queryServiceState();
+                self.pushReply(.{ .service_state = .{ .active = st.active, .enabled = st.enabled } });
                 return;
             },
             .service_cmd => {
                 const act = if (req.static_arg.len > 0) req.static_arg else (req.arg1 orelse return);
-                if (std.mem.eql(u8, act, "start")) _ = runExit0(&.{ "systemctl", "--user", "start", "liuguang.service" }) else if (std.mem.eql(u8, act, "restart")) _ = runExit0(&.{ "systemctl", "--user", "restart", "liuguang.service" }) else if (std.mem.eql(u8, act, "stop")) _ = runExit0(&.{ "systemctl", "--user", "stop", "liuguang.service" }) else if (std.mem.eql(u8, act, "enable")) _ = runExit0(&.{ "systemctl", "--user", "enable", "--now", "liuguang.service" }) else if (std.mem.eql(u8, act, "disable")) _ = runExit0(&.{ "systemctl", "--user", "disable", "liuguang.service" }) else if (std.mem.eql(u8, act, "setup")) _ = runExit0(&.{ "systemctl", "--user", "daemon-reload" });
+                self.runServiceCmd(act);
                 self.pushToast(.svc_done);
-                const is_act = runExit0(&.{ "systemctl", "--user", "is-active", "--quiet", "liuguang.service" });
-                const is_ena = runExit0(&.{ "systemctl", "--user", "is-enabled", "--quiet", "liuguang.service" });
-                self.pushReply(.{ .service_state = .{ .active = is_act, .enabled = is_ena } });
+                const st = self.queryServiceState();
+                self.pushReply(.{ .service_state = .{ .active = st.active, .enabled = st.enabled } });
                 return;
             },
             else => {},
         }
         var client = ipc.Client.connect(self.socket_path, 4000) catch {
-            if (req.kind == .refresh_all or req.kind == .poll_live) self.pushReply(.daemon_offline);
+            if (req.kind == .apply_settings) {
+                if (req.arg1) |sjson| {
+                    self.saveSettingsOffline(sjson);
+                    self.pushToast(.settings_saved);
+                }
+            } else if (req.kind == .refresh_all or req.kind == .poll_live) {
+                self.pushReply(.daemon_offline);
+            }
             return;
         };
         defer client.close();
@@ -262,10 +274,11 @@ pub const IpcWorker = struct {
             },
             .refresh_all => {
                 if (client.requestRaw(self.gpa, .status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
-                if (client.requestRaw(self.gpa, .list_media, "{\"page\":0,\"page_size\":500}")) |m| self.pushReply(.{ .media_json = m }) else |_| {}
+                self.fetchMedia(&client);
                 if (client.requestRaw(self.gpa, .list_sources, "{}")) |s| self.pushReply(.{ .sources_json = s }) else |_| {}
                 if (client.requestRaw(self.gpa, .list_playlists, "{}")) |p| self.pushReply(.{ .playlists_json = p }) else |_| {}
                 if (client.requestRaw(self.gpa, .get_metrics, "{}")) |m| self.pushReply(.{ .metrics_json = m }) else |_| {}
+                self.fetchSettings(&client);
             },
             .apply_wallpaper => {
                 const path = req.arg1 orelse return;
@@ -323,7 +336,7 @@ pub const IpcWorker = struct {
             .rescan => {
                 const r = client.requestRaw(self.gpa, .rescan_library, "{}") catch return;
                 self.gpa.free(r);
-                if (client.requestRaw(self.gpa, .list_media, "{\"page\":0,\"page_size\":500}")) |m| self.pushReply(.{ .media_json = m }) else |_| {}
+                self.fetchMedia(&client);
                 self.pushToast(.rescan_done);
             },
             .reload => {
@@ -331,6 +344,7 @@ pub const IpcWorker = struct {
                 self.gpa.free(r);
                 if (client.requestRaw(self.gpa, .status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
                 if (client.requestRaw(self.gpa, .list_sources, "{}")) |s| self.pushReply(.{ .sources_json = s }) else |_| {}
+                self.fetchSettings(&client);
                 self.pushToast(.reload_done);
             },
             .save_config => {
@@ -358,7 +372,7 @@ pub const IpcWorker = struct {
                 const p = self.json1("path", req.arg1 orelse return) orelse return;
                 defer self.gpa.free(p);
                 self.reqDrop(&client, .delete_media, p);
-                if (client.requestRaw(self.gpa, .list_media, "{\"page\":0,\"page_size\":500}")) |m| self.pushReply(.{ .media_json = m }) else |_| {}
+                self.fetchMedia(&client);
                 if (client.requestRaw(self.gpa, .status, "{}")) |s| self.pushReply(.{ .status_json = s }) else |_| {}
                 self.pushToast(.media_removed);
             },
@@ -402,6 +416,22 @@ pub const IpcWorker = struct {
                 self.pushToast(.playlist_deleted);
             },
             .set_media_options => self.reqDrop(&client, .set_media_options, req.arg1 orelse return),
+            .apply_settings => {
+                const sjson = req.arg1 orelse return;
+                if (client.requestRaw(self.gpa, .set_settings, sjson)) |resp| {
+                    if (std.mem.indexOf(u8, resp, "\"ok\":true") != null) {
+                        self.pushReply(.{ .settings_json = resp });
+                        self.pushToast(.settings_saved);
+                        return;
+                    }
+                    self.gpa.free(resp);
+                } else |_| {}
+                // Fallback for older daemons (e.g. Rust v0.3.7) without set_settings RPC.
+                self.saveSettingsOffline(sjson);
+                if (req.arg2) |mjson| self.reqDrop(&client, .set_media_options, mjson);
+                self.reqDrop(&client, .reload, "{}");
+                self.pushToast(.settings_saved);
+            },
             .thumb => {
                 const id = req.arg1 orelse return;
                 var pb: std.Io.Writer.Allocating = .init(self.gpa);
@@ -443,9 +473,87 @@ pub const IpcWorker = struct {
     fn reqDrop(self: *IpcWorker, client: *ipc.Client, m: proto.Method, params: []const u8) void {
         if (client.requestRaw(self.gpa, m, params)) |r| self.gpa.free(r) else |_| {}
     }
+    fn fetchMedia(self: *IpcWorker, client: *ipc.Client) void {
+        if (client.fetchMergedMediaJson(self.gpa, 500)) |m| self.pushReply(.{ .media_json = m }) else |_| {}
+    }
+    fn fetchSettings(self: *IpcWorker, client: *ipc.Client) void {
+        if (client.requestRaw(self.gpa, .get_settings, "{}")) |s| {
+            if (std.mem.indexOf(u8, s, "\"ok\":true") != null) {
+                self.pushReply(.{ .settings_json = s });
+                return;
+            }
+            self.gpa.free(s);
+        } else |_| {}
+        if (client.requestRaw(self.gpa, .get_media_options, "{}")) |mo| {
+            if (std.mem.indexOf(u8, mo, "\"ok\":true") != null) {
+                self.pushReply(.{ .settings_json = mo });
+            } else self.gpa.free(mo);
+        } else |_| {}
+    }
+    fn saveSettingsOffline(self: *IpcWorker, settings_json: []const u8) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.gpa, settings_json, .{}) catch return;
+        defer parsed.deinit();
+        if (parsed.value != .object) return;
+        var conf = core.config.Config.loadFile(self.gpa, self.config_path) catch return;
+        defer conf.deinit(self.gpa);
+        state_mod.applySettingsObj(self.gpa, &conf, parsed.value.object);
+        conf.saveAtomic(self.gpa, self.config_path) catch {};
+    }
+    fn queryServiceState(self: *const IpcWorker) struct { active: bool, enabled: bool } {
+        if (proc.hasSystemdUserSession()) {
+            return .{
+                .active = proc.runExit0(&.{ "systemctl", "--user", "is-active", "--quiet", "liuguang.service" }),
+                .enabled = proc.runExit0(&.{ "systemctl", "--user", "is-enabled", "--quiet", "liuguang.service" }),
+            };
+        }
+        const active = if (ipc.Client.connect(self.socket_path, 400)) |cl_in| blk: {
+            var cl = cl_in;
+            cl.close();
+            break :blk true;
+        } else |_| false;
+        return .{ .active = active, .enabled = isDaemonAutostartEnabled() };
+    }
+    fn stopDaemonDirect(self: *const IpcWorker) void {
+        var cl = ipc.Client.connect(self.socket_path, 400) catch return;
+        const pid_opt = ipc.peerPid(cl.fd);
+        cl.close();
+        if (pid_opt) |pid| {
+            if (pid > 1) {
+                _ = linux.kill(pid, linux.SIG.TERM);
+                var ts: linux.timespec = .{ .sec = 0, .nsec = 150 * std.time.ns_per_ms };
+                _ = linux.nanosleep(&ts, null);
+            }
+        }
+    }
+    fn startDaemonDirect(self: *const IpcWorker) void {
+        var bbuf: [512]u8 = undefined;
+        const bin: []const u8 = proc.siblingBinBuf(&bbuf, "liuguang") orelse "liuguang";
+        _ = proc.spawnDetached(&.{ bin, "--socket", self.socket_path, "--config", self.config_path });
+        var ts: linux.timespec = .{ .sec = 0, .nsec = 150 * std.time.ns_per_ms };
+        _ = linux.nanosleep(&ts, null);
+    }
+    fn runServiceCmd(self: *const IpcWorker, act: []const u8) void {
+        if (proc.hasSystemdUserSession()) {
+            if (std.mem.eql(u8, act, "start")) _ = proc.runExit0(&.{ "systemctl", "--user", "start", "liuguang.service" }) else if (std.mem.eql(u8, act, "restart")) _ = proc.runExit0(&.{ "systemctl", "--user", "restart", "liuguang.service" }) else if (std.mem.eql(u8, act, "stop")) _ = proc.runExit0(&.{ "systemctl", "--user", "stop", "liuguang.service" }) else if (std.mem.eql(u8, act, "enable")) _ = proc.runExit0(&.{ "systemctl", "--user", "enable", "--now", "liuguang.service" }) else if (std.mem.eql(u8, act, "disable")) _ = proc.runExit0(&.{ "systemctl", "--user", "disable", "liuguang.service" }) else if (std.mem.eql(u8, act, "setup")) _ = proc.runExit0(&.{ "systemctl", "--user", "daemon-reload" });
+            return;
+        }
+        if (std.mem.eql(u8, act, "start")) {
+            self.startDaemonDirect();
+        } else if (std.mem.eql(u8, act, "stop")) {
+            self.stopDaemonDirect();
+        } else if (std.mem.eql(u8, act, "restart")) {
+            self.stopDaemonDirect();
+            self.startDaemonDirect();
+        } else if (std.mem.eql(u8, act, "enable")) {
+            setDaemonAutostart(self.gpa, true);
+            if (!self.queryServiceState().active) self.startDaemonDirect();
+        } else if (std.mem.eql(u8, act, "disable")) {
+            setDaemonAutostart(self.gpa, false);
+        }
+    }
     fn fetchSourcesAndMedia(self: *IpcWorker, client: *ipc.Client) void {
         if (client.requestRaw(self.gpa, .list_sources, "{}")) |s| self.pushReply(.{ .sources_json = s }) else |_| {}
-        if (client.requestRaw(self.gpa, .list_media, "{\"page\":0,\"page_size\":500}")) |m| self.pushReply(.{ .media_json = m }) else |_| {}
+        self.fetchMedia(client);
     }
     fn json1(self: *IpcWorker, k: []const u8, v: []const u8) ?[]u8 {
         var pb: std.Io.Writer.Allocating = .init(self.gpa);
@@ -469,86 +577,34 @@ pub const IpcWorker = struct {
         self.pushReply(.{ .toast = kind });
     }
 };
-fn execFromPath(argv: []const ?[*:0]const u8) noreturn {
-    const linux = std.os.linux;
-    const envp = [_:null]?[*:0]const u8{ "PATH=/run/current-system/sw/bin:/usr/bin:/bin", null };
-    const prog = std.mem.span(argv[0].?);
-    var pbuf: [256]u8 = undefined;
-    for ([_][]const u8{ "/run/current-system/sw/bin", "/usr/bin", "/bin" }) |d| {
-        const full = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}", .{ d, prog }, 0) catch continue;
-        _ = linux.execve(full.ptr, @ptrCast(argv.ptr), &envp);
+
+fn daemonAutostartPathBuf(buf: *[4096]u8) ?[:0]const u8 {
+    if (getenv("XDG_CONFIG_HOME")) |xc| {
+        const x = std.mem.span(xc);
+        if (x.len > 0) return core.pathguard.fmtZ(buf, "{s}/autostart/liuguang-daemon.desktop", .{std.mem.trimEnd(u8, x, "/")}) catch null;
     }
-    linux.exit_group(127);
+    const hc = getenv("HOME") orelse return null;
+    const h = std.mem.span(hc);
+    if (h.len == 0) return null;
+    return core.pathguard.fmtZ(buf, "{s}/.config/autostart/liuguang-daemon.desktop", .{std.mem.trimEnd(u8, h, "/")}) catch null;
 }
-fn fillArgv(zbufs: *[8][1024]u8, argv: *[9:null]?[*:0]const u8, args: []const []const u8) bool {
-    const n = @min(args.len, 8);
-    for (0..n) |i| {
-        const z = core.pathguard.toZ(&zbufs[i], args[i]) catch return false;
-        argv[i] = z.ptr;
-    }
-    return true;
+
+fn isDaemonAutostartEnabled() bool {
+    var pbuf: [4096]u8 = undefined;
+    const p = daemonAutostartPathBuf(&pbuf) orelse return false;
+    var fbuf: [4096]u8 = undefined;
+    const bytes = core.pathguard.readFileBuf(&fbuf, p) catch return false;
+    return std.mem.indexOf(u8, bytes, "Hidden=true") == null and std.mem.indexOf(u8, bytes, "X-GNOME-Autostart-enabled=false") == null;
 }
-fn spawnDetached(args: []const []const u8) void {
-    const linux = std.os.linux;
-    var zbufs: [8][1024]u8 = undefined;
-    var argv: [9:null]?[*:0]const u8 = @splat(null);
-    if (!fillArgv(&zbufs, &argv, args)) return;
-    if (linux.fork() == 0) {
-        _ = linux.setsid();
-        execFromPath(&argv);
-    }
-}
-fn runExit0(args: []const []const u8) bool {
-    const linux = std.os.linux;
-    var zbufs: [8][1024]u8 = undefined;
-    var argv: [9:null]?[*:0]const u8 = @splat(null);
-    if (!fillArgv(&zbufs, &argv, args)) return false;
-    const pid = linux.fork();
-    if (linux.errno(pid) != .SUCCESS) return false;
-    if (pid == 0) {
-        const dn = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
-        if (linux.errno(dn) == .SUCCESS) {
-            _ = linux.dup2(@intCast(dn), 1);
-            _ = linux.dup2(@intCast(dn), 2);
-            _ = linux.close(@intCast(dn));
-        }
-        execFromPath(&argv);
-    }
-    var st: i32 = 0;
-    _ = linux.waitpid(@intCast(pid), &st, 0);
-    const ust: u32 = @bitCast(st);
-    return linux.W.IFEXITED(ust) and linux.W.EXITSTATUS(ust) == 0;
-}
-fn runCapture(gpa: std.mem.Allocator, args: []const []const u8) ?[]u8 {
-    const linux = std.os.linux;
-    var fds: [2]i32 = undefined;
-    if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true })) != .SUCCESS) return null;
-    var zbufs: [8][1024]u8 = undefined;
-    var argv: [9:null]?[*:0]const u8 = @splat(null);
-    if (!fillArgv(&zbufs, &argv, args)) {
-        _ = linux.close(fds[0]);
-        _ = linux.close(fds[1]);
-        return null;
-    }
-    const pid = linux.fork();
-    if (linux.errno(pid) != .SUCCESS) {
-        _ = linux.close(fds[0]);
-        _ = linux.close(fds[1]);
-        return null;
-    }
-    if (pid == 0) {
-        _ = linux.close(fds[0]);
-        _ = linux.dup2(fds[1], 1);
-        _ = linux.close(fds[1]);
-        execFromPath(&argv);
-    }
-    _ = linux.close(fds[1]);
-    var buf: [512]u8 = undefined;
-    const rn = linux.read(fds[0], &buf, buf.len);
-    _ = linux.close(fds[0]);
-    var st: i32 = 0;
-    _ = linux.waitpid(@intCast(pid), &st, 0);
-    const ust: u32 = @bitCast(st);
-    if (!linux.W.IFEXITED(ust) or linux.W.EXITSTATUS(ust) != 0 or linux.errno(rn) != .SUCCESS or rn == 0) return null;
-    return core.pathguard.fmtInto(gpa, "{s}", .{std.mem.trim(u8, buf[0..rn], " \t\r\n")}) catch null;
+
+fn setDaemonAutostart(gpa: std.mem.Allocator, on: bool) void {
+    var pbuf: [4096]u8 = undefined;
+    const p = daemonAutostartPathBuf(&pbuf) orelse return;
+    if (on) {
+        var bbuf: [512]u8 = undefined;
+        const bin: []const u8 = proc.siblingBinBuf(&bbuf, "liuguang") orelse "liuguang";
+        var cbuf: [1024]u8 = undefined;
+        const content = std.fmt.bufPrint(&cbuf, "[Desktop Entry]\nType=Application\nName=Liuguang Daemon\nExec={s}\nX-GNOME-Autostart-enabled=true\n", .{bin}) catch return;
+        core.pathguard.writeFileAtomic(gpa, p, content) catch {};
+    } else _ = linux.unlink(p.ptr);
 }

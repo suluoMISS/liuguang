@@ -656,7 +656,7 @@ pub const TuiApp = struct {
                 if (co.get("video")) |vv| if (vv == .object) {
                     ok = jU64(vv.object, "present_ok");
                     pres = jU64(vv.object, "presented");
-                    fps = jF64(vv.object, "fps");
+                    fps = core.json_util.videoFps(vv.object);
                     if (fps > self.fps or self.outputs.items.len == 0) self.fps = fps;
                 };
                 self.commit_ok = ok;
@@ -686,13 +686,11 @@ pub const TuiApp = struct {
         const fps = jF64(rv, "fps");
         if (fps > 0) self.fps = fps;
         self.cpu_pct = jF64(rv, "cpu_percent");
-        const rss_b = jU64(rv, "rss_bytes");
-        const pss_b = jU64(rv, "pss_bytes");
-        self.mem_mib = @as(f64, @floatFromInt(if (pss_b > 0) pss_b else rss_b)) / (1024.0 * 1024.0);
+        self.mem_mib = @as(f64, @floatFromInt(core.json_util.metricsMemBytes(rv))) / (1024.0 * 1024.0);
         const th = jU64(rv, "threads");
         if (th > 0) self.threads = @intCast(@min(th, 999));
-        self.thumb_mib = @as(f64, @floatFromInt(jU64(rv, "thumb_cache_bytes"))) / (1024.0 * 1024.0);
-        self.trans_mib = @as(f64, @floatFromInt(jU64(rv, "transcode_cache_bytes"))) / (1024.0 * 1024.0);
+        self.thumb_mib = @as(f64, @floatFromInt(core.json_util.metricsCacheBytes(rv, "thumb_disk_bytes", "thumb_cache_bytes"))) / (1024.0 * 1024.0);
+        self.trans_mib = @as(f64, @floatFromInt(core.json_util.metricsCacheBytes(rv, "transcode_disk_bytes", "transcode_cache_bytes"))) / (1024.0 * 1024.0);
         const sample: u16 = @intFromFloat(std.math.clamp(self.cpu_pct * 10.0, 0.0, 1000.0));
         self.cpu_hist[(self.cpu_hist_head + self.cpu_hist_len) % self.cpu_hist.len] = sample;
         if (self.cpu_hist_len < self.cpu_hist.len) {
@@ -703,9 +701,13 @@ pub const TuiApp = struct {
         self.needs_render = true;
     }
     fn refreshMedia(self: *TuiApp) void {
+        if (self.client == null) return;
         var next_arena = std.heap.ArenaAllocator.init(self.gpa);
         const aa = next_arena.allocator();
-        const raw = self.rpcIn(aa, .list_media, "{\"page\":0,\"page_size\":500}") orelse {
+        const raw = self.client.?.fetchMergedMediaJson(aa, 500) catch {
+            self.online = false;
+            if (self.client) |*cl| cl.close();
+            self.client = null;
             next_arena.deinit();
             return;
         };
@@ -807,7 +809,7 @@ pub const TuiApp = struct {
                     .id = jStr(o, "id", jStr(o, "path", "")),
                     .path = jStr(o, "path", ""),
                     .kind = jStr(o, "kind", "all"),
-                    .exists = if (o.get("exists")) |ev| (ev == .bool and ev.bool) else true,
+                    .exists = if (o.get("available") orelse o.get("exists")) |ev| (ev == .bool and ev.bool) else true,
                     .recursive = jBool(o, "recursive"),
                 };
                 self.sources.append(self.gpa, si) catch {};
@@ -1528,11 +1530,10 @@ pub const TuiApp = struct {
         }
         if (y < inner.y + inner.h) {
             var px = inner.x + cv.putStr(inner.x, y, 12, self.t(" 效果   ", " Effect   "), S_MUTED);
-            for (EFFECTS[0..4], 0..) |ef, ei| {
+            for (EFFECTS, 0..) |ef, ei| {
                 px += cv.putStr(px, y, inner.x + inner.w -| px, std.fmt.bufPrint(&b, " {s} ", .{ef}) catch "", if (ei == self.effect_idx) S_TAB_ACT else S_MUTED);
                 if (px < inner.x + inner.w) px += cv.put(px, y, ' ', S_TEXT);
             }
-            if (self.effect_idx >= 4) px += cv.putStr(px, y, inner.x + inner.w -| px, std.fmt.bufPrint(&b, " {s} (Disabled) ", .{EFFECTS[self.effect_idx]}) catch "", S_WARN_B);
             _ = cv.putStr(px, y, inner.x + inner.w -| px, " ([ ])", S_MUTED);
             y += 1;
         }
@@ -1587,14 +1588,16 @@ pub const TuiApp = struct {
         const inner = cv.drawBox(r, self.t("设置详情", "Settings Info"), "", self.focus == .detail, false);
         if (inner.w == 0 or inner.h == 0) return;
         var y = inner.y;
-        _ = cv.putStr(inner.x, y, inner.w, self.t(" 转场可选效果（未实现项明确标 Disabled）", " Transition effects (unimplemented marked Disabled)"), S_MUTED);
+        _ = cv.putStr(inner.x, y, inner.w, self.t(" 转场可选效果（按 A 立即应用）", " Transition effects (press A to apply)"), S_MUTED);
         y += 1;
+        const eff_desc_zh = [_][]const u8{ "淡入淡出", "滑动切入", "线性擦除", "中心扩散", "随机抽选", "关闭转场" };
+        const eff_desc_en = [_][]const u8{ "Cross-fade", "Slide in", "Linear wipe", "Center iris", "Random pick", "Disable" };
         for (EFFECTS, 0..) |ef, ei| {
             if (y >= inner.y + inner.h) break;
             var b: [96]u8 = undefined;
-            const avail = ei < 4;
-            const line = std.fmt.bufPrint(&b, "{s}{s}  {s}", .{ if (ei == self.effect_idx) "▸ " else "  ", ef, if (avail) self.t("可用", "Available") else self.t("Disabled（回退为 fade）", "Disabled (falls back to fade)") }) catch "";
-            _ = cv.putStr(inner.x, y, inner.w, line, if (avail) S_OK else S_MUTED);
+            const desc = if (self.lang == .zh) eff_desc_zh[ei] else eff_desc_en[ei];
+            const line = std.fmt.bufPrint(&b, "{s}{s}  {s}", .{ if (ei == self.effect_idx) "▸ " else "  ", ef, desc }) catch "";
+            _ = cv.putStr(inner.x, y, inner.w, line, if (ei == self.effect_idx) S_OK else S_TEXT);
             y += 1;
         }
         y += 1;
@@ -1981,15 +1984,11 @@ pub const TuiApp = struct {
             .settings => {
                 if (key == .char) switch (key.char) {
                     'A' => {
-                        if (self.effect_idx >= 4) {
-                            self.setToast(.warn, self.t("该转场效果尚未实现（Disabled）", "Transition effect not implemented (Disabled)"));
-                            return;
-                        }
                         var b: [160]u8 = undefined;
                         const p = std.fmt.bufPrint(&b, "{{\"effect\":\"{s}\",\"duration_ms\":{d},\"easing\":\"{s}\"}}", .{ EFFECTS[self.effect_idx], self.duration_ms, EASINGS[self.easing_idx] }) catch return;
                         if (self.rpc(.transition, p)) |r| {
                             self.gpa.free(r);
-                            self.setToast(.info, self.t("已试用转场效果", "Transition preview triggered"));
+                            self.setToast(.info, self.t("已应用转场效果", "Transition applied"));
                         }
                         return;
                     },
@@ -2700,31 +2699,11 @@ fn containsIgnoreCase(hay: []const u8, needle: []const u8) bool {
     for (0..hay.len - needle.len + 1) |i| if (std.ascii.eqlIgnoreCase(hay[i .. i + needle.len], needle)) return true;
     return false;
 }
-fn getResultObj(v: std.json.Value) ?std.json.ObjectMap {
-    if (v != .object) return null;
-    const r = v.object.get("result") orelse return null;
-    return if (r == .object) r.object else null;
-}
-fn jStr(o: std.json.ObjectMap, k: []const u8, fb: []const u8) []const u8 {
-    const v = o.get(k) orelse return fb;
-    return if (v == .string) v.string else fb;
-}
-fn jBool(o: std.json.ObjectMap, k: []const u8) bool {
-    const v = o.get(k) orelse return false;
-    return if (v == .bool) v.bool else false;
-}
-fn jU64(o: std.json.ObjectMap, k: []const u8) u64 {
-    const v = o.get(k) orelse return 0;
-    return if (v == .integer and v.integer > 0) @intCast(v.integer) else 0;
-}
-fn jF64(o: std.json.ObjectMap, k: []const u8) f64 {
-    const v = o.get(k) orelse return 0.0;
-    return switch (v) {
-        .float => v.float,
-        .integer => @floatFromInt(v.integer),
-        else => 0.0,
-    };
-}
+const getResultObj = core.json_util.getResultObj;
+const jStr = core.json_util.getStr;
+const jBool = core.json_util.getBool;
+const jU64 = core.json_util.getU64;
+const jF64 = core.json_util.getF64;
 
 fn writeFd(fd: i32, data: []const u8) void {
     var off: usize = 0;

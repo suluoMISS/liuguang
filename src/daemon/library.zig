@@ -28,6 +28,124 @@ pub const MediaEntry = struct {
     probe: media.ProbeInfo = .{},
     compat: []const u8 = "playable",
 };
+pub const PrevCacheEntry = struct {
+    path: []const u8,
+    mtime: i64,
+    size: u64,
+    probe: media.ProbeInfo,
+    compat: []const u8,
+};
+
+pub const ScanSpec = struct {
+    arena: std.heap.ArenaAllocator,
+    sources: std.ArrayList(cfg.SourceEntry) = .empty,
+    removed_sources: std.ArrayList([]const u8) = .empty,
+    hidden_media: std.ArrayList([]const u8) = .empty,
+    allowed_extensions: std.ArrayList([]const u8) = .empty,
+    prev_entries: std.ArrayList(PrevCacheEntry) = .empty,
+    max_file_bytes: u64 = 0,
+    va_caps: vaapi.VaCaps = .{},
+    next_scan_id: u64 = 1,
+
+    pub fn build(
+        gpa: std.mem.Allocator,
+        config: *const cfg.Config,
+        va_caps: vaapi.VaCaps,
+        removed_sources: []const []const u8,
+        hidden_media: []const []const u8,
+        prev_lib: *const Library,
+    ) !ScanSpec {
+        var spec: ScanSpec = .{
+            .arena = .init(gpa),
+            .max_file_bytes = config.max_file_bytes,
+            .va_caps = va_caps,
+            .next_scan_id = prev_lib.scan_id + 1,
+        };
+        errdefer spec.deinit(gpa);
+        const aa = spec.arena.allocator();
+        var merged = try config.mergedSources(gpa);
+        defer merged.deinit(gpa);
+        for (merged.items()) |s| {
+            try spec.sources.append(gpa, .{
+                .id = try pg.fmtInto(aa, "{s}", .{s.id}),
+                .path = try pg.fmtInto(aa, "{s}", .{s.path}),
+                .kind = try pg.fmtInto(aa, "{s}", .{s.kind}),
+                .recursive = s.recursive,
+            });
+        }
+        for (removed_sources) |rm| try spec.removed_sources.append(gpa, try pg.fmtInto(aa, "{s}", .{rm}));
+        for (hidden_media) |hm| try spec.hidden_media.append(gpa, try pg.fmtInto(aa, "{s}", .{hm}));
+        for (config.allowed_extensions.items) |ae| try spec.allowed_extensions.append(gpa, try pg.fmtInto(aa, "{s}", .{ae}));
+        for (prev_lib.items.items) |it| {
+            try spec.prev_entries.append(gpa, .{
+                .path = try pg.fmtInto(aa, "{s}", .{it.path}),
+                .mtime = it.modified_unix,
+                .size = it.size_bytes,
+                .probe = it.probe,
+                .compat = it.compat,
+            });
+        }
+        return spec;
+    }
+
+    pub fn deinit(self: *ScanSpec, gpa: std.mem.Allocator) void {
+        self.sources.deinit(gpa);
+        self.removed_sources.deinit(gpa);
+        self.hidden_media.deinit(gpa);
+        self.allowed_extensions.deinit(gpa);
+        self.prev_entries.deinit(gpa);
+        self.arena.deinit();
+    }
+};
+
+pub fn buildScannedLibrary(gpa: std.mem.Allocator, spec: *const ScanSpec) !Library {
+    var lib: Library = .{ .arena = .init(gpa) };
+    errdefer lib.deinit(gpa);
+    const PrevVal = struct { mtime: i64, size: u64, probe: media.ProbeInfo, compat: []const u8 };
+    var prev = std.StringHashMap(PrevVal).init(gpa);
+    defer prev.deinit();
+    for (spec.prev_entries.items) |pe| {
+        prev.put(pe.path, .{ .mtime = pe.mtime, .size = pe.size, .probe = pe.probe, .compat = pe.compat }) catch {};
+    }
+    var seen_paths = std.StringHashMap(void).init(gpa);
+    defer seen_paths.deinit();
+    const arena = lib.ensureArena(gpa);
+    for (spec.sources.items) |src| {
+        var masked = false;
+        for (spec.removed_sources.items) |rm| {
+            if (std.mem.eql(u8, rm, src.path) or std.mem.eql(u8, rm, src.id)) {
+                masked = true;
+                break;
+            }
+        }
+        if (masked) continue;
+        const stable_src = try pg.fmtInto(arena, "{s}", .{src.path});
+        try lib.scanDirCore(
+            gpa,
+            arena,
+            stable_src,
+            src.path,
+            src.kind,
+            src.recursive,
+            spec.max_file_bytes,
+            spec.allowed_extensions.items,
+            spec.hidden_media.items,
+            spec.va_caps,
+            &seen_paths,
+            &prev,
+            0,
+        );
+    }
+    std.mem.sort(MediaEntry, lib.items.items, {}, struct {
+        fn lessThan(_: void, a: MediaEntry, b: MediaEntry) bool {
+            return std.ascii.lessThanIgnoreCase(a.name, b.name);
+        }
+    }.lessThan);
+    lib.scan_id = spec.next_scan_id;
+    lib.generated_unix_ms = core.loop.unixMs();
+    return lib;
+}
+
 pub const Library = struct {
     arena: ?std.heap.ArenaAllocator = null,
     items: std.ArrayList(MediaEntry) = .empty,
@@ -47,48 +165,30 @@ pub const Library = struct {
         if (self.arena == null) self.arena = .init(gpa);
         return self.arena.?.allocator();
     }
-    pub fn scanAll(self: *Library, gpa: std.mem.Allocator, config: *const cfg.Config, va: *const vaapi.VaRuntime) !void {
-        return self.scanAllFiltered(gpa, config, va, &.{});
+    pub fn scanAll(self: *Library, gpa: std.mem.Allocator, config: *const cfg.Config, va_caps: vaapi.VaCaps) !void {
+        return self.scanAllFiltered(gpa, config, va_caps, &.{}, &.{});
     }
     pub fn scanAllFiltered(
         self: *Library,
         gpa: std.mem.Allocator,
         config: *const cfg.Config,
-        va: *const vaapi.VaRuntime,
+        va_caps: vaapi.VaCaps,
         removed_sources: []const []const u8,
+        hidden_media: []const []const u8,
     ) !void {
-        const PrevVal = struct { mtime: i64, size: u64, probe: media.ProbeInfo, compat: []const u8 };
-        var old_arena = self.arena;
-        defer if (old_arena) |*a| a.deinit();
-        self.arena = .init(gpa);
-        var prev = std.StringHashMap(PrevVal).init(gpa);
-        defer prev.deinit();
-        for (self.items.items) |it| {
-            prev.put(it.path, .{ .mtime = it.modified_unix, .size = it.size_bytes, .probe = it.probe, .compat = it.compat }) catch {};
+        var spec = try ScanSpec.build(gpa, config, va_caps, removed_sources, hidden_media, self);
+        defer spec.deinit(gpa);
+        const next_lib = try buildScannedLibrary(gpa, &spec);
+        self.deinit(gpa);
+        self.* = next_lib;
+    }
+    pub fn removeBySource(self: *Library, sid: []const u8) void {
+        var i: usize = 0;
+        while (i < self.items.items.len) {
+            if (std.mem.eql(u8, self.items.items[i].source_id, sid)) {
+                _ = self.items.orderedRemove(i);
+            } else i += 1;
         }
-        self.items.clearRetainingCapacity();
-        var sources = try config.mergedSources(gpa);
-        defer sources.deinit(gpa);
-        var seen_paths = std.StringHashMap(void).init(gpa);
-        defer seen_paths.deinit();
-        const arena = self.ensureArena(gpa);
-        for (sources.items()) |src| {
-            var masked = false;
-            for (removed_sources) |rm| {
-                if (std.mem.eql(u8, rm, src.path) or std.mem.eql(u8, rm, src.id)) {
-                    masked = true;
-                    break;
-                }
-            }
-            if (masked) continue;
-            const stable_src = try pg.fmtInto(arena, "{s}", .{src.path});
-            try self.scanDir(gpa, arena, stable_src, src.path, src.kind, src.recursive, config, va, &seen_paths, &prev, 0);
-        }
-        std.mem.sort(MediaEntry, self.items.items, {}, struct {
-            fn lessThan(_: void, a: MediaEntry, b: MediaEntry) bool {
-                return std.ascii.lessThanIgnoreCase(a.name, b.name);
-            }
-        }.lessThan);
         self.scan_id += 1;
         self.generated_unix_ms = core.loop.unixMs();
     }
@@ -96,12 +196,13 @@ pub const Library = struct {
         self: *Library,
         gpa: std.mem.Allocator,
         config: *const cfg.Config,
-        va: *const vaapi.VaRuntime,
+        va_caps: vaapi.VaCaps,
         source_id: []const u8,
         full: bool,
+        hidden_media: []const []const u8,
     ) !bool {
         if (full or source_id.len == 0) {
-            try self.scanAll(gpa, config, va);
+            try self.scanAllFiltered(gpa, config, va_caps, &.{}, hidden_media);
             return true;
         }
         var sources = try config.mergedSources(gpa);
@@ -119,7 +220,7 @@ pub const Library = struct {
             defer seen.deinit();
             for (self.items.items) |it| try seen.put(it.id, {});
             const stable_src = try pg.fmtInto(arena, "{s}", .{src.path});
-            try self.scanDir(gpa, arena, stable_src, src.path, src.kind, src.recursive, config, va, &seen, null, 0);
+            try self.scanDirCore(gpa, arena, stable_src, src.path, src.kind, src.recursive, config.max_file_bytes, config.allowed_extensions.items, hidden_media, va_caps, &seen, null, 0);
             self.scan_id += 1;
             self.generated_unix_ms = core.loop.unixMs();
             return true;
@@ -141,7 +242,7 @@ pub const Library = struct {
         }
         return null;
     }
-    fn scanDir(
+    fn scanDirCore(
         self: *Library,
         gpa: std.mem.Allocator,
         arena: std.mem.Allocator,
@@ -149,8 +250,10 @@ pub const Library = struct {
         dir_path: []const u8,
         source_kind: []const u8,
         recursive: bool,
-        config: *const cfg.Config,
-        va: *const vaapi.VaRuntime,
+        max_file_bytes: u64,
+        allowed_extensions: []const []const u8,
+        hidden_media: []const []const u8,
+        va_caps: vaapi.VaCaps,
         seen: *std.StringHashMap(void),
         prev: anytype,
         depth: u8,
@@ -172,17 +275,17 @@ pub const Library = struct {
             if (linux.errno(linux.statx(linux.AT.FDCWD, full_z.ptr, 0, .{ .TYPE = true, .SIZE = true, .MTIME = true }, &st)) != .SUCCESS) continue;
             const mode_type = st.mode & linux.S.IFMT;
             if (mode_type == linux.S.IFDIR) {
-                if (recursive) try self.scanDir(gpa, arena, source_id, full_path, source_kind, recursive, config, va, seen, prev, depth + 1);
+                if (recursive) try self.scanDirCore(gpa, arena, source_id, full_path, source_kind, recursive, max_file_bytes, allowed_extensions, hidden_media, va_caps, seen, prev, depth + 1);
                 continue;
             }
             if (mode_type != linux.S.IFREG) continue;
             const sz: u64 = st.size;
-            if (config.max_file_bytes > 0 and sz > config.max_file_bytes) continue;
+            if (max_file_bytes > 0 and sz > max_file_bytes) continue;
             const kind = pg.classifyPath(full_path) orelse continue;
-            if (config.allowed_extensions.items.len > 0) {
+            if (allowed_extensions.len > 0) {
                 const ext = std.mem.trimStart(u8, std.fs.path.extension(full_path), ".");
                 var allowed = false;
-                for (config.allowed_extensions.items) |ae| {
+                for (allowed_extensions) |ae| {
                     if (std.ascii.eqlIgnoreCase(std.mem.trimStart(u8, ae, "."), ext)) {
                         allowed = true;
                         break;
@@ -195,6 +298,14 @@ pub const Library = struct {
             var cbuf: [4096]u8 = undefined;
             const canon_tmp = pg.canonicalizeBuf(&cbuf, full_path) catch continue;
             if (seen.contains(canon_tmp)) continue;
+            var is_hidden = false;
+            for (hidden_media) |hm| {
+                if (std.mem.eql(u8, hm, canon_tmp)) {
+                    is_hidden = true;
+                    break;
+                }
+            }
+            if (is_hidden) continue;
             var pinfo: media.ProbeInfo = .{};
             var compat: []const u8 = "playable";
             var cached = false;
@@ -209,7 +320,7 @@ pub const Library = struct {
             }
             if (!cached) {
                 pinfo = media.probeFile(gpa, canon_tmp) catch media.ProbeInfo{};
-                compat = classifyCompat(kind, pinfo, va);
+                compat = classifyCompat(kind, pinfo, va_caps);
             }
             const stored_path = try pg.fmtInto(arena, "{s}", .{canon_tmp});
             try seen.put(stored_path, {});
@@ -227,12 +338,31 @@ pub const Library = struct {
         }
     }
 };
-fn classifyCompat(kind: pg.MediaKind, p: media.ProbeInfo, va: *const vaapi.VaRuntime) []const u8 {
+pub fn classifyCompat(kind: pg.MediaKind, p: media.ProbeInfo, va_caps: vaapi.VaCaps) []const u8 {
     if (kind == .image) return "playable";
     if (p.width == 0 or p.height == 0) return "unsupported";
     const pf = p.pixFmtSlice();
+    if (std.mem.indexOf(u8, pf, "422") != null or
+        std.mem.indexOf(u8, pf, "444") != null or
+        std.mem.startsWith(u8, pf, "gbr") or
+        std.mem.startsWith(u8, pf, "rgb") or
+        std.mem.startsWith(u8, pf, "bgr"))
+    {
+        return "needs_conversion";
+    }
     const is_10bit = std.mem.indexOf(u8, pf, "10") != null or std.mem.indexOf(u8, pf, "12") != null;
-    if (is_10bit and !va.caps.hevc10 and !va.caps.av1) return "needs_conversion";
+    if (is_10bit and !va_caps.hevc10 and !va_caps.av1) return "needs_conversion";
     if (p.width > 4096 and std.mem.eql(u8, p.codecSlice(), "h264")) return "needs_conversion";
     return "playable";
+}
+
+test "classifyCompat flags non-4:2:0 chroma subsampling as needs_conversion" {
+    var p: media.ProbeInfo = .{ .width = 1920, .height = 1080 };
+    p.codec_len = pg.copyToBuf(&p.codec, "h264");
+    p.pix_fmt_len = pg.copyToBuf(&p.pix_fmt, "yuv444p");
+    try std.testing.expectEqualStrings("needs_conversion", classifyCompat(.video, p, .{ .available = true, .h264 = true }));
+    p.pix_fmt_len = pg.copyToBuf(&p.pix_fmt, "yuv422p");
+    try std.testing.expectEqualStrings("needs_conversion", classifyCompat(.video, p, .{ .available = true, .h264 = true }));
+    p.pix_fmt_len = pg.copyToBuf(&p.pix_fmt, "yuv420p");
+    try std.testing.expectEqualStrings("playable", classifyCompat(.video, p, .{ .available = true, .h264 = true }));
 }

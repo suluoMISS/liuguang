@@ -3,10 +3,17 @@
     .version = "0.4.0",
     .fingerprint = 0xb1e917ef600af168,
     .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zui = .{
+            .path = "deps/zui",
+        },
+    },
     .paths = .{
         "build.zig",
         "build.zig.zon",
         "build-support",
+        "deps",
+        "protocols",
         "src",
         "config",
         "packaging",

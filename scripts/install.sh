@@ -164,7 +164,7 @@ ensure_user_bins_in_path() {
     return 0
   fi
   local local_bin="$HOME/.local/bin"
-  for candidate in "$REPO/.work/build/release" "$REPO/target/release"; do
+  for candidate in "$REPO/zig-out/bin" "$REPO/.work/build/release" "$REPO/target/release"; do
     if [ -x "$candidate/liuguang" ] && [ -x "$candidate/liuguangctl" ]; then
       note "检测到仓库已编译产物：$candidate"
       if ask_confirm "安装 liuguang 与 liuguangctl 到 $local_bin（无需 root）？"; then
@@ -230,17 +230,22 @@ diagnose_common() {
     if command -v "$bin" >/dev/null 2>&1; then
       ok "$bin → $(command -v "$bin")（$("$bin" --version 2>/dev/null | head -1)）"
     else
-      bad "找不到 $bin（先装包，或 cargo build --release 后把二进制放进 PATH）"
+      bad "找不到 $bin（先装包，或 ./dev.sh zig build -Doptimize=ReleaseFast 后把 zig-out/bin 放进 PATH）"
       fail=1
     fi
   done
 
   say
   say "== 体检：媒体解码/GPU（只是提示，缺了也能跑 CPU 路径）=="
-  if command -v gst-inspect-1.0 >/dev/null 2>&1; then
-    ok "gstreamer 工具在（$(gst-inspect-1.0 --version 2>/dev/null | head -1)）"
+  if command -v ffmpeg >/dev/null 2>&1; then
+    ok "ffmpeg 工具在（$(ffmpeg -version 2>/dev/null | head -1)）"
   else
-    note "没有 gst-inspect-1.0：视频可能不可用（图片仍然可显示）"
+    note "没有 ffmpeg：视频缩略图与自动转码将受限（静态图片与原生视频播放不受影响）"
+  fi
+  if command -v vulkaninfo >/dev/null 2>&1; then
+    ok "Vulkan 工具在（支持检查 Vulkan Video 硬解与 GUI 渲染）"
+  else
+    note "未安装 vulkaninfo（可选诊断工具；不影响 libvulkan.so.1 运行时加载）"
   fi
   local nodes
   nodes=$(ls /dev/dri 2>/dev/null | tr '\n' ' ' || true)
@@ -333,7 +338,7 @@ backend = "auto"        # auto：有 WAYLAND_DISPLAY 就用桌面壁纸层
 
 [media]
 allowed_roots = ["$pic_esc"]
-video_vaapi = "auto"    # 需 --features vaapi 构建；auto 会挑与合成器同卡的渲染节点
+video_vaapi = "auto"    # auto 会挑与合成器同卡的渲染节点
 
 # 媒体库：**没有这一段，GUI/TUI 的媒体列表永远是空的**
 # （list_media 会返回 NOT_CONFIGURED，而守护进程照常运行，很容易误判成"没这功能"）。

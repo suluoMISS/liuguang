@@ -8,6 +8,8 @@ pub const ipc = @import("ipc.zig");
 pub const loop = @import("loop.zig");
 pub const pathguard = @import("pathguard.zig");
 pub const locale = @import("locale.zig");
+pub const json_util = @import("json_util.zig");
+pub const proc = @import("proc.zig");
 
 test {
     _ = persona;
@@ -17,4 +19,6 @@ test {
     _ = loop;
     _ = pathguard;
     _ = locale;
+    _ = json_util;
+    _ = proc;
 }

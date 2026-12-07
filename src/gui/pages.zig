@@ -127,6 +127,7 @@ pub const ID_PL_ENT_UP_BASE: u32 = 30000;
 pub const ID_PL_ENT_DN_BASE: u32 = 40000;
 pub const ID_PL_ENT_DEL_BASE: u32 = 50000;
 pub fn buildAll(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, now_ns: u64) void {
+    st.ime_rect = null;
     const w = ui.width;
     const h = ui.height;
     const sidebar_w: f32 = std.math.clamp(@round(w * 0.16), 184.0, 220.0);
@@ -313,7 +314,9 @@ fn buildLibraryPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: f
     const r_search: zui.Rect = .{ .x = sx, .y = 65, .w = sw, .h = 36 };
     ui.rectBorder(r_search, 7, theme.rgba(0x141720, 0.94), if (st.focused == .search) st.pal.accent(0.75) else theme.rgba(0x26282f, 1.0), 1.0);
     ui.icon(.search, .{ .x = sx + 12, .y = 76, .w = 14, .h = 14 }, theme.Palette.textMuted());
-    const q = st.search_buf[0..st.search_len];
+    if (st.focused == .search) st.ime_rect = .{ .x = r_search.x, .y = r_search.y + ui.offset_y, .w = r_search.w, .h = r_search.h };
+    var sq_buf: [256]u8 = undefined;
+    const q = st.formatInputWithPreedit(.search, st.search_buf[0..st.search_len], &sq_buf);
     if (q.len > 0) {
         ui.label(.{ .x = sx + 34, .y = 65, .w = sw - 42, .h = 36 }, q, 12.5, .regular, .start, theme.Palette.textPrimary());
     } else {
@@ -695,7 +698,10 @@ fn buildPlaylistsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: 
         ui.label(.{ .x = ex, .y = 66, .w = 80, .h = 34 }, st.t("名称", "Name"), 13.0, .medium, .start, theme.Palette.textMuted());
         const r_name: zui.Rect = .{ .x = ex + 64, .y = 66, .w = ew - 240, .h = 34 };
         ui.rectBorder(r_name, 7, st.pal.inputFill(), if (st.focused == .pl_name) st.pal.accent(0.8) else theme.rgba(0xffffff, 0.1), 1.0);
-        const nm = if (st.pl_name_len > 0) st.pl_name_buf[0..st.pl_name_len] else pl.name;
+        if (st.focused == .pl_name) st.ime_rect = .{ .x = r_name.x, .y = r_name.y + ui.offset_y, .w = r_name.w, .h = r_name.h };
+        var nm_buf: [256]u8 = undefined;
+        const nm_base = if (st.pl_name_len > 0) st.pl_name_buf[0..st.pl_name_len] else pl.name;
+        const nm = st.formatInputWithPreedit(.pl_name, nm_base, &nm_buf);
         ui.label(.{ .x = r_name.x + 12, .y = r_name.y, .w = r_name.w - 24, .h = 34 }, nm, 13.5, .bold, .start, theme.Palette.textPrimary());
         ui.registerHit(ID_PL_NAME_INPUT, "text_input", st.t("播放列表名称", "Playlist name"), r_name);
         ui.primaryButton(ID_PL_APPLY, .{ .x = ex + ew - 160, .y = 66, .w = 160, .h = 34 }, st.t("保存并应用此列表", "Save & Apply"), 8);
@@ -869,9 +875,14 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         ui.divider(col_x, 537, col_w, 1, theme.Palette.cardDivider());
         ui.divider(col_x, 596, col_w, 1, theme.Palette.cardDivider());
         const r_spath: zui.Rect = .{ .x = col_x + 8, .y = 436, .w = 510, .h = 38 };
-        if (st.focused == .src_path) ui.rectBorder(r_spath, 6, theme.rgba(0x1b1e28, 0.7), st.pal.accent(0.75), 1.0);
-        const sp_txt = if (st.src_path_len > 0) st.src_path_buf[0..st.src_path_len] else st.t("媒体目录（绝对路径）", "Media folder (absolute path)");
-        ui.label(.{ .x = col_x + 14, .y = 445, .w = 472, .h = 20 }, sp_txt, 13.0, .regular, .start, if (st.src_path_len > 0) theme.Palette.textPrimary() else theme.Palette.textMuted());
+        if (st.focused == .src_path) {
+            ui.rectBorder(r_spath, 6, theme.rgba(0x1b1e28, 0.7), st.pal.accent(0.75), 1.0);
+            st.ime_rect = .{ .x = r_spath.x, .y = r_spath.y + ui.offset_y, .w = r_spath.w, .h = r_spath.h };
+        }
+        var sp_buf: [384]u8 = undefined;
+        const sp_val = st.formatInputWithPreedit(.src_path, st.src_path_buf[0..st.src_path_len], &sp_buf);
+        const sp_txt = if (sp_val.len > 0) sp_val else st.t("媒体目录（绝对路径）", "Media folder (absolute path)");
+        ui.label(.{ .x = col_x + 14, .y = 445, .w = 472, .h = 20 }, sp_txt, 13.0, .regular, .start, if (sp_val.len > 0) theme.Palette.textPrimary() else theme.Palette.textMuted());
         ui.icon(.pencil, .{ .x = col_x + 498, .y = 447, .w = 15, .h = 15 }, theme.Palette.textMuted());
         ui.registerHit(ID_SET_SRC_PATH, "text_input", st.t("媒体目录路径", "Media folder path"), r_spath);
         const r_pick: zui.Rect = .{ .x = col_x + 528, .y = 438, .w = 34, .h = 34 };
@@ -954,9 +965,9 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         }
         const p_ex = perf_y + 5.0 * 56.0;
         ui.divider(col_x, p_ex, col_w, 1, theme.Palette.cardDivider());
-        drawSettingsTextRow(ui, st, st.t("附加游戏特征", "Game processes"), st.games_buf[0..st.games_len], st.t("逗号分隔进程名", "Comma-separated process names"), ID_SET_GAMES_INPUT, st.focused == .game_procs, col_x, p_ex, col_w);
+        drawSettingsTextRow(ui, st, .game_procs, st.t("附加游戏特征", "Game processes"), st.games_buf[0..st.games_len], st.t("逗号分隔进程名", "Comma-separated process names"), ID_SET_GAMES_INPUT, col_x, p_ex, col_w);
         ui.divider(col_x, p_ex + 56, col_w, 1, theme.Palette.cardDivider());
-        drawSettingsTextRow(ui, st, st.t("排除非游戏特征", "Ignore processes"), st.ignore_buf[0..st.ignore_len], st.t("逗号分隔忽略名", "Comma-separated ignore names"), ID_SET_IGNORE_INPUT, st.focused == .game_ignore, col_x, p_ex + 56, col_w);
+        drawSettingsTextRow(ui, st, .game_ignore, st.t("排除非游戏特征", "Ignore processes"), st.ignore_buf[0..st.ignore_len], st.t("逗号分隔忽略名", "Comma-separated ignore names"), ID_SET_IGNORE_INPUT, col_x, p_ex + 56, col_w);
         ui.divider(col_x, p_ex + 112, col_w, 1, theme.Palette.cardDivider());
         var vb1: [16]u8 = undefined;
         drawSpinRow(ui, st, st.t("显存高于%", "Pause VRAM above"), std.fmt.bufPrint(&vb1, "{d}%", .{st.config.pause_when_gpu_memory_above}) catch "85%", ID_SET_VRAM_ABOVE_DEC, ID_SET_VRAM_ABOVE_INC, col_x + 14, col_x + 356, p_ex + 123, 206);
@@ -971,7 +982,7 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         ui.rectBorder(.{ .x = col_x, .y = d0, .w = col_w, .h = 280 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
         drawDropdownRow(ui, st, st.t("RGB策略", "RGB strategy"), st.config.video_dmabuf_rgb, ID_SET_DMABUF_RGB, col_x + 14, col_x + 356, d0 + 11, 206);
         ui.divider(col_x, d0 + 56, col_w, 1, theme.Palette.cardDivider());
-        drawSettingsTextRow(ui, st, st.t("VA-API 节点", "VA-API node"), st.vaapi_buf[0..st.vaapi_len], "auto / /dev/dri/renderD128", ID_SET_VAAPI_INPUT, st.focused == .vaapi_node, col_x, d0 + 56, col_w);
+        drawSettingsTextRow(ui, st, .vaapi_node, st.t("VA-API 节点", "VA-API node"), st.vaapi_buf[0..st.vaapi_len], "auto / /dev/dri/renderD128", ID_SET_VAAPI_INPUT, col_x, d0 + 56, col_w);
         ui.divider(col_x, d0 + 112, col_w, 1, theme.Palette.cardDivider());
         drawDropdownRow(ui, st, st.t("HDR映射", "HDR tonemap"), st.config.hdr_tonemap, ID_SET_TONEMAP, col_x + 14, col_x + 356, d0 + 123, 206);
         ui.divider(col_x, d0 + 168, col_w, 1, theme.Palette.cardDivider());
@@ -1298,11 +1309,15 @@ fn buildAboutModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     ui.button(ID_MODAL_CLOSE, .{ .x = mx + mw * 0.5 - 52, .y = my + mh - 54, .w = 104, .h = 34 }, st.t("关闭", "Close"), 8, false);
 }
 
-fn drawSettingsTextRow(ui: *Ui, st: *const AppState, title: []const u8, val: []const u8, ph: []const u8, id: u32, focused: bool, col_x: f32, ry: f32, col_w: f32) void {
+fn drawSettingsTextRow(ui: *Ui, st: *AppState, field: state_mod.FocusedField, title: []const u8, val: []const u8, ph: []const u8, id: u32, col_x: f32, ry: f32, col_w: f32) void {
+    const focused = st.focused == field;
     ui.label(.{ .x = col_x + 14, .y = ry + 18, .w = 150, .h = 20 }, title, 13.0, .medium, .start, theme.Palette.textPrimary());
     const r: zui.Rect = .{ .x = col_x + 170, .y = ry + 11, .w = col_w - 184, .h = 34 };
+    if (focused) st.ime_rect = .{ .x = r.x, .y = r.y + ui.offset_y, .w = r.w, .h = r.h };
     ui.rectBorder(r, 7, st.pal.inputFill(), if (focused) st.pal.accent(0.8) else theme.rgba(0xffffff, 0.08), 1.0);
-    ui.label(.{ .x = r.x + 10, .y = r.y, .w = r.w - 20, .h = 34 }, if (val.len > 0) val else ph, 12.0, .regular, .start, if (val.len > 0) theme.Palette.textPrimary() else theme.Palette.textDim());
+    var disp_buf: [384]u8 = undefined;
+    const disp = st.formatInputWithPreedit(field, val, &disp_buf);
+    ui.label(.{ .x = r.x + 10, .y = r.y, .w = r.w - 20, .h = 34 }, if (disp.len > 0) disp else ph, 12.0, .regular, .start, if (disp.len > 0) theme.Palette.textPrimary() else theme.Palette.textDim());
     ui.registerHit(id, "text_input", title, r);
 }
 

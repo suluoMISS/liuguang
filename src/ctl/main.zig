@@ -7,7 +7,9 @@ const Persona = core.persona.Persona;
 const cfg = core.config;
 const proto = core.protocol;
 const ipc = core.ipc;
+const ju = core.json_util;
 const loc = core.locale;
+const takeOpt = cfg.takeOpt;
 const Lang = loc.Lang;
 const tui = @import("tui.zig");
 const EXIT_OK: u8 = 0;
@@ -475,18 +477,6 @@ fn runLangCmd(
     }
     return EXIT_OK;
 }
-fn takeOpt(args: []const []const u8, idx: *usize, flag: []const u8) ??[]const u8 {
-    const a = args[idx.*];
-    if (std.mem.eql(u8, a, flag)) {
-        if (idx.* + 1 >= args.len) return @as(?[]const u8, null);
-        idx.* += 1;
-        return @as(?[]const u8, args[idx.*]);
-    }
-    if (std.mem.startsWith(u8, a, flag) and a.len > flag.len and a[flag.len] == '=') {
-        return @as(?[]const u8, a[flag.len + 1 ..]);
-    }
-    return null;
-}
 fn usageErr(err: *std.Io.Writer, msg: []const u8) !u8 {
     try err.print("liuguangctl: {s}\n", .{msg});
     return EXIT_USAGE;
@@ -528,14 +518,10 @@ fn extractPinned(gpa: std.mem.Allocator, raw: []const u8, output: ?[]const u8) b
     }
     return false;
 }
-fn jsonStr(obj: std.json.ObjectMap, key: []const u8, fallback: []const u8) []const u8 {
-    const v = obj.get(key) orelse return fallback;
-    return if (v == .string) v.string else fallback;
-}
-fn jsonBool(obj: std.json.ObjectMap, key: []const u8) bool {
-    const v = obj.get(key) orelse return false;
-    return if (v == .bool) v.bool else false;
-}
+const jsonStr = ju.getStr;
+const jsonBool = ju.getBool;
+const jsonU64 = ju.getU64;
+const jsonF64 = ju.getF64;
 /// Prints status cleanly WITHOUT emitting the substring "paused" when active,
 /// fixing calico/Ryn-shell status.sh's `*paused*` false-positive!
 fn printStatus(out: *std.Io.Writer, res: std.json.Value, lang: Lang) !void {
@@ -582,7 +568,7 @@ fn printStatus(out: *std.Io.Writer, res: std.json.Value, lang: Lang) !void {
             try out.writeByte('\n');
             if (co.get("video")) |vv| if (vv == .object) {
                 const vo = vv.object;
-                try out.print("  video:   presented={d} fps={d:.1}\n", .{ jsonU64(vo, "presented"), jsonF64(vo, "fps") });
+                try out.print("  video:   presented={d} fps={d:.1}\n", .{ jsonU64(vo, "presented"), ju.videoFps(vo) });
                 try out.print("  present: ok={d} fail={d}\n", .{ jsonU64(vo, "present_ok"), jsonU64(vo, "present_failures") });
                 try out.print("  dmabuf:  is_dmabuf={}\n", .{jsonBool(vo, "is_dmabuf")});
             };
@@ -622,18 +608,6 @@ fn printStatus(out: *std.Io.Writer, res: std.json.Value, lang: Lang) !void {
     } else try out.writeAll(na_line) else try out.writeAll(na_line);
     if (obj.get("uptime_seconds")) |uv| if (uv == .integer and uv.integer >= 0) {
         try out.print("uptime:     {d}s\n", .{uv.integer});
-    };
-}
-fn jsonU64(obj: std.json.ObjectMap, key: []const u8) u64 {
-    const v = obj.get(key) orelse return 0;
-    return if (v == .integer and v.integer > 0) @intCast(v.integer) else 0;
-}
-fn jsonF64(obj: std.json.ObjectMap, key: []const u8) f64 {
-    const v = obj.get(key) orelse return 0.0;
-    return switch (v) {
-        .float => v.float,
-        .integer => @floatFromInt(v.integer),
-        else => 0.0,
     };
 }
 fn printOutputs(out: *std.Io.Writer, res: std.json.Value) !void {

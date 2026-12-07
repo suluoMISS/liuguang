@@ -2,16 +2,16 @@
 #
 # ## 这是什么
 #
-# 0.2 起 liuguang 有两个人格（见 crates/liuguang-core/src/persona.rs）：
+# 0.2 起 liuguang 有两个人格（见 src/core/persona.zig）：
 #   * system（默认，旧的 DRM/KMS 路线）→ /etc/liuguang/config.toml、
 #     /run/liuguang/control.sock、/var/lib/liuguang/state.json；由
 #     packaging/liuguang.service（系统单元）拉起。
 #   * user（桌面路线）→ $XDG_CONFIG_HOME/liuguang/config.toml、
 #     $XDG_RUNTIME_DIR/liuguang/control.sock、$XDG_STATE_HOME/liuguang/state.json；
-#     **由本单元**在你自己的会话里拉起（wlr-layer-shell Background 层）。
+#     **由本单元**在你自己的会话里拉起（wlr-layer-shell Bottom 层）。
 #
 # 人格判定：显式 `--backend wayland`，否则有 WAYLAND_DISPLAY 即为 user
-# （apps/liuguang/src/main.rs 的 Persona::detect）。
+# （src/core/persona.zig 的 Persona.resolveWithBackend）。
 #
 # ## 安装
 #
@@ -21,9 +21,8 @@
 #     systemctl --user daemon-reload
 #     systemctl --user enable --now liuguang.service
 #
-# 前提：装的是带 wayland 后端的构建（`cargo build --features wayland` 或打包好的
-# RPM），且合成器支持 wlr-layer-shell（niri / sway / Hyprland / river；GNOME 与
-# KDE **不支持**该协议，会在启动时如实报错并停在 HeadlessReady）。
+# 前提：合成器支持 wlr-layer-shell（niri / sway / Hyprland / river / Wayfire /
+# KDE Plasma KWin；GNOME Mutter 不支持该协议，请在无桌面环境改用 system 模式）。
 #
 # 与系统单元的关系：**两者不要同时启用**——同一块屏幕上会互相覆盖，
 # 且系统单元会争夺 DRM master（桌面会话下必然失败并刷日志）。

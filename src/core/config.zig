@@ -61,6 +61,28 @@ pub const MergedSources = struct {
         self.arena.deinit();
     }
 };
+pub const OutputTransform = struct {
+    fit: FitMode = .cover,
+    zoom: f64 = 1.0,
+    offset_x: f64 = 0.0,
+    offset_y: f64 = 0.0,
+    rotation: Rotation = .r0,
+    brightness: f64 = 1.0,
+};
+
+pub fn takeOpt(argv: []const []const u8, idx: *usize, flag: []const u8) ??[]const u8 {
+    const a = argv[idx.*];
+    if (std.mem.eql(u8, a, flag)) {
+        if (idx.* + 1 >= argv.len) return @as(?[]const u8, null);
+        idx.* += 1;
+        return @as(?[]const u8, argv[idx.*]);
+    }
+    if (std.mem.startsWith(u8, a, flag) and a.len > flag.len and a[flag.len] == '=') {
+        return @as(?[]const u8, a[flag.len + 1 ..]);
+    }
+    return null;
+}
+
 pub const OutputConfig = struct {
     name: []const u8,
     fit: FitMode = .cover,
@@ -73,6 +95,16 @@ pub const OutputConfig = struct {
     media_directory: ?[]const u8 = null,
     interval_seconds: ?u64 = null,
     order: ?[]const u8 = null,
+    pub fn toTransform(self: OutputConfig) OutputTransform {
+        return .{
+            .fit = self.fit,
+            .zoom = self.zoom,
+            .offset_x = self.offset_x,
+            .offset_y = self.offset_y,
+            .rotation = self.rotation,
+            .brightness = self.brightness,
+        };
+    }
     pub fn deinit(_: *OutputConfig, _: std.mem.Allocator) void {}
 };
 pub const PlaylistConfig = struct {
@@ -395,7 +427,261 @@ pub const Config = struct {
         try self.validate();
         var buf: std.Io.Writer.Allocating = .init(gpa);
         defer buf.deinit();
-        const w = &buf.writer;
+        if (pg.readFileAlloc(gpa, path, 2 * 1024 * 1024)) |orig| {
+            defer gpa.free(orig);
+            const patched_ok = blk: {
+                self.patchExistingToml(orig, &buf.writer) catch break :blk false;
+                var chk = Config.parseToml(gpa, buf.written()) catch break :blk false;
+                defer chk.deinit(gpa);
+                chk.validate() catch break :blk false;
+                break :blk true;
+            };
+            if (!patched_ok) {
+                buf.clearRetainingCapacity();
+                try self.serializeFullToml(&buf.writer);
+            }
+        } else |_| {
+            try self.serializeFullToml(&buf.writer);
+        }
+        try pg.writeFileAtomic(gpa, path, buf.written());
+    }
+
+    const ScalarSec = enum { library, display, media, performance, slideshow, transition, ipc, runtime };
+    const ScalarSpec = struct { sec: ScalarSec, key: []const u8, fname: []const u8 };
+    const scalar_specs = [_]ScalarSpec{
+        .{ .sec = .library, .key = "root", .fname = "library_root" },
+        .{ .sec = .library, .key = "image_dirs", .fname = "image_dirs" },
+        .{ .sec = .library, .key = "video_dirs", .fname = "video_dirs" },
+        .{ .sec = .library, .key = "recursive", .fname = "recursive" },
+        .{ .sec = .library, .key = "allowed_extensions", .fname = "allowed_extensions" },
+        .{ .sec = .library, .key = "max_file_bytes", .fname = "max_file_bytes" },
+        .{ .sec = .display, .key = "backend", .fname = "display_backend" },
+        .{ .sec = .display, .key = "device", .fname = "display_device" },
+        .{ .sec = .display, .key = "mode", .fname = "display_mode" },
+        .{ .sec = .display, .key = "vsync", .fname = "vsync" },
+        .{ .sec = .media, .key = "hardware_decode", .fname = "hardware_decode" },
+        .{ .sec = .media, .key = "preferred_decoder", .fname = "preferred_decoder" },
+        .{ .sec = .media, .key = "video_fps_limit", .fname = "video_fps_limit" },
+        .{ .sec = .media, .key = "mute", .fname = "mute" },
+        .{ .sec = .media, .key = "refresh_matched_pacing", .fname = "refresh_matched_pacing" },
+        .{ .sec = .media, .key = "software_decode_fallback", .fname = "software_decode_fallback" },
+        .{ .sec = .media, .key = "video_vaapi", .fname = "video_vaapi" },
+        .{ .sec = .media, .key = "video_dmabuf_rgb", .fname = "video_dmabuf_rgb" },
+        .{ .sec = .media, .key = "allowed_roots", .fname = "allowed_roots" },
+        .{ .sec = .media, .key = "transcode", .fname = "transcode" },
+        .{ .sec = .media, .key = "transcode_max_width", .fname = "transcode_max_width" },
+        .{ .sec = .media, .key = "transcode_crf_or_bitrate", .fname = "transcode_crf_or_bitrate" },
+        .{ .sec = .media, .key = "transcode_encoder", .fname = "transcode_encoder" },
+        .{ .sec = .media, .key = "hdr_tonemap", .fname = "hdr_tonemap" },
+        .{ .sec = .media, .key = "hdr_peak_nits", .fname = "hdr_peak_nits" },
+        .{ .sec = .media, .key = "hdr_reference_white_nits", .fname = "hdr_reference_white_nits" },
+        .{ .sec = .media, .key = "hdr_desaturation", .fname = "hdr_desaturation" },
+        .{ .sec = .performance, .key = "preload_next", .fname = "preload_next" },
+        .{ .sec = .performance, .key = "max_cache_mb", .fname = "max_cache_mb" },
+        .{ .sec = .performance, .key = "frame_queue_size", .fname = "frame_queue_size" },
+        .{ .sec = .performance, .key = "pause_when_display_off", .fname = "pause_when_display_off" },
+        .{ .sec = .performance, .key = "pause_on_fullscreen", .fname = "pause_on_fullscreen" },
+        .{ .sec = .performance, .key = "pause_on_maximized", .fname = "pause_on_maximized" },
+        .{ .sec = .performance, .key = "reduce_load_on_cpu_pressure", .fname = "reduce_load_on_cpu_pressure" },
+        .{ .sec = .performance, .key = "pause_when_gpu_memory_above", .fname = "pause_when_gpu_memory_above" },
+        .{ .sec = .performance, .key = "resume_when_gpu_memory_below", .fname = "resume_when_gpu_memory_below" },
+        .{ .sec = .performance, .key = "detect_games", .fname = "detect_games" },
+        .{ .sec = .performance, .key = "game_processes", .fname = "game_processes" },
+        .{ .sec = .performance, .key = "game_ignore_processes", .fname = "game_ignore_processes" },
+        .{ .sec = .performance, .key = "pause_on_battery", .fname = "pause_on_battery" },
+        .{ .sec = .slideshow, .key = "enabled", .fname = "slideshow_enabled" },
+        .{ .sec = .slideshow, .key = "directory", .fname = "slideshow_directory" },
+        .{ .sec = .slideshow, .key = "interval_seconds", .fname = "slideshow_interval_seconds" },
+        .{ .sec = .slideshow, .key = "order", .fname = "slideshow_order" },
+        .{ .sec = .slideshow, .key = "avoid_repeat", .fname = "slideshow_avoid_repeat" },
+        .{ .sec = .transition, .key = "enabled", .fname = "transition_enabled" },
+        .{ .sec = .transition, .key = "effect", .fname = "transition_effect" },
+        .{ .sec = .transition, .key = "duration_ms", .fname = "transition_duration_ms" },
+        .{ .sec = .transition, .key = "easing", .fname = "transition_easing" },
+        .{ .sec = .transition, .key = "direction", .fname = "transition_direction" },
+        .{ .sec = .ipc, .key = "socket_path", .fname = "ipc_socket_path" },
+        .{ .sec = .runtime, .key = "state_file", .fname = "runtime_state_file" },
+    };
+
+    fn writeScalarField(self: *const Config, w: *std.Io.Writer, comptime fname: []const u8, key: []const u8, suffix: []const u8) !bool {
+        const FT = @FieldType(Config, fname);
+        const val = @field(self, fname);
+        if (FT == ?[]const u8) {
+            const s = val orelse return false;
+            try w.print("{s} = ", .{key});
+            try writeJsonStr(w, s);
+        } else if (FT == []const u8) {
+            try w.print("{s} = ", .{key});
+            try writeJsonStr(w, val);
+        } else if (FT == bool) {
+            try w.print("{s} = {}", .{ key, val });
+        } else if (FT == u32 or FT == u64) {
+            try w.print("{s} = {d}", .{ key, val });
+        } else if (FT == f64) {
+            try w.print("{s} = {d:.2}", .{ key, val });
+        } else if (FT == std.ArrayList([]const u8)) {
+            try w.print("{s} = [", .{key});
+            for (val.items, 0..) |it, i| {
+                if (i > 0) try w.writeAll(", ");
+                try writeJsonStr(w, it);
+            }
+            try w.writeByte(']');
+        }
+        try w.writeAll(suffix);
+        try w.writeByte('\n');
+        return true;
+    }
+
+    fn scalarIsNonDefault(self: *const Config, comptime fname: []const u8) bool {
+        const defaults: Config = .{ .arena = undefined };
+        const FT = @FieldType(Config, fname);
+        const cur = @field(self, fname);
+        const def = @field(defaults, fname);
+        if (FT == ?[]const u8) return cur != null;
+        if (FT == []const u8) return !eql(cur, def);
+        if (FT == bool or FT == u32 or FT == u64) return cur != def;
+        if (FT == f64) return @abs(cur - def) > 1e-9;
+        if (FT == std.ArrayList([]const u8)) return cur.items.len > 0;
+        return false;
+    }
+
+    fn flushSectionMissing(self: *const Config, w: *std.Io.Writer, sec: ScalarSec, emitted: *[scalar_specs.len]bool) !void {
+        inline for (scalar_specs, 0..) |sp, idx| {
+            if (sp.sec == sec and !emitted[idx] and self.scalarIsNonDefault(sp.fname)) {
+                _ = try self.writeScalarField(w, sp.fname, sp.key, "");
+                emitted[idx] = true;
+            }
+        }
+    }
+
+    fn patchExistingToml(self: *const Config, orig: []const u8, w: *std.Io.Writer) !void {
+        var emitted: [scalar_specs.len]bool = @splat(false);
+        var seen_sec: [8]bool = @splat(false);
+        var cur_sec: ?ScalarSec = null;
+        var in_managed = false;
+        var skip_bracket_depth: usize = 0;
+
+        var lines = std.mem.splitScalar(u8, orig, '\n');
+        while (lines.next()) |raw_line| {
+            const line = std.mem.trimEnd(u8, raw_line, "\r");
+            if (skip_bracket_depth > 0) {
+                skip_bracket_depth = updateBracketDepth(skip_bracket_depth, line);
+                continue;
+            }
+            const stripped = stripTomlComment(line);
+            if (stripped.len == 0) {
+                if (!in_managed) {
+                    try w.writeAll(line);
+                    try w.writeByte('\n');
+                }
+                continue;
+            }
+            if (std.mem.startsWith(u8, stripped, "[[") and std.mem.endsWith(u8, stripped, "]]")) {
+                if (cur_sec) |cs| try self.flushSectionMissing(w, cs, &emitted);
+                cur_sec = null;
+                const name = std.mem.trim(u8, stripped[2 .. stripped.len - 2], " \t");
+                if (eql(name, "library.sources") or eql(name, "playlists")) {
+                    in_managed = true;
+                } else {
+                    in_managed = false;
+                    try w.writeAll(line);
+                    try w.writeByte('\n');
+                }
+                continue;
+            }
+            if (stripped[0] == '[' and stripped[stripped.len - 1] == ']') {
+                if (cur_sec) |cs| try self.flushSectionMissing(w, cs, &emitted);
+                const name = std.mem.trim(u8, stripped[1 .. stripped.len - 1], " \t");
+                if (std.mem.startsWith(u8, name, "outputs.")) {
+                    cur_sec = null;
+                    in_managed = true;
+                } else {
+                    in_managed = false;
+                    cur_sec = std.meta.stringToEnum(ScalarSec, name);
+                    if (cur_sec) |cs| seen_sec[@backingInt(cs)] = true;
+                    try w.writeAll(line);
+                    try w.writeByte('\n');
+                }
+                continue;
+            }
+            if (in_managed) continue;
+
+            if (cur_sec) |cs| {
+                if (std.mem.indexOfScalar(u8, stripped, '=')) |eq| {
+                    const key = std.mem.trim(u8, stripped[0..eq], " \t");
+                    const val_part = std.mem.trim(u8, stripped[eq + 1 ..], " \t");
+                    const trailing = trailingCommentSuffix(line);
+                    var handled = false;
+                    inline for (scalar_specs, 0..) |sp, idx| {
+                        if (sp.sec == cs and eql(sp.key, key)) {
+                            handled = true;
+                            emitted[idx] = true;
+                            _ = try self.writeScalarField(w, sp.fname, sp.key, trailing);
+                            skip_bracket_depth = updateBracketDepth(0, val_part);
+                        }
+                    }
+                    if (handled) continue;
+                }
+            }
+            try w.writeAll(line);
+            try w.writeByte('\n');
+        }
+        if (cur_sec) |cs| try self.flushSectionMissing(w, cs, &emitted);
+
+        inline for (.{ ScalarSec.library, ScalarSec.display, ScalarSec.media, ScalarSec.performance, ScalarSec.slideshow, ScalarSec.transition, ScalarSec.ipc, ScalarSec.runtime }) |sec| {
+            if (!seen_sec[@backingInt(sec)]) {
+                var need = false;
+                inline for (scalar_specs, 0..) |sp, idx| {
+                    if (sp.sec == sec and !emitted[idx] and self.scalarIsNonDefault(sp.fname)) need = true;
+                }
+                if (need) {
+                    try w.print("\n[{s}]\n", .{@tagName(sec)});
+                    try self.flushSectionMissing(w, sec, &emitted);
+                }
+            }
+        }
+        try self.writeDynamicTables(w);
+    }
+
+    fn writeDynamicTables(self: *const Config, w: *std.Io.Writer) !void {
+        for (self.sources.items) |s| {
+            try w.writeAll("\n[[library.sources]]\n");
+            try writeTomlKvStr(w, "path", s.path);
+            try writeTomlKvStr(w, "kind", normSourceKind(s.kind));
+            try w.print("recursive = {}\n", .{s.recursive});
+        }
+        for (self.outputs.items) |o| {
+            try w.print("\n[outputs.\"{s}\"]\n", .{o.name});
+            try writeTomlKvStr(w, "fit", o.fit.wire());
+            try w.print("zoom = {d:.2}\noffset_x = {d:.1}\noffset_y = {d:.1}\n", .{ o.zoom, o.offset_x, o.offset_y });
+            try writeTomlKvStr(w, "rotation", o.rotation.wire());
+            try w.print("brightness = {d:.2}\n", .{o.brightness});
+            if (o.fallback_image) |f| try writeTomlKvStr(w, "fallback_image", f);
+            if (o.media_directory) |d| try writeTomlKvStr(w, "media_directory", d);
+            if (o.interval_seconds) |iv| try w.print("interval_seconds = {d}\n", .{iv});
+            if (o.order) |ord| try writeTomlKvStr(w, "order", ord);
+        }
+        for (self.playlists.items) |p| {
+            try w.writeAll("\n[[playlists]]\n");
+            try writeTomlKvStr(w, "id", p.id);
+            try writeTomlKvStr(w, "name", p.name);
+            try w.writeAll("entries = [");
+            for (p.entries.items, 0..) |e, idx| {
+                if (idx > 0) try w.writeAll(", ");
+                try w.writeAll("{ media_id = ");
+                try writeJsonStr(w, e);
+                try w.writeAll(" }");
+            }
+            try w.writeAll("]\n");
+            try writeTomlKvStr(w, "mode", if (eql(p.order, "shuffle") or eql(p.order, "random")) "random" else "sequential");
+            try w.print("interval_seconds = {d}\n", .{p.interval_seconds});
+            try writeTomlKvStr(w, "on_video_end", p.video_end);
+            try w.print("no_repeat = {}\n", .{p.avoid_repeat});
+            if (p.output) |o| try writeTomlKvStr(w, "output", o);
+        }
+    }
+
+    fn serializeFullToml(self: *const Config, w: *std.Io.Writer) !void {
         try w.writeAll("# Liuguang configuration\n[library]\n");
         if (self.library_root) |r| try writeTomlKvStr(w, "root", r);
         try writeTomlKvArr(w, "image_dirs", self.image_dirs.items);
@@ -403,12 +689,6 @@ pub const Config = struct {
         try w.print("recursive = {}\n", .{self.recursive});
         try writeTomlKvArr(w, "allowed_extensions", self.allowed_extensions.items);
         try w.print("max_file_bytes = {d}\n", .{self.max_file_bytes});
-        for (self.sources.items) |s| {
-            try w.writeAll("\n[[library.sources]]\n");
-            try writeTomlKvStr(w, "path", s.path);
-            try writeTomlKvStr(w, "kind", normSourceKind(s.kind));
-            try w.print("recursive = {}\n", .{s.recursive});
-        }
         try w.writeAll("\n[display]\n");
         try writeTomlKvStr(w, "backend", self.display_backend);
         try writeTomlKvStr(w, "device", self.display_device);
@@ -454,36 +734,7 @@ pub const Config = struct {
             try w.writeAll("\n[runtime]\n");
             try writeTomlKvStr(w, "state_file", s);
         }
-        for (self.outputs.items) |o| {
-            try w.print("\n[outputs.\"{s}\"]\n", .{o.name});
-            try writeTomlKvStr(w, "fit", o.fit.wire());
-            try w.print("zoom = {d:.2}\noffset_x = {d:.1}\noffset_y = {d:.1}\n", .{ o.zoom, o.offset_x, o.offset_y });
-            try writeTomlKvStr(w, "rotation", o.rotation.wire());
-            try w.print("brightness = {d:.2}\n", .{o.brightness});
-            if (o.fallback_image) |f| try writeTomlKvStr(w, "fallback_image", f);
-            if (o.media_directory) |d| try writeTomlKvStr(w, "media_directory", d);
-            if (o.interval_seconds) |iv| try w.print("interval_seconds = {d}\n", .{iv});
-            if (o.order) |ord| try writeTomlKvStr(w, "order", ord);
-        }
-        for (self.playlists.items) |p| {
-            try w.writeAll("\n[[playlists]]\n");
-            try writeTomlKvStr(w, "id", p.id);
-            try writeTomlKvStr(w, "name", p.name);
-            try w.writeAll("entries = [");
-            for (p.entries.items, 0..) |e, idx| {
-                if (idx > 0) try w.writeAll(", ");
-                try w.writeAll("{ media_id = ");
-                try writeJsonStr(w, e);
-                try w.writeAll(" }");
-            }
-            try w.writeAll("]\n");
-            try writeTomlKvStr(w, "mode", if (eql(p.order, "shuffle") or eql(p.order, "random")) "random" else "sequential");
-            try w.print("interval_seconds = {d}\n", .{p.interval_seconds});
-            try writeTomlKvStr(w, "on_video_end", p.video_end);
-            try w.print("no_repeat = {}\n", .{p.avoid_repeat});
-            if (p.output) |o| try writeTomlKvStr(w, "output", o);
-        }
-        try pg.writeFileAtomic(gpa, path, buf.written());
+        try self.writeDynamicTables(w);
     }
 };
 pub const Prefs = struct {
@@ -672,14 +923,86 @@ fn parsePlaylistEntries(gpa: std.mem.Allocator, arena: std.mem.Allocator, list: 
     var i: usize = 1;
     while (i < t.len - 1) : (i += 1) {
         if (t[i] != '{') continue;
-        const close = std.mem.indexOfScalarPos(u8, t, i + 1, '}') orelse break;
-        const inner = t[i + 1 .. close];
-        if (std.mem.indexOfScalar(u8, inner, '=')) |eq| {
-            const v = std.mem.trim(u8, inner[eq + 1 ..], " \t");
-            if (v.len > 0) try list.append(gpa, try unescapeToml(arena, v));
+        // Find matching '}' outside quoted strings.
+        var j = i + 1;
+        var in_q: u8 = 0;
+        var esc = false;
+        while (j < t.len - 1) : (j += 1) {
+            const ch = t[j];
+            if (in_q != 0) {
+                if (esc) esc = false else if (ch == '\\' and in_q == '"') esc = true else if (ch == in_q) in_q = 0;
+                continue;
+            }
+            if (ch == '"' or ch == '\'') in_q = ch else if (ch == '}') break;
         }
-        i = close;
+        if (j >= t.len - 1 or t[j] != '}') break;
+        const inner = t[i + 1 .. j];
+        if (extractInlineTableMedia(inner)) |raw_val| {
+            try list.append(gpa, try unescapeToml(arena, raw_val));
+        }
+        i = j;
     }
+}
+
+fn extractInlineTableMedia(inner: []const u8) ?[]const u8 {
+    var fallback: ?[]const u8 = null;
+    var pos: usize = 0;
+    while (pos < inner.len) {
+        var end = pos;
+        var in_q: u8 = 0;
+        var esc = false;
+        while (end < inner.len) : (end += 1) {
+            const ch = inner[end];
+            if (in_q != 0) {
+                if (esc) esc = false else if (ch == '\\' and in_q == '"') esc = true else if (ch == in_q) in_q = 0;
+                continue;
+            }
+            if (ch == '"' or ch == '\'') in_q = ch else if (ch == ',') break;
+        }
+        const field = std.mem.trim(u8, inner[pos..end], " \t");
+        if (std.mem.indexOfScalar(u8, field, '=')) |eq| {
+            const k = std.mem.trim(u8, field[0..eq], " \t\"'");
+            const v = std.mem.trim(u8, field[eq + 1 ..], " \t");
+            if (v.len > 0) {
+                if (eql(k, "media_id") or eql(k, "path")) return v;
+                if (fallback == null) fallback = v;
+            }
+        }
+        pos = if (end < inner.len) end + 1 else inner.len;
+    }
+    return fallback;
+}
+
+fn trailingCommentSuffix(line: []const u8) []const u8 {
+    var in_str = false;
+    var esc = false;
+    for (line, 0..) |ch, i| {
+        if (in_str) {
+            if (esc) esc = false else if (ch == '\\') esc = true else if (ch == '"') in_str = false;
+        } else if (ch == '"') {
+            in_str = true;
+        } else if (ch == '#') {
+            var start = i;
+            while (start > 0 and (line[start - 1] == ' ' or line[start - 1] == '\t')) start -= 1;
+            return line[start..];
+        }
+    }
+    return "";
+}
+
+fn updateBracketDepth(init_depth: usize, text: []const u8) usize {
+    var depth = init_depth;
+    var in_str = false;
+    var esc = false;
+    for (text) |ch| {
+        if (in_str) {
+            if (esc) esc = false else if (ch == '\\') esc = true else if (ch == '"') in_str = false;
+            continue;
+        }
+        if (ch == '#') break;
+        if (ch == '"') in_str = true else if (ch == '[') depth += 1 else if (ch == ']' and depth > 0) depth -= 1;
+    }
+    return depth;
 }
 
 fn stripTomlComment(line: []const u8) []const u8 {
@@ -821,4 +1144,56 @@ test "config toml roundtrip and mergedSources includes library.sources" {
     const out = cfg.findOutput("DP-2").?;
     try std.testing.expectEqual(FitMode.contain, out.fit);
     try std.testing.expectApproxEqAbs(@as(f64, 0.75), out.brightness, 1e-6);
+}
+
+test "config multi-field playlist inline tables and comment-preserving saveAtomic" {
+    const gpa = std.testing.allocator;
+    const sample =
+        \\# Top header comment
+        \\[media]
+        \\hdr_tonemap = "hable" # inline comment
+        \\hdr_peak_nits = 1000
+        \\
+        \\[performance]
+        \\# Keep this comment
+        \\pause_on_fullscreen = true
+        \\
+        \\[[playlists]]
+        \\id = "p2"
+        \\name = "Multi"
+        \\entries = [{ weight = 3, media_id = "/v/a,b.mp4", tag = "x" }, { path = "/v/c.png", weight = 1 }]
+        \\mode = "sequential"
+        \\on_video_end = "next"
+        \\
+    ;
+    var cfg = try Config.parseToml(gpa, sample);
+    defer cfg.deinit(gpa);
+    try std.testing.expectEqual(@as(usize, 2), cfg.playlists.items[0].entries.items.len);
+    try std.testing.expectEqualStrings("/v/a,b.mp4", cfg.playlists.items[0].entries.items[0]);
+    try std.testing.expectEqualStrings("/v/c.png", cfg.playlists.items[0].entries.items[1]);
+
+    var pbuf: [128]u8 = undefined;
+    const tmp_path = try pg.fmtZ(&pbuf, "/tmp/lg-cfg-comment-test-{d}.toml", .{std.os.linux.getpid()});
+    defer _ = std.os.linux.unlink(tmp_path.ptr);
+    try pg.writeFileAtomic(gpa, tmp_path, sample);
+
+    cfg.hdr_tonemap = "mobius";
+    cfg.hdr_peak_nits = 1400;
+    cfg.pause_on_fullscreen = false;
+    try cfg.saveAtomic(gpa, tmp_path);
+
+    const saved = try pg.readFileAlloc(gpa, tmp_path, 65536);
+    defer gpa.free(saved);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "# Top header comment") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "# inline comment") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "# Keep this comment") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "hdr_tonemap = \"mobius\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "hdr_peak_nits = 1400") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "pause_on_fullscreen = false") != null);
+
+    var reloaded = try Config.parseToml(gpa, saved);
+    defer reloaded.deinit(gpa);
+    try std.testing.expectEqualStrings("mobius", reloaded.hdr_tonemap);
+    try std.testing.expectEqual(@as(u32, 1400), reloaded.hdr_peak_nits);
+    try std.testing.expect(!reloaded.pause_on_fullscreen);
 }

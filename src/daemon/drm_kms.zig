@@ -14,14 +14,7 @@ extern "c" fn readdir(dirp: *anyopaque) ?*Dirent;
 extern "c" fn closedir(dirp: *anyopaque) c_int;
 const Dirent = extern struct { d_ino: u64, d_off: i64, d_reclen: u16, d_type: u8, d_name: [256]u8 };
 pub const SCANOUT_SLOTS: usize = 3;
-pub const OutputTransform = struct {
-    fit: cfg.FitMode = .cover,
-    zoom: f64 = 1.0,
-    offset_x: f64 = 0.0,
-    offset_y: f64 = 0.0,
-    rotation: cfg.Rotation = .r0,
-    brightness: f64 = 1.0,
-};
+pub const OutputTransform = cfg.OutputTransform;
 pub const ModeSpec = union(enum) {
     preferred,
     manual: struct { width: u32, height: u32, refresh_mhz: ?u32 },

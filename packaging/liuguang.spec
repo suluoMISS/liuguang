@@ -1,12 +1,10 @@
 %global debug_package %{nil}
 
 # 为什么 %%{nil}：
-#   Rust 二进制默认会被 rpmbuild 抽成 debuginfo 子包，但本项目 release 构建未开
-#   debug=2 的完整符号策略，抽出来的包几乎为空却会让构建多一步。
-#   若日后需要调试符号，删掉这行并加 BuildRequires: rust-debugger-common。
+#   Zig ReleaseFast 构建已剥离调试符号，避免 rpmbuild 产出空的 debuginfo 子包。
 
 Name:           liuguang
-Version:        0.3.7
+Version:        0.4.0
 Release:        1%{?dist}
 Summary:        Dynamic wallpaper engine: Wayland layer (desktop) and DRM/KMS (headless)
 
@@ -16,30 +14,25 @@ Source0:        %{name}-%{version}.tar.gz
 
 # ---- 构建依赖 ------------------------------------------------------------
 # 库由 pkg-config 定位；名字用 pkgconfig(...) 形式，rpm 会自动换算成 -devel 包。
-BuildRequires:  rust >= 1.85
-BuildRequires:  cargo
-BuildRequires:  gcc-c++
+BuildRequires:  zig >= 0.17.1
+BuildRequires:  pkgconfig(wayland-client)
+BuildRequires:  pkgconfig(wayland-protocols)
+BuildRequires:  wayland-devel
 BuildRequires:  pkgconfig(libdrm)
-BuildRequires:  pkgconfig(gstreamer-1.0)
-BuildRequires:  pkgconfig(gstreamer-video-1.0)
-BuildRequires:  pkgconfig(gstreamer-allocators-1.0)
-# crates/liuguang-media/build.rs 通过 -l:libgstva-1.0.so.0 链接（系统无开发符号链接），
-# 因此【构建时】就必须存在这个运行库本身：
-BuildRequires:  gstreamer1-plugins-bad-free
+BuildRequires:  pkgconfig(libva)
+BuildRequires:  vulkan-headers
+BuildRequires:  pkgconfig(libavformat)
+BuildRequires:  pkgconfig(libavcodec)
+BuildRequires:  pkgconfig(libavutil)
+BuildRequires:  pkgconfig(libswscale)
 BuildRequires:  systemd-rpm-macros
 
 # ---- 运行依赖 ------------------------------------------------------------
-Requires:       gstreamer1-plugins-base
-Requires:       gstreamer1-plugins-bad-free
-# MP4 demux（filesrc ! qtdemux）在 plugins-good；缺它 ⇒ 新装机器 MP4 完全不可播。
-Requires:       gstreamer1-plugins-good
-# 硬件解码走 VAAPI；Intel 平台用 intel-media-driver（iHD），旧平台可换 libva-intel-driver。
-# 这里只做弱依赖建议，避免在非 Intel 机器上强拉：
+Requires:       wayland-client
+Requires:       libva
+Requires:       vulkan-loader
+Recommends:     ffmpeg-libs
 Recommends:     intel-media-driver
-# 软解回退（hardware_decode=auto/软件兜底）：openh264dec 来自 Fedora 官方仓库；
-# avdec_h264 作为备选（包更大，不强拉）。
-Recommends:     gstreamer1-plugin-openh264
-Suggests:       gstreamer1-plugin-libav
 Requires:       systemd
 # systemd 单元用 SupplementaryGroups=video 访问 /dev/dri/card*
 Requires(pre):  shadow-utils
@@ -65,16 +58,17 @@ Command line client for the Liuguang wallpaper daemon.
 %setup -q
 
 %build
-# --offline 配合 tarball 内的 vendor/ 与 .cargo/config.toml，构建机无需联网。
-export CARGO_HOME="${CARGO_HOME:-$PWD/.cargo-home}"
-cargo build --release --offline \
-    -p liuguang -p liuguangctl \
-    --features liuguang/gstreamer
+zig build \
+    --cache-dir .zig-rpm-cache \
+    --global-cache-dir .zig-rpm-global \
+    --prefix out \
+    -Doptimize=ReleaseFast \
+    -Dgui=false
 
 %install
 install -d %{buildroot}%{_bindir}
-install -m 0755 target/release/liuguang    %{buildroot}%{_bindir}/liuguang
-install -m 0755 target/release/liuguangctl %{buildroot}%{_bindir}/liuguangctl
+install -m 0755 out/bin/liuguang    %{buildroot}%{_bindir}/liuguang
+install -m 0755 out/bin/liuguangctl %{buildroot}%{_bindir}/liuguangctl
 
 install -d %{buildroot}%{_unitdir}
 # 单元文件里 ExecStart 写的是 /usr/bin/liuguang；RPM 用 %{_bindir} 替换，
@@ -162,6 +156,10 @@ install -d %{buildroot}/srv/wallpapers/videos
 %{_bindir}/liuguangctl
 
 %changelog
+* Mon Dec 07 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.4.0-1
+- Complete Zig 0.17.1 zero-copy rewrite for liuguang daemon, liuguangctl CLI/TUI, and ZUI/Vulkan 1.3 GUI
+- Vendor deps/zui and Wayland/wlr protocol XMLs in-tree for self-contained offline builds
+- Add async library scanning, full HDR/encoder transcode pipeline with automatic cache hits, comment-preserving config writes, and bidirectional Rust v0.3.7 IPC compatibility
 * Thu Dec 03 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.3.7-1
 - vaapi/vulkan: filter Vulkan ICDs at single-threaded startup to exclude software rasterizers (lvp/libLLVM) and narrow to the display GPU vendor; skip startup `vainfo` probe when Vulkan Video is available; cap `VulkanExportPool` `MAX_SLOTS=3` with lowest-free slot reuse and 10 s idle slot shrinking
 - daemon/stability: keep full-resolution cover-fitted CPU snapshots across fullscreen, maximized, and screen-off pause unloads for zero-black-screen resume, narrow occluded resume polling to 150 ms, park re-paused in-flight video builds cleanly, add optional `performance.pause_on_maximized`, fix `status.decoder` label (`vulkan:<codec>(dmabuf)`), and set `MALLOC_TRIM_THRESHOLD_/MALLOC_MMAP_THRESHOLD_=131072` in systemd units

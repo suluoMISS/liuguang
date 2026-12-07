@@ -30,6 +30,17 @@ pub const HyprMon = struct {
         return self.name[0..self.name_len];
     }
 };
+pub const WlOutState = struct {
+    fullscreen: bool = false,
+    maximized: bool = false,
+    dpms_off: bool = false,
+};
+pub const CpuPressureReading = struct {
+    active: bool = false,
+    percent: f64 = 0.0,
+    source: []const u8 = "psi",
+    shedding: bool = false,
+};
 /// Event-driven Hyprland .socket2.sock + ground-truth .socket.sock + lazy sysfs resource policy monitor.
 /// Zero subprocesses, zero background threads, 0 Hz when paused or static image.
 pub const PolicyMonitor = struct {
@@ -49,6 +60,7 @@ pub const PolicyMonitor = struct {
     game_running: bool = false,
     gpu_pressure: bool = false,
     cpu_pressure: bool = false,
+    cpu_reading: CpuPressureReading = .{},
     prev_cpu_ticks: u64 = 0,
     prev_cpu_ns: u64 = 0,
     self_cpu_pct: f64 = 0.0,
@@ -224,7 +236,13 @@ pub const PolicyMonitor = struct {
         } else {
             self.gpu_pressure = false;
         }
-        self.cpu_pressure = if (config.reduce_load_on_cpu_pressure) readCpuPsiHigh() else false;
+        if (config.reduce_load_on_cpu_pressure) {
+            self.cpu_reading = sampleCpuPressure();
+            self.cpu_pressure = self.cpu_reading.shedding;
+        } else {
+            self.cpu_reading = .{};
+            self.cpu_pressure = false;
+        }
     }
     pub fn sampleSelfCpu(self: *PolicyMonitor) void {
         const now = core.loop.monoNs();
@@ -242,8 +260,9 @@ pub const PolicyMonitor = struct {
             self.prev_cpu_ns = now;
         }
     }
-    pub fn pauseReasonForOutput(self: *const PolicyMonitor, config: *const cfg.Config, output_name: []const u8) ?[]const u8 {
-        if (config.pause_when_display_off and self.display_off) return "display_off";
+    pub fn pauseReasonForChannel(self: *const PolicyMonitor, config: *const cfg.Config, output_name: []const u8, wl_state: ?WlOutState) ?[]const u8 {
+        const dpms_off = if (wl_state) |ws| ws.dpms_off else self.display_off;
+        if (config.pause_when_display_off and dpms_off) return "display_off";
         if (self.hyprAuthoritative()) {
             var matched = false;
             for (self.hypr_mons[0..self.hypr_mon_cnt]) |*m| {
@@ -259,13 +278,18 @@ pub const PolicyMonitor = struct {
                 if (config.pause_on_maximized and self.hypr_maximized) return "maximized";
             }
         } else {
-            if (config.pause_on_fullscreen and self.wl_fullscreen) return "fullscreen";
-            if (config.pause_on_maximized and self.wl_maximized) return "maximized";
+            const fs = if (wl_state) |ws| ws.fullscreen else self.wl_fullscreen;
+            const mx = if (wl_state) |ws| ws.maximized else self.wl_maximized;
+            if (config.pause_on_fullscreen and fs) return "fullscreen";
+            if (config.pause_on_maximized and mx) return "maximized";
         }
         if (config.detect_games and self.game_running) return "game_running";
         if (config.pause_on_battery and self.on_battery) return "battery";
         if (self.gpu_pressure) return "gpu_memory";
         return null;
+    }
+    pub fn pauseReasonForOutput(self: *const PolicyMonitor, config: *const cfg.Config, output_name: []const u8) ?[]const u8 {
+        return self.pauseReasonForChannel(config, output_name, null);
     }
     pub fn pauseReason(self: *const PolicyMonitor, config: *const cfg.Config) ?[]const u8 {
         return self.pauseReasonForOutput(config, "");
@@ -462,23 +486,24 @@ fn readNvmlVramPct() ?u32 {
     if (f(nvml_dev, &mem) != 0 or mem.total == 0) return null;
     return @intCast(@min(100, (mem.used * 100) / mem.total));
 }
-fn readCpuPsiHigh() bool {
+pub fn sampleCpuPressure() CpuPressureReading {
     var buf: [256]u8 = undefined;
     if (readSmallFile("/proc/pressure/cpu", &buf)) |text| {
         if (std.mem.indexOf(u8, text, "avg10=")) |idx| {
             const rest = text[idx + 6 ..];
             const end = std.mem.indexOfScalar(u8, rest, ' ') orelse rest.len;
-            const v = std.fmt.parseFloat(f64, rest[0..end]) catch 0.0;
-            return v >= 40.0;
+            const v = std.math.clamp(std.fmt.parseFloat(f64, rest[0..end]) catch 0.0, 0.0, 100.0);
+            return .{ .active = true, .percent = v, .source = "psi", .shedding = v >= 40.0 };
         }
     }
     if (readSmallFile("/proc/loadavg", &buf)) |la| {
         const sp = std.mem.indexOfScalar(u8, la, ' ') orelse la.len;
         const load1 = std.fmt.parseFloat(f64, la[0..sp]) catch 0.0;
         const cpus: f64 = @floatFromInt(@max(1, std.Thread.getCpuCount() catch 4));
-        return load1 >= cpus * 1.25;
+        const pct = std.math.clamp((load1 / cpus) * 100.0, 0.0, 100.0);
+        return .{ .active = true, .percent = pct, .source = "loadavg", .shedding = load1 >= cpus * 1.25 };
     }
-    return false;
+    return .{};
 }
 fn readSelfCpuTicks() u64 {
     var buf: [512]u8 = undefined;
@@ -523,6 +548,48 @@ pub fn readDirSizeBytes(_: std.mem.Allocator, dir_path: []const u8) u64 {
         }
     }
     return total;
+}
+pub fn pruneDirToBudget(gpa: std.mem.Allocator, dir_path: []const u8, max_bytes: u64, keep_path: ?[]const u8) void {
+    if (max_bytes == 0) return;
+    const total = readDirSizeBytes(gpa, dir_path);
+    if (total <= max_bytes) return;
+    var zbuf: [4096]u8 = undefined;
+    const z = pg.toZ(&zbuf, dir_path) catch return;
+    const dp = opendir(z.ptr) orelse return;
+    defer _ = closedir(dp);
+    const Entry = struct { name: []u8, mtime: i64, size: u64 };
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const aa = arena.allocator();
+    var list: std.ArrayList(Entry) = .empty;
+    defer list.deinit(gpa);
+    const trimmed = std.mem.trimEnd(u8, dir_path, "/");
+    var pbuf: [4096]u8 = undefined;
+    while (readdir(dp)) |ent| {
+        const name = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
+        if (name.len == 0 or name[0] == '.') continue;
+        if (std.mem.indexOf(u8, name, ".part") != null or std.mem.indexOf(u8, name, ".tmp.") != null) continue;
+        const fp = pg.fmtZ(&pbuf, "{s}/{s}", .{ trimmed, name }) catch continue;
+        if (keep_path) |kp| if (std.mem.eql(u8, kp, fp)) continue;
+        var stx: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, fp.ptr, 0, .{ .TYPE = true, .SIZE = true, .MTIME = true }, &stx)) != .SUCCESS) continue;
+        if ((stx.mode & linux.S.IFMT) != linux.S.IFREG) continue;
+        const stored = pg.fmtInto(aa, "{s}", .{fp}) catch continue;
+        list.append(gpa, .{ .name = stored, .mtime = stx.mtime.sec, .size = stx.size }) catch break;
+    }
+    std.mem.sort(Entry, list.items, {}, struct {
+        fn lt(_: void, a: Entry, b: Entry) bool {
+            return a.mtime < b.mtime;
+        }
+    }.lt);
+    var cur = total;
+    for (list.items) |it| {
+        if (cur <= max_bytes) break;
+        const zp = pg.toZ(&pbuf, it.name) catch continue;
+        if (linux.errno(linux.unlink(zp.ptr)) == .SUCCESS) {
+            cur -|= it.size;
+        }
+    }
 }
 pub fn readSelfRssKb() u64 {
     var buf: [128]u8 = undefined;

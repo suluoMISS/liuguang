@@ -1,16 +1,11 @@
 #!/usr/bin/env bash
-# Liuguang feature 矩阵 —— **默认回归门槛**（不是可选项）
+# Liuguang 目标组合构建矩阵（Zig 0.17.1）
 #
-# 为什么必须单独跑：
-#   `gstreamer` 是 `liuguang-media` 的**非默认** feature，`gles` 是
-#   `liuguang-render` 的非默认 feature。因此
-#       cargo test/clippy --workspace          （不带 --features）
-#   根本不编译真实视频链路与 GPU 转场链路，无法覆盖真实播放路径。
-#
-# 输出约定（供人/CI 直接读）：
-#   [阶段] 默认 feature 全绿        —— 只证明默认构型
-#   [阶段] feature 矩阵全绿         —— 证明 gstreamer/gles 构型
-#   两者都要出现才允许判定"全绿"。
+# 验证各独立发行构型都能单独编译与通过单元测试：
+#   1. ctl-only（最小客户端 / 服务器 SSH 管理端，仅依赖 libc）
+#   2. daemon-only（无头 DRM-KMS / Wayland 守护进程，不拉 GUI 依赖）
+#   3. gui-only（ZUI / Vulkan 1.3 控制面板）
+#   4. ReleaseFast 全量集成构建
 #
 # 用法：scripts/feature-matrix.sh
 set -euo pipefail
@@ -18,33 +13,29 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
 
-if [ -z "${CARGO_HOME:-}" ] && [ -d "$ROOT/.cargo-home" ]; then
-  export CARGO_HOME="$ROOT/.cargo-home"
-fi
-
-fail() {
-  echo "❌ feature 矩阵失败：$*" >&2
-  exit 1
+run_zig() {
+  if [ -x "$ROOT/dev.sh" ]; then
+    "$ROOT/dev.sh" zig "$@"
+  else
+    zig "$@"
+  fi
 }
 
-# 每个构型都必须编译**测试目标**（--all-targets），否则测试代码里的
-# feature 门控分支不会被编译，等于没检查。
 echo "──────────────────────────────────────────────────────────────"
-echo "[矩阵 1/4] liuguang-media --features gstreamer：测试"
-CARGO_HOME="${CARGO_HOME:-}" cargo test -p liuguang-media --features gstreamer
+echo "[矩阵 1/4] ctl-only（-Ddaemon=false -Dgui=false test）"
+run_zig build -Ddaemon=false -Dgui=false test
 
 echo "──────────────────────────────────────────────────────────────"
-echo "[矩阵 2/4] liuguang-media --features gstreamer：clippy -D warnings"
-CARGO_HOME="${CARGO_HOME:-}" cargo clippy -p liuguang-media --features gstreamer --all-targets -- -D warnings
+echo "[矩阵 2/4] daemon-only（-Dctl=false -Dgui=false test）"
+run_zig build -Dctl=false -Dgui=false test
 
 echo "──────────────────────────────────────────────────────────────"
-echo "[矩阵 3/4] liuguang --features gstreamer：编译（真实视频链路接线）"
-CARGO_HOME="${CARGO_HOME:-}" cargo check -p liuguang --features gstreamer
+echo "[矩阵 3/4] gui-only（-Ddaemon=false -Dctl=false test）"
+run_zig build -Ddaemon=false -Dctl=false test
 
 echo "──────────────────────────────────────────────────────────────"
-echo "[矩阵 4/4] liuguang-render --features gles：测试 + clippy"
-CARGO_HOME="${CARGO_HOME:-}" cargo test -p liuguang-render --features gles
-CARGO_HOME="${CARGO_HOME:-}" cargo clippy -p liuguang-render --features gles --all-targets -- -D warnings
+echo "[矩阵 4/4] ReleaseFast 全量构建（daemon + ctl + gui）"
+run_zig build -Doptimize=ReleaseFast
 
 echo "──────────────────────────────────────────────────────────────"
-echo "✅ feature 矩阵全绿（gstreamer + gles 构型均已编译/测试/静态检查）"
+echo "✅ 构建矩阵全绿（ctl / daemon / gui 独立构建与 ReleaseFast 全量构建均通过）"

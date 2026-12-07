@@ -7,6 +7,7 @@ const zui = @import("zui");
 const c = @import("c");
 const Persona = core.persona.Persona;
 const loop = core.loop;
+const ju = core.json_util;
 const window_mod = @import("window.zig");
 const ui_mod = @import("ui.zig");
 const state_mod = @import("state.zig");
@@ -46,18 +47,6 @@ const help_text_en =
     \\               [--demo-apply ITEM] [--self-test]
     \\
 ;
-fn takeGuiOpt(argv: []const []const u8, idx: *usize, flag: []const u8) ??[]const u8 {
-    const a = argv[idx.*];
-    if (std.mem.eql(u8, a, flag)) {
-        if (idx.* + 1 >= argv.len) return @as(?[]const u8, null);
-        idx.* += 1;
-        return @as(?[]const u8, argv[idx.*]);
-    }
-    if (std.mem.startsWith(u8, a, flag) and a.len > flag.len and a[flag.len] == '=') {
-        return @as(?[]const u8, a[flag.len + 1 ..]);
-    }
-    return null;
-}
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());
@@ -79,15 +68,15 @@ pub fn main(init: std.process.Init) !u8 {
         const a = argv[i];
         if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help") or std.mem.eql(u8, a, "help")) {
             want_help = true;
-        } else if (takeGuiOpt(argv, &i, "--lang")) |v| {
+        } else if (core.config.takeOpt(argv, &i, "--lang")) |v| {
             lang_arg = v orelse return 2;
-        } else if (takeGuiOpt(argv, &i, "--persona")) |v| {
+        } else if (core.config.takeOpt(argv, &i, "--persona")) |v| {
             persona_arg = v orelse return 2;
-        } else if (takeGuiOpt(argv, &i, "--socket")) |v| {
+        } else if (core.config.takeOpt(argv, &i, "--socket")) |v| {
             sock_ov = v orelse return 2;
-        } else if (takeGuiOpt(argv, &i, "--config")) |v| {
+        } else if (core.config.takeOpt(argv, &i, "--config")) |v| {
             cfg_ov = v orelse return 2;
-        } else if (takeGuiOpt(argv, &i, "--open-page")) |v| {
+        } else if (core.config.takeOpt(argv, &i, "--open-page")) |v| {
             open_page = state_mod.Page.parse(v orelse return 2) orelse return 2;
         } else if (std.mem.eql(u8, a, "--show-shortcuts")) {
             show_shortcuts = true;
@@ -97,13 +86,13 @@ pub fn main(init: std.process.Init) !u8 {
             frosted_ov = true;
         } else if (std.mem.eql(u8, a, "--no-frosted-glass")) {
             frosted_ov = false;
-        } else if (takeGuiOpt(argv, &i, "--scroll-y")) |v| {
+        } else if (core.config.takeOpt(argv, &i, "--scroll-y")) |v| {
             scroll_y_ov = std.fmt.parseFloat(f32, v orelse return 2) catch return 2;
-        } else if (takeGuiOpt(argv, &i, "--dump-layout")) |v| {
+        } else if (core.config.takeOpt(argv, &i, "--dump-layout")) |v| {
             dump_layout_path = v orelse return 2;
-        } else if (takeGuiOpt(argv, &i, "--demo-prepare")) |v| {
+        } else if (core.config.takeOpt(argv, &i, "--demo-prepare")) |v| {
             demo_prepare = v orelse return 2;
-        } else if (takeGuiOpt(argv, &i, "--demo-apply")) |v| {
+        } else if (core.config.takeOpt(argv, &i, "--demo-apply")) |v| {
             demo_apply = v orelse return 2;
         } else {
             const l = core.locale.resolve(lang_arg, "system", init.environ_map);
@@ -155,16 +144,31 @@ pub fn main(init: std.process.Init) !u8 {
         st.scrollPtr(.settings).setImmediate(sy);
         st.scrollPtr(.lib).setImmediate(sy);
     }
-    const win = try window_mod.Window.create(
+    const win = window_mod.Window.create(
         gpa,
         @intCast(st.prefs.window_width),
         @intCast(st.prefs.window_height),
         st.prefs.frosted_glass,
-    );
+    ) catch |err| {
+        const msg = if (err == error.WaylandConnect)
+            core.locale.pick(
+                st.lang,
+                "liuguang-gui: 无法连接到 Wayland 合成器（需要 Wayland 会话；纯 X11/TTY 环境请使用 `liuguangctl tui`）。\n",
+                "liuguang-gui: failed to connect to Wayland compositor (requires a Wayland session; use `liuguangctl tui` on X11/TTY).\n",
+            )
+        else
+            core.locale.pick(
+                st.lang,
+                "liuguang-gui: 图形窗口初始化失败（可在终端中使用 `liuguangctl tui`）。\n",
+                "liuguang-gui: window initialization failed (you can use `liuguangctl tui` in a terminal).\n",
+            );
+        _ = linux.write(2, msg.ptr, msg.len);
+        return 1;
+    };
     defer win.deinit();
     win.setTitle(if (st.lang == .zh) "流光" else "Liuguang");
     if (st.prefs.window_maximized and dump_layout_path == null) win.setMaximized(true);
-    const worker = try ipc_worker.IpcWorker.spawn(gpa, init.io, st.socket_path, st.lang);
+    const worker = try ipc_worker.IpcWorker.spawn(gpa, init.io, st.socket_path, st.config_path, st.lang);
     defer worker.deinit();
     worker.enqueue(.{ .kind = .refresh_all, .urgent = true });
     if (st.persona == .user) worker.enqueue(.{ .kind = .query_service, .urgent = false });
@@ -210,7 +214,7 @@ pub fn main(init: std.process.Init) !u8 {
                 const frame_ns = loop.monoNs();
                 const at = win.atlas.?;
                 if (!icon_uploaded) {
-                    uploadAppIcon(gpa, at);
+                    uploadAppIcon(gpa, at, init.environ_map);
                     icon_uploaded = true;
                 }
                 const scene = cv.scene(0);
@@ -231,6 +235,9 @@ pub fn main(init: std.process.Init) !u8 {
                     ui.begin();
                     pages.buildAll(&ui, &st, worker, frame_ns);
                     ui.end();
+                    if (st.focused != .none) if (st.ime_rect) |ir| {
+                        win.setImeCursorRect(@intFromFloat(@max(0.0, ir.x)), @intFromFloat(@max(0.0, ir.y)), @intFromFloat(@max(1.0, ir.w)), @intFromFloat(@max(1.0, ir.h)));
+                    };
                     applyAllScrollMotions(&st, scene, frame_ns);
                     ui_dumped = ui;
                 }
@@ -338,9 +345,10 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn uploadAppIcon(gpa: std.mem.Allocator, at: *zui.Atlas) void {
+fn uploadAppIcon(gpa: std.mem.Allocator, at: *zui.Atlas, env: *const std.process.Environ.Map) void {
     var exe_buf: [512]u8 = undefined;
     var rel_buf: [600]u8 = undefined;
+    var xdg_buf: [600]u8 = undefined;
     var rel_icon: ?[]const u8 = null;
     const rc = linux.readlink("/proc/self/exe", &exe_buf, exe_buf.len);
     if (linux.errno(rc) == .SUCCESS and rc > 0) {
@@ -349,8 +357,17 @@ fn uploadAppIcon(gpa: std.mem.Allocator, at: *zui.Atlas) void {
             rel_icon = std.fmt.bufPrint(&rel_buf, "{s}/../share/icons/hicolor/256x256/apps/liuguang.png", .{exe[0..slash]}) catch null;
         }
     }
+    const xdg_icon: ?[]const u8 = if (env.get("XDG_DATA_HOME")) |xd|
+        (if (xd.len > 0) std.fmt.bufPrint(&xdg_buf, "{s}/icons/hicolor/256x256/apps/liuguang.png", .{std.mem.trimEnd(u8, xd, "/")}) catch null else null)
+    else if (env.get("HOME")) |h|
+        std.fmt.bufPrint(&xdg_buf, "{s}/.local/share/icons/hicolor/256x256/apps/liuguang.png", .{std.mem.trimEnd(u8, h, "/")}) catch null
+    else
+        null;
     const candidates = [_]?[]const u8{
-        rel_icon,                                             "/home/bintis/Code/liuguang/packaging/icons/liuguang-256.png", "packaging/icons/liuguang-256.png",
+        rel_icon,
+        xdg_icon,
+        "packaging/icons/liuguang-256.png",
+        "/usr/local/share/icons/hicolor/256x256/apps/liuguang.png",
         "/usr/share/icons/hicolor/256x256/apps/liuguang.png",
     };
     for (candidates) |opt_p| {
@@ -462,7 +479,12 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
             st.scrollbar_drag_slot = .none;
         },
         .ime_commit => |txt| {
+            st.preedit_len = 0;
             appendFocusedText(st, txt);
+            win.dirty = true;
+        },
+        .ime_preedit => |txt| {
+            st.setPreedit(txt);
             win.dirty = true;
         },
         .scroll => |sc_ev| {
@@ -493,8 +515,7 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                     st.search_len = 0;
                     st.rebuildFiltered();
                 }
-                st.focused = .none;
-                st.search_focused = false;
+                st.clearFocus();
                 return;
             }
             if (k.sym == 0xffbe) {
@@ -512,8 +533,7 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 } else if (k.ctrl and (k.sym == 'u' or k.sym == 'U')) {
                     clearFocusedText(st);
                 } else if (k.sym == 0xff0d) {
-                    st.focused = .none;
-                    st.search_focused = false;
+                    st.clearFocus();
                 } else if (k.text.len > 0 and k.text[0] >= 0x20) appendFocusedText(st, k.text);
                 return;
             }
@@ -576,8 +596,7 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
             if (p.id != pages.ID_LIB_SEARCH and p.id != pages.ID_SET_SRC_PATH and p.id != pages.ID_PL_NAME_INPUT and
                 p.id != pages.ID_SET_VAAPI_INPUT and p.id != pages.ID_SET_GAMES_INPUT and p.id != pages.ID_SET_IGNORE_INPUT)
             {
-                st.focused = .none;
-                st.search_focused = false;
+                st.clearFocus();
             }
             if (p.id != pages.ID_HDR_FPS) st.show_telemetry = false;
             if (p.id >= pages.ID_PL_ENT_DEL_BASE) {
@@ -892,13 +911,8 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 },
                 pages.ID_SET_APPLY => {
                     applyTextBuffersToConfig(st);
-                    st.config.saveAtomic(st.gpa, st.config_path) catch {};
                     st.settings_dirty = false;
-                    var mb: std.Io.Writer.Allocating = .init(st.gpa);
-                    errdefer mb.deinit();
-                    mb.writer.print("{{\"hdr_tonemap\":\"{s}\",\"hdr_peak_nits\":{d},\"transcode_encoder\":\"{s}\"}}", .{ st.config.hdr_tonemap, st.config.hdr_peak_nits, st.config.transcode_encoder }) catch {};
-                    if (mb.toOwnedSlice()) |md| worker.enqueue(.{ .kind = .set_media_options, .arg1 = md, .urgent = true }) else |_| mb.deinit();
-                    worker.enqueue(.{ .kind = .reload, .urgent = true });
+                    enqueueApplySettings(st, worker);
                 },
                 pages.ID_SET_RELOAD => {
                     if (core.config.Config.loadFile(st.gpa, st.config_path)) |nc| {
@@ -1103,6 +1117,57 @@ fn splitCsvInto(gpa: std.mem.Allocator, conf: *core.config.Config, list: *std.Ar
         if (t.len > 0) if (conf.intern(t)) |d| list.append(gpa, d) catch {} else |_| {};
     }
 }
+fn enqueueApplySettings(st: *const state_mod.AppState, worker: *ipc_worker.IpcWorker) void {
+    const co = &st.config;
+    var sb: std.Io.Writer.Allocating = .init(st.gpa);
+    const w = &sb.writer;
+    const ok = blk: {
+        w.print(
+            "{{\"slideshow_interval_seconds\":{d},\"pause_on_fullscreen\":{},\"pause_when_display_off\":{},\"detect_games\":{},\"pause_on_battery\":{},\"reduce_load_on_cpu_pressure\":{},\"pause_when_gpu_memory_above\":{d},\"resume_when_gpu_memory_below\":{d},\"hdr_peak_nits\":{d}",
+            .{
+                co.slideshow_interval_seconds,  co.pause_on_fullscreen,         co.pause_when_display_off,       co.detect_games,  co.pause_on_battery,
+                co.reduce_load_on_cpu_pressure, co.pause_when_gpu_memory_above, co.resume_when_gpu_memory_below, co.hdr_peak_nits,
+            },
+        ) catch break :blk false;
+        w.writeAll(",\"video_dmabuf_rgb\":") catch break :blk false;
+        core.config.writeJsonStr(w, co.video_dmabuf_rgb) catch break :blk false;
+        w.writeAll(",\"video_vaapi\":") catch break :blk false;
+        core.config.writeJsonStr(w, co.video_vaapi) catch break :blk false;
+        w.writeAll(",\"hdr_tonemap\":") catch break :blk false;
+        core.config.writeJsonStr(w, co.hdr_tonemap) catch break :blk false;
+        w.writeAll(",\"transcode_encoder\":") catch break :blk false;
+        core.config.writeJsonStr(w, co.transcode_encoder) catch break :blk false;
+        w.writeAll(",\"game_processes\":[") catch break :blk false;
+        for (co.game_processes.items, 0..) |gp, gi| {
+            if (gi > 0) w.writeByte(',') catch break :blk false;
+            core.config.writeJsonStr(w, gp) catch break :blk false;
+        }
+        w.writeAll("],\"game_ignore_processes\":[") catch break :blk false;
+        for (co.game_ignore_processes.items, 0..) |gp, gi| {
+            if (gi > 0) w.writeByte(',') catch break :blk false;
+            core.config.writeJsonStr(w, gp) catch break :blk false;
+        }
+        w.writeAll("]}") catch break :blk false;
+        break :blk true;
+    };
+    if (!ok) {
+        sb.deinit();
+        return;
+    }
+    const settings_json = sb.toOwnedSlice() catch {
+        sb.deinit();
+        return;
+    };
+    const media_opts = core.pathguard.fmtInto(
+        st.gpa,
+        "{{\"hdr_tonemap\":\"{s}\",\"hdr_peak_nits\":{d},\"transcode_encoder\":\"{s}\"}}",
+        .{ co.hdr_tonemap, co.hdr_peak_nits, co.transcode_encoder },
+    ) catch {
+        st.gpa.free(settings_json);
+        return;
+    };
+    worker.enqueue(.{ .kind = .apply_settings, .arg1 = settings_json, .arg2 = media_opts, .urgent = true });
+}
 fn saveSelectedPlaylist(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker) void {
     const pi = st.selected_playlist_idx orelse return;
     if (pi >= st.playlists.items.len) return;
@@ -1218,19 +1283,19 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
                     if (it != .object) continue;
                     const co = it.object;
                     var ch: state_mod.ChannelInfo = .{
-                        .output = jStr(co, "output", "DP-1"),
-                        .state = jStr(co, "state", "Idle"),
-                        .media = if (co.get("media")) |mv| if (mv == .string) mv.string else null else null,
-                        .mode = jStr(co, "mode", "preferred"),
-                        .decoder = jStr(co, "decoder", "vaapi"),
-                        .paused = jBool(co, "paused"),
-                        .pinned = jBool(co, "pinned"),
-                        .pause_reason = if (co.get("pause_reason")) |rv| if (rv == .string) rv.string else null else null,
+                        .output = ju.getStr(co, "output", "DP-1"),
+                        .state = ju.getStr(co, "state", "Idle"),
+                        .media = ju.getOptStr(co, "media"),
+                        .mode = ju.getStr(co, "mode", "preferred"),
+                        .decoder = ju.getStr(co, "decoder", "vaapi"),
+                        .paused = ju.getBool(co, "paused"),
+                        .pinned = ju.getBool(co, "pinned"),
+                        .pause_reason = ju.getOptStr(co, "pause_reason"),
                     };
                     if (co.get("video")) |vv| if (vv == .object) {
-                        ch.present_ok = jU64(vv.object, "present_ok");
-                        ch.present_total = jU64(vv.object, "presented");
-                        ch.fps = jF64(vv.object, "fps");
+                        ch.present_ok = ju.getU64(vv.object, "present_ok");
+                        ch.present_total = ju.getU64(vv.object, "presented");
+                        ch.fps = ju.videoFps(vv.object);
                         st.fps = ch.fps;
                     };
                     st.channels.append(gpa, ch) catch {};
@@ -1269,28 +1334,22 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
                 if (it != .object) continue;
                 const mo = it.object;
                 var item: state_mod.MediaItem = .{
-                    .id = jStr(mo, "id", ""),
-                    .name = jStr(mo, "name", ""),
-                    .path = jStr(mo, "path", ""),
-                    .kind = jStr(mo, "kind", "image"),
-                    .size_bytes = jU64(mo, "size_bytes"),
-                    .modified_unix = @intCast(jU64(mo, "modified_unix")),
+                    .id = ju.getStr(mo, "id", ""),
+                    .name = ju.getStr(mo, "name", ""),
+                    .path = ju.getStr(mo, "path", ""),
+                    .kind = ju.getStr(mo, "kind", "image"),
+                    .size_bytes = ju.getU64(mo, "size_bytes"),
+                    .modified_unix = @intCast(ju.getU64(mo, "modified_unix")),
                 };
                 if (mo.get("details")) |dv| if (dv == .object) {
-                    item.width = @intCast(jU64(dv.object, "width"));
-                    item.height = @intCast(jU64(dv.object, "height"));
-                    item.fps_millihz = @intCast(jU64(dv.object, "fps_millihz"));
-                    item.duration_ms = jU64(dv.object, "duration_ms");
-                    if (dv.object.get("codec")) |v| if (v == .string) {
-                        item.codec = v.string;
-                    };
-                    if (dv.object.get("pix_fmt")) |v| if (v == .string) {
-                        item.pix_fmt = v.string;
-                    };
+                    item.width = @intCast(ju.getU64(dv.object, "width"));
+                    item.height = @intCast(ju.getU64(dv.object, "height"));
+                    item.fps_millihz = @intCast(ju.getU64(dv.object, "fps_millihz"));
+                    item.duration_ms = ju.getU64(dv.object, "duration_ms");
+                    if (ju.getOptStr(dv.object, "codec")) |v| item.codec = v;
+                    if (ju.getOptStr(dv.object, "pix_fmt")) |v| item.pix_fmt = v;
                 };
-                if (mo.get("compat")) |v| if (v == .string) {
-                    item.compat = v.string;
-                };
+                if (ju.getOptStr(mo, "compat")) |v| item.compat = v;
                 st.media.append(gpa, item) catch {};
             }
             st.rebuildFiltered();
@@ -1331,8 +1390,8 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
             for (arr.array.items) |it| {
                 if (it != .object) continue;
                 const so = it.object;
-                const sid = jStr(so, "id", "");
-                st.sources.append(gpa, .{ .id = sid, .path = jStr(so, "path", sid), .kind = jStr(so, "kind", "image") }) catch {};
+                const sid = ju.getStr(so, "id", "");
+                st.sources.append(gpa, .{ .id = sid, .path = ju.getStr(so, "path", sid), .kind = ju.getStr(so, "kind", "image") }) catch {};
             }
         },
         .playlists_json => |raw| {
@@ -1359,18 +1418,18 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
                 if (it != .object) continue;
                 const po = it.object;
                 var pl: state_mod.PlaylistItem = .{
-                    .id = jStr(po, "id", ""),
-                    .name = jStr(po, "name", ""),
-                    .order = jStr(po, "mode", jStr(po, "order", "sequential")),
-                    .interval_seconds = @max(1, jU64(po, "interval_seconds")),
-                    .video_end = jStr(po, "on_video_end", jStr(po, "video_end", "next")),
-                    .avoid_repeat = if (po.get("no_repeat") != null) jBool(po, "no_repeat") else jBool(po, "avoid_repeat"),
-                    .output = if (po.get("output")) |ov| if (ov == .string) ov.string else null else null,
+                    .id = ju.getStr(po, "id", ""),
+                    .name = ju.getStr(po, "name", ""),
+                    .order = ju.getStr(po, "mode", ju.getStr(po, "order", "sequential")),
+                    .interval_seconds = @max(1, ju.getU64(po, "interval_seconds")),
+                    .video_end = ju.getStr(po, "on_video_end", ju.getStr(po, "video_end", "next")),
+                    .avoid_repeat = if (po.get("no_repeat") != null) ju.getBool(po, "no_repeat") else ju.getBool(po, "avoid_repeat"),
+                    .output = ju.getOptStr(po, "output"),
                 };
                 if (po.get("entries")) |ev| if (ev == .array) {
                     for (ev.array.items) |e| {
                         if (e == .string) pl.entries.append(gpa, e.string) catch {} else if (e == .object) {
-                            const ms = jStr(e.object, "media_id", jStr(e.object, "path", ""));
+                            const ms = ju.getStr(e.object, "media_id", ju.getStr(e.object, "path", ""));
                             if (ms.len > 0) pl.entries.append(gpa, ms) catch {};
                         }
                     }
@@ -1387,12 +1446,21 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
             const mo = parseResObjArena(arena.allocator(), raw) orelse return;
-            const f = jF64(mo, "fps");
+            const f = ju.getF64(mo, "fps");
             if (f > 0.5) st.fps = f;
-            st.cpu_pct = jF64(mo, "cpu_percent");
-            st.rss_bytes = if (mo.get("mem_bytes") != null) jU64(mo, "mem_bytes") else jU64(mo, "rss_bytes");
-            st.thumb_disk_bytes = if (mo.get("thumb_disk_bytes") != null) jU64(mo, "thumb_disk_bytes") else jU64(mo, "thumb_cache_bytes");
-            st.transcode_disk_bytes = if (mo.get("transcode_disk_bytes") != null) jU64(mo, "transcode_disk_bytes") else jU64(mo, "transcode_cache_bytes");
+            st.cpu_pct = ju.getF64(mo, "cpu_percent");
+            st.rss_bytes = ju.metricsMemBytes(mo);
+            st.thumb_disk_bytes = ju.metricsCacheBytes(mo, "thumb_disk_bytes", "thumb_cache_bytes");
+            st.transcode_disk_bytes = ju.metricsCacheBytes(mo, "transcode_disk_bytes", "transcode_cache_bytes");
+        },
+        .settings_json => |raw| {
+            defer gpa.free(raw);
+            if (st.settings_dirty) return;
+            var arena = std.heap.ArenaAllocator.init(gpa);
+            defer arena.deinit();
+            const so = parseResObjArena(arena.allocator(), raw) orelse return;
+            state_mod.applySettingsObj(gpa, &st.config, so);
+            st.syncTextBuffersFromConfig();
         },
         .service_state => |ss| {
             st.svc_enabled = ss.enabled;
@@ -1426,24 +1494,6 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
         },
         .toast => |kind| setToast(st, kind),
     }
-}
-
-fn jStr(o: std.json.ObjectMap, k: []const u8, fb: []const u8) []const u8 {
-    return if (o.get(k)) |v| (if (v == .string) v.string else fb) else fb;
-}
-fn jBool(o: std.json.ObjectMap, k: []const u8) bool {
-    return if (o.get(k)) |v| (if (v == .bool) v.bool else false) else false;
-}
-fn jU64(o: std.json.ObjectMap, k: []const u8) u64 {
-    return if (o.get(k)) |v| (if (v == .integer and v.integer > 0) @intCast(v.integer) else 0) else 0;
-}
-fn jF64(o: std.json.ObjectMap, k: []const u8) f64 {
-    const v = o.get(k) orelse return 0.0;
-    return switch (v) {
-        .float => v.float,
-        .integer => @floatFromInt(v.integer),
-        else => 0.0,
-    };
 }
 
 test {

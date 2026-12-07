@@ -1,26 +1,45 @@
-# Liuguang 的 GTK4 图形界面（Arch Linux）
+# Liuguang 的 ZUI / Vulkan 1.3 图形控制面板（Arch Linux）
 #
-# 为什么是**单独的包**：GUI 要 GTK4（几十兆依赖），而守护进程/CLI 必须能在没有
-# GTK 的服务器上安装与运行；GUI 本身也不在 cargo workspace 里
-# （见 docs/ARCHITECTURE.md §9.1）。
+# 为什么是**单独的包**：GUI 需要 Vulkan 1.3 + FreeType/HarfBuzz/Fontconfig/libxkbcommon，
+# 而守护进程/CLI 必须能在无桌面图形栈的服务器上独立安装运行。
 #
 # 用法（在 `packaging/arch/gui/` 目录里）：
 #
 #   BUILDDIR="$PWD/../../../.work/archpkg-gui" PKGDEST="$PWD/../../../dist/arch" \
 #     makepkg --nodeps --noconfirm -f
 #
-# 装好后应用菜单里搜「壁纸」，或直接 `liuguang-gui`。它只通过 IPC 指挥 liuguang，
-# 自己不做渲染 —— 所以守护进程重启后它会自动重连。
+# 装好后应用菜单里搜「流光 / 壁纸」，或直接 `liuguang-gui`。它只通过 IPC 指挥 liuguang，
+# 自己不做壁纸合成 —— 所以守护进程重启后它会自动重连。
 
 pkgname=liuguang-gui
-pkgver=0.3.7
+pkgver=0.4.0
 pkgrel=1
-pkgdesc='Liuguang 的 GTK4 图形界面（挑选媒体、适配/缩放/偏移、目标输出、转场）'
+pkgdesc='Liuguang 的 ZUI / Vulkan 1.3 图形控制面板（挑选媒体、适配/缩放/偏移、目标输出、播放列表）'
 arch=('x86_64' 'aarch64')
 url='https://github.com/suluoMISS/liuguang'
 license=('MIT')
-depends=('liuguang' 'gtk4' 'libadwaita' 'gdk-pixbuf2')
-makedepends=('cargo' 'rust' 'pkgconf' 'gtk4' 'libadwaita' 'gdk-pixbuf2')
+depends=(
+  'liuguang'
+  'wayland'
+  'vulkan-icd-loader'
+  'freetype2'
+  'harfbuzz'
+  'fontconfig'
+  'libxkbcommon'
+  'libpng'
+)
+makedepends=(
+  'zig>=0.17.1'
+  'pkgconf'
+  'wayland'
+  'wayland-protocols'
+  'vulkan-headers'
+  'freetype2'
+  'harfbuzz'
+  'fontconfig'
+  'libxkbcommon'
+  'libpng'
+)
 # release 构建已 strip 符号：不开 debug 包，避免产出空的 -debug
 options=('!lto' '!debug')
 
@@ -31,18 +50,21 @@ source=()
 sha256sums=()
 
 build() {
-  cd "$_srcroot/apps/liuguang-gui"
-  if [[ -d "$_srcroot/.cargo-home/registry" ]]; then
-    export CARGO_HOME="$_srcroot/.cargo-home"
-  fi
-  export CARGO_TARGET_DIR="$srcdir/target"
-  cargo build --release --locked
+  cd "$_srcroot"
+  zig build \
+    --cache-dir "$srcdir/zig-cache" \
+    --global-cache-dir "$srcdir/zig-global-cache" \
+    --prefix "$srcdir/out" \
+    -Doptimize=ReleaseFast \
+    -Ddaemon=false \
+    -Dctl=false \
+    -Dgui=true
 }
 
 package() {
   cd "$_srcroot"
 
-  install -Dm0755 "$srcdir/target/release/liuguang-gui" "$pkgdir/usr/bin/liuguang-gui"
+  install -Dm0755 "$srcdir/out/bin/liuguang-gui" "$pkgdir/usr/bin/liuguang-gui"
   # 桌面项的单一来源（scripts/build-gui.sh --install 也用它，避免两处漂移）。
   install -Dm0644 packaging/liuguang-gui.desktop \
     "$pkgdir/usr/share/applications/liuguang-gui.desktop"

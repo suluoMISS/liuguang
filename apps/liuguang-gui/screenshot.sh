@@ -32,8 +32,9 @@ done
 [[ -n $socket ]] || { echo "缺少 --socket" >&2; exit 2; }
 command -v grim >/dev/null || { echo "缺少 grim（Wayland 截图工具）" >&2; exit 2; }
 
-gui="$repo_root/.work/build-gui/release/liuguang-gui"
-[[ -x $gui ]] || { echo "找不到 $gui，先跑 scripts/build-gui.sh --release" >&2; exit 2; }
+gui="$repo_root/zig-out/bin/liuguang-gui"
+[[ -x $gui ]] || gui="$repo_root/.work/build-gui/release/liuguang-gui"
+[[ -x $gui ]] || { echo "找不到 liuguang-gui，先跑 ./dev.sh zig build -Doptimize=ReleaseFast 或 scripts/build-gui.sh --release" >&2; exit 2; }
 mkdir -p "$out"
 
 args=("$gui" --socket "$socket" --open-page "$page")

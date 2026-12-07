@@ -1,8 +1,10 @@
 // Copyright (c) 2026 Liuguang contributors
 // SPDX-License-Identifier: MIT
 const std = @import("std");
+const zui = @import("zui");
 const core = @import("core");
 const cfg = core.config;
+const ju = core.json_util;
 const theme = @import("theme.zig");
 const grid_mod = @import("grid.zig");
 const virtual = @import("virtual.zig");
@@ -100,6 +102,7 @@ pub const ToastKind = enum {
     unpinned,
     rescan_done,
     reload_done,
+    settings_saved,
     src_added,
     src_removed,
     media_removed,
@@ -127,6 +130,7 @@ pub const ToastKind = enum {
             .unpinned => core.locale.pick(lang, "已取消锁定", "Wallpaper unpinned"),
             .rescan_done => core.locale.pick(lang, "已完成媒体库扫描", "Media library rescan complete"),
             .reload_done => core.locale.pick(lang, "已重新读取并应用配置", "Configuration reloaded & applied"),
+            .settings_saved => core.locale.pick(lang, "设置已保存并应用", "Settings saved & applied"),
             .src_added => core.locale.pick(lang, "已添加媒体目录并扫描", "Media folder added & scanned"),
             .src_removed => core.locale.pick(lang, "已移除媒体目录", "Media folder removed"),
             .media_removed => core.locale.pick(lang, "已从媒体库移除（源文件未删除）", "Removed from library (source file kept)"),
@@ -187,6 +191,9 @@ pub const AppState = struct {
     games_len: usize = 0,
     ignore_buf: [256]u8 = @splat(0),
     ignore_len: usize = 0,
+    preedit_buf: [128]u8 = @splat(0),
+    preedit_len: usize = 0,
+    ime_rect: ?zui.Rect = null,
     search_focused: bool = false,
     // Transform live controls
     fit: cfg.FitMode = .cover,
@@ -430,6 +437,19 @@ pub const AppState = struct {
         self.games_len = joinBuf(&self.games_buf, self.config.game_processes.items);
         self.ignore_len = joinBuf(&self.ignore_buf, self.config.game_ignore_processes.items);
     }
+    pub fn setPreedit(self: *AppState, txt: []const u8) void {
+        self.preedit_len = core.pathguard.copyToBuf(&self.preedit_buf, txt);
+    }
+    pub fn clearFocus(self: *AppState) void {
+        self.focused = .none;
+        self.search_focused = false;
+        self.preedit_len = 0;
+        self.ime_rect = null;
+    }
+    pub fn formatInputWithPreedit(self: *const AppState, field: FocusedField, val: []const u8, buf: []u8) []const u8 {
+        if (self.focused != field or self.preedit_len == 0) return val;
+        return std.fmt.bufPrint(buf, "{s}[{s}]", .{ val, self.preedit_buf[0..self.preedit_len] }) catch val;
+    }
     pub fn syncPlaylistNameBuf(self: *AppState) void {
         if (self.selected_playlist_idx) |idx| {
             if (idx < self.playlists.items.len) {
@@ -497,6 +517,50 @@ pub fn popUtf8(buf: []u8, len: *usize) void {
     if (len.* == 0) return;
     len.* -= 1;
     while (len.* > 0 and (buf[len.*] & 0xC0) == 0x80) len.* -= 1;
+}
+pub fn applySettingsObj(gpa: std.mem.Allocator, conf: *cfg.Config, obj: std.json.ObjectMap) void {
+    if (ju.getOptInt(obj, "slideshow_interval_seconds")) |n| if (n >= 1 and n <= 31_536_000) {
+        conf.slideshow_interval_seconds = @intCast(n);
+    };
+    if (ju.getOptBool(obj, "pause_on_fullscreen")) |b| conf.pause_on_fullscreen = b;
+    if (ju.getOptBool(obj, "pause_when_display_off")) |b| conf.pause_when_display_off = b;
+    if (ju.getOptBool(obj, "detect_games")) |b| conf.detect_games = b;
+    if (ju.getOptBool(obj, "pause_on_battery")) |b| conf.pause_on_battery = b;
+    if (ju.getOptBool(obj, "reduce_load_on_cpu_pressure")) |b| conf.reduce_load_on_cpu_pressure = b;
+    if (ju.getOptInt(obj, "pause_when_gpu_memory_above")) |n| if (n >= 0 and n <= 100) {
+        conf.pause_when_gpu_memory_above = @intCast(n);
+    };
+    if (ju.getOptInt(obj, "resume_when_gpu_memory_below")) |n| if (n >= 0 and n <= 100) {
+        conf.resume_when_gpu_memory_below = @intCast(n);
+    };
+    if (ju.getOptStr(obj, "video_dmabuf_rgb")) |s| if (cfg.matchOneOf(s, &.{ "auto", "always", "never" })) |m| {
+        conf.video_dmabuf_rgb = m;
+    };
+    if (ju.getOptStr(obj, "video_vaapi")) |s| {
+        const t = std.mem.trim(u8, s, " \t\r\n");
+        if (t.len > 0) if (conf.intern(t)) |v| {
+            conf.video_vaapi = v;
+        } else |_| {};
+    }
+    if (ju.getOptStr(obj, "hdr_tonemap")) |s| if (cfg.matchOneOf(s, &.{ "auto", "hable", "mobius", "reinhard", "none" })) |m| {
+        conf.hdr_tonemap = m;
+    };
+    if (ju.getOptInt(obj, "hdr_peak_nits")) |n| if (n >= 100 and n <= 10_000) {
+        conf.hdr_peak_nits = @intCast(n);
+    };
+    if (ju.getOptStr(obj, "transcode_encoder")) |s| if (cfg.matchOneOf(s, &.{ "auto", "gpu", "cpu" })) |m| {
+        conf.transcode_encoder = m;
+    };
+    if (obj.get("game_processes")) |v| replaceJsonStrList(gpa, conf, &conf.game_processes, v);
+    if (obj.get("game_ignore_processes")) |v| replaceJsonStrList(gpa, conf, &conf.game_ignore_processes, v);
+}
+fn replaceJsonStrList(gpa: std.mem.Allocator, conf: *cfg.Config, list: *std.ArrayList([]const u8), val: std.json.Value) void {
+    if (val != .array) return;
+    list.clearRetainingCapacity();
+    for (val.array.items) |it| if (it == .string) {
+        const t = std.mem.trim(u8, it.string, " \t\r\n");
+        if (t.len > 0) if (conf.intern(t)) |d| list.append(gpa, d) catch {} else |_| {};
+    };
 }
 fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     if (needle.len == 0) return true;

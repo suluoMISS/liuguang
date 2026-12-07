@@ -17,6 +17,7 @@ pub const Event = union(enum) {
     scroll: struct { dy: f32, lines: f32, wheel: bool, x: f32, y: f32 },
     key: struct { sym: u32, ctrl: bool, text: []const u8 },
     ime_commit: []const u8,
+    ime_preedit: []const u8,
     resized: struct { w: u32, h: u32 },
 };
 const AxisAccum = struct {
@@ -42,6 +43,13 @@ pub const Window = struct {
     text_input: ?*c.zwp_text_input_v3 = null,
     ime_buf: [128]u8 = @splat(0),
     ime_len: usize = 0,
+    preedit_buf: [128]u8 = @splat(0),
+    preedit_len: usize = 0,
+    preedit_seen: bool = false,
+    ime_rect_x: i32 = 0,
+    ime_rect_y: i32 = 0,
+    ime_rect_w: i32 = 0,
+    ime_rect_h: i32 = 0,
     ime_active: bool = false,
     seat: ?*c.wl_seat = null,
     seat_version: u32 = 0,
@@ -87,7 +95,13 @@ pub const Window = struct {
     pending_events: std.ArrayList(Event) = .empty,
     text_buf: [64]u8 = undefined,
     pub fn create(gpa: std.mem.Allocator, width: u32, height: u32, frosted: bool) !*Window {
-        const dpy = c.wl_display_connect(null) orelse return error.WaylandConnect;
+        const dpy = c.wl_display_connect(null) orelse blk: {
+            var sbuf: [64]u8 = undefined;
+            if (core.proc.discoverWaylandSocketBuf(&sbuf)) |sock| {
+                break :blk c.wl_display_connect(sock.ptr);
+            }
+            break :blk null;
+        } orelse return error.WaylandConnect;
         errdefer c.wl_display_disconnect(dpy);
         const reg = c.wl_display_get_registry(dpy) orelse return error.WaylandRegistry;
         const w = try gpa.create(Window);
@@ -268,6 +282,12 @@ pub const Window = struct {
     pub fn setImeActive(self: *Window, active: bool) void {
         if (self.ime_active == active) return;
         self.ime_active = active;
+        if (!active) {
+            self.preedit_len = 0;
+            self.preedit_seen = false;
+            self.ime_rect_w = 0;
+            self.ime_rect_h = 0;
+        }
         const ti = self.text_input orelse return;
         if (active) {
             c.zwp_text_input_v3_enable(ti);
@@ -275,6 +295,17 @@ pub const Window = struct {
         } else {
             c.zwp_text_input_v3_disable(ti);
         }
+        c.zwp_text_input_v3_commit(ti);
+    }
+    pub fn setImeCursorRect(self: *Window, x: i32, y: i32, w: i32, h: i32) void {
+        if (!self.ime_active) return;
+        if (self.ime_rect_x == x and self.ime_rect_y == y and self.ime_rect_w == w and self.ime_rect_h == h) return;
+        self.ime_rect_x = x;
+        self.ime_rect_y = y;
+        self.ime_rect_w = w;
+        self.ime_rect_h = h;
+        const ti = self.text_input orelse return;
+        c.zwp_text_input_v3_set_cursor_rectangle(ti, x, y, w, h);
         c.zwp_text_input_v3_commit(ti);
     }
     pub fn setTitle(self: *Window, title: [:0]const u8) void {
@@ -514,21 +545,40 @@ fn onKbMods(data: ?*anyopaque, _: ?*c.wl_keyboard, _: u32, dep: u32, lat: u32, l
 fn onKbRepeat(_: ?*anyopaque, _: ?*c.wl_keyboard, _: i32, _: i32) callconv(.c) void {}
 const kb_listener: c.wl_keyboard_listener = .{ .keymap = onKbKeymap, .enter = onKbEnter, .leave = onKbLeave, .key = onKbKey, .modifiers = onKbMods, .repeat_info = onKbRepeat };
 fn onTiEnter(_: ?*anyopaque, _: ?*c.zwp_text_input_v3, _: ?*c.wl_surface) callconv(.c) void {}
-fn onTiLeave(_: ?*anyopaque, _: ?*c.zwp_text_input_v3, _: ?*c.wl_surface) callconv(.c) void {}
-fn onTiPreedit(_: ?*anyopaque, _: ?*c.zwp_text_input_v3, _: [*c]const u8, _: i32, _: i32) callconv(.c) void {}
+fn onTiLeave(data: ?*anyopaque, _: ?*c.zwp_text_input_v3, _: ?*c.wl_surface) callconv(.c) void {
+    const w: *Window = @ptrCast(@alignCast(data orelse return));
+    if (w.preedit_len > 0) {
+        w.preedit_len = 0;
+        w.preedit_seen = false;
+        w.pending_events.append(w.gpa, .{ .ime_preedit = "" }) catch {};
+        w.dirty = true;
+    }
+}
+fn onTiPreedit(data: ?*anyopaque, _: ?*c.zwp_text_input_v3, txt_c: [*c]const u8, _: i32, _: i32) callconv(.c) void {
+    const w: *Window = @ptrCast(@alignCast(data orelse return));
+    w.preedit_len = if (txt_c != null) core.pathguard.copyToBuf(&w.preedit_buf, std.mem.span(txt_c)) else 0;
+    w.preedit_seen = true;
+}
 fn onTiDel(_: ?*anyopaque, _: ?*c.zwp_text_input_v3, _: u32, _: u32) callconv(.c) void {}
 fn onTiCommit(data: ?*anyopaque, _: ?*c.zwp_text_input_v3, txt_c: [*c]const u8) callconv(.c) void {
     const w: *Window = @ptrCast(@alignCast(data orelse return));
     if (txt_c == null) return;
-    const s = std.mem.span(txt_c);
-    const n = @min(w.ime_buf.len, s.len);
-    w.ime_len = if (std.fmt.bufPrint(&w.ime_buf, "{s}", .{s[0..n]})) |r| r.len else |_| 0;
+    w.ime_len = core.pathguard.copyToBuf(&w.ime_buf, std.mem.span(txt_c));
 }
 fn onTiDone(data: ?*anyopaque, _: ?*c.zwp_text_input_v3, _: u32) callconv(.c) void {
     const w: *Window = @ptrCast(@alignCast(data orelse return));
     if (w.ime_len > 0) {
         w.pending_events.append(w.gpa, .{ .ime_commit = w.ime_buf[0..w.ime_len] }) catch {};
         w.ime_len = 0;
+        w.dirty = true;
+    }
+    if (w.preedit_seen) {
+        w.preedit_seen = false;
+        w.pending_events.append(w.gpa, .{ .ime_preedit = w.preedit_buf[0..w.preedit_len] }) catch {};
+        w.dirty = true;
+    } else if (w.preedit_len > 0) {
+        w.preedit_len = 0;
+        w.pending_events.append(w.gpa, .{ .ime_preedit = "" }) catch {};
         w.dirty = true;
     }
 }

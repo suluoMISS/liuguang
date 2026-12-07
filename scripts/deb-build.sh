@@ -1,37 +1,32 @@
 #!/usr/bin/env bash
-# 构建 Debian/Ubuntu 的 .deb 包（守护进程 / CLI / GUI 三个包）。
+# 构建 Debian/Ubuntu 的 .deb 包（守护进程 / CLI / GUI 三个包，Zig 0.17.1）。
 #
-# 为什么不用 dpkg-deb：构建机（Arch）上没有 dpkg。.deb 本身是 `ar` 归档，
-# 结构就是 debian-binary + control.tar.xz + data.tar.xz —— 三条命令就能打出来，
-# 比为一台机器装整套 Debian 工具链可靠。
+# 为什么不用 dpkg-deb：跨发行版构建机上不一定装 dpkg。.deb 本身是 `ar` 归档，
+# 结构就是 debian-binary + control.tar.xz + data.tar.xz —— 三条命令就能打出来。
 #
 # 用法：
 #   bash scripts/deb-build.sh            # 构建三个包到 dist/deb/
 #   OUT_DIR=/tmp/deb bash scripts/deb-build.sh
-#
-# 与 Arch 包的差异（有意的）：
-#   * 依赖名用 Debian 系的（gstreamer1.0-plugins-*、libgtk-4-1 …）；
-#   * 带 vaapi 编译（Debian/Ubuntu 有 ffmpeg 与 libva 开发包）；
-#   * GUI 单独成包，避免服务器被拖进 GTK 依赖。
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT"
 
-VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -1)
+VERSION=$(sed -n 's/.*\.version = "\([^"]*\)".*/\1/p' build.zig.zon | head -1)
 REL=1
 OUT_DIR="${OUT_DIR:-$ROOT/dist/deb}"
 mkdir -p "$OUT_DIR"
 
-if [ -z "${CARGO_HOME:-}" ] && [ -d "$ROOT/.cargo-home" ]; then
-  export CARGO_HOME="$ROOT/.cargo-home"
-fi
+run_zig() {
+  if [ -x "$ROOT/dev.sh" ]; then
+    "$ROOT/dev.sh" zig "$@"
+  else
+    zig "$@"
+  fi
+}
 
-echo "==> 构建二进制（liuguang / liuguangctl，vaapi + gstreamer）"
-cargo build --release --locked -p liuguang -p liuguangctl --features liuguang/vaapi
-
-echo "==> 构建 GUI（apps/liuguang-gui 是独立 workspace）"
-(cd apps/liuguang-gui && cargo build --release --locked)
+echo "==> 构建二进制（Zig ReleaseFast：liuguang / liuguangctl / liuguang-gui）"
+run_zig build -Doptimize=ReleaseFast
 
 WORK=$(mktemp -d /tmp/liuguang-deb.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
@@ -42,7 +37,7 @@ stage_docs() {
   install -Dm0644 README.md "$pkgdir/usr/share/doc/liuguang/README.md"
   for doc in ARCHITECTURE USAGE CONFIGURATION GUI DEPLOYMENT IPC_PROTOCOL \
              VERIFICATION PROGRESS DEVELOPMENT TUI; do
-    install -Dm0644 "docs/$doc.md" "$pkgdir/usr/share/doc/liuguang/$doc.md"
+    [ -f "docs/$doc.md" ] && install -Dm0644 "docs/$doc.md" "$pkgdir/usr/share/doc/liuguang/$doc.md"
   done
   install -Dm0755 scripts/install.sh "$pkgdir/usr/share/doc/liuguang/install.sh"
   install -Dm0755 scripts/install-user-session.sh \
@@ -53,8 +48,7 @@ stage_docs() {
 
 stage_daemon() {
   local pkgdir="$1"
-  install -Dm0755 target/release/liuguang "$pkgdir/usr/bin/liuguang"
-  # 单元里 ExecStart 写的是 /usr/local/bin（面向手工部署），包内必须是 /usr/bin。
+  install -Dm0755 zig-out/bin/liuguang "$pkgdir/usr/bin/liuguang"
   sed 's|/usr/local/bin/liuguang|/usr/bin/liuguang|g' packaging/liuguang.service \
     | install -Dm0644 /dev/stdin "$pkgdir/usr/lib/systemd/system/liuguang.service"
   install -Dm0644 packaging/liuguang-user.service \
@@ -71,13 +65,12 @@ stage_daemon() {
 
 stage_ctl() {
   local pkgdir="$1"
-  install -Dm0755 target/release/liuguangctl "$pkgdir/usr/bin/liuguangctl"
+  install -Dm0755 zig-out/bin/liuguangctl "$pkgdir/usr/bin/liuguangctl"
 }
 
 stage_gui() {
   local pkgdir="$1"
-  install -Dm0755 apps/liuguang-gui/target/release/liuguang-gui \
-    "$pkgdir/usr/bin/liuguang-gui"
+  install -Dm0755 zig-out/bin/liuguang-gui "$pkgdir/usr/bin/liuguang-gui"
   install -Dm0644 packaging/liuguang-gui.desktop \
     "$pkgdir/usr/share/applications/liuguang-gui.desktop"
   install -Dm0644 packaging/icons/liuguang.svg \
@@ -132,16 +125,16 @@ stage_ctl "$D/ctl"
 stage_gui "$D/gui"
 
 build_deb liuguang amd64 x11 \
-  "gstreamer1.0-libav, gstreamer1.0-plugins-bad, gstreamer1.0-plugins-base, gstreamer1.0-plugins-good, libdrm2, libgbm1, libgstreamer1.0-0, libwayland-client0" \
-  "gstreamer1.0-vaapi, ffmpeg" \
-  "Liuguang 动态壁纸守护进程（Wayland 壁纸层 / DRM-KMS 直出）" "$D/daemon"
+  "libc6, libwayland-client0, libva2, libva-drm2, libvulkan1" \
+  "ffmpeg" \
+  "Liuguang 动态壁纸守护进程（Wayland 壁纸层 / DRM-KMS 直出，Zig 零拷贝引擎）" "$D/daemon"
 
 build_deb liuguangctl amd64 utils "libc6" "" \
   "Liuguang 控制端 CLI / TUI（通过 Unix socket 与 liuguang 通信）" "$D/ctl"
 
 build_deb liuguang-gui amd64 x11 \
-  "libadwaita-1-0, libgdk-pixbuf-2.0-0, libgtk-4-1, liuguang" "" \
-  "流光（Liuguang）桌面壁纸配置 GUI（GTK4；通过 IPC 控制守护进程）" "$D/gui"
+  "libc6, libwayland-client0, libvulkan1, libfreetype6, libharfbuzz0b, libfontconfig1, libxkbcommon0, libpng16-16 | libpng16-16t64, liuguang" "" \
+  "流光（Liuguang）桌面壁纸控制面板（ZUI / Vulkan 1.3；通过 IPC 控制守护进程）" "$D/gui"
 
 echo "==> 完成："
 (cd "$OUT_DIR" && ls -l ./*.deb | tail -3)

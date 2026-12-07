@@ -27,6 +27,7 @@ pub fn getThumbnail(
 
     if (readPngCached(gpa, cache_z)) |hit| return hit;
 
+    try pg.mkdirAll(cache_dir);
     var tmp_buf: [4096]u8 = undefined;
     const tmp_z = try pg.fmtZ(&tmp_buf, "{s}.tmp.{d}", .{ cache_z, linux.getpid() });
     try spawnFfmpegThumb(media_path, tmp_z, mw, mh, at_ms);
@@ -53,10 +54,7 @@ fn spawnFfmpegThumb(src: []const u8, dst_z: [:0]const u8, mw: u32, mh: u32, at_m
     var src_buf: [4096]u8 = undefined;
     const src_z = try pg.toZ(&src_buf, src);
 
-    if (std.fs.path.dirname(dst_z)) |dir| {
-        var dir_buf: [4096]u8 = undefined;
-        if (pg.toZ(&dir_buf, dir)) |dz| _ = linux.mkdir(dz.ptr, 0o755) else |_| {}
-    }
+    try pg.ensureParentDir(dst_z);
 
     const pid_rc = linux.fork();
     if (linux.errno(pid_rc) != .SUCCESS) return error.ThumbFork;
@@ -74,17 +72,12 @@ fn spawnFfmpegThumb(src: []const u8, dst_z: [:0]const u8, mw: u32, mh: u32, at_m
             "1",       "-vf",          sc_z.ptr,    "-f",      "image2",
             "-vcodec", "png",          dst_z.ptr,   null,
         };
-        const envp = std.c.environ;
-        _ = execvp("ffmpeg", @ptrCast(&argv));
-        _ = envp;
-        linux.exit_group(127);
+        core.proc.execSearch("ffmpeg", &argv);
     }
     var status: i32 = 0;
     _ = linux.waitpid(pid, &status, 0);
     if ((status & 0x7f) != 0 or ((status >> 8) & 0xff) != 0) return error.ThumbDecode;
 }
-
-extern "c" fn execvp(file: [*:0]const u8, argv: [*]const ?[*:0]const u8) c_int;
 
 fn encodeBase64(gpa: std.mem.Allocator, raw: []const u8) ![]u8 {
     const enc = std.base64.standard.Encoder;
