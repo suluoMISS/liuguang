@@ -17,24 +17,22 @@
 # 静默不生效的问题。现已修复：覆盖参数会现场建立该输出的显示参数条目；
 # 非法参数（fit 拼写错误 / zoom 越界）会返回 INVALID_PARAMS 错误。
 #
-# 字段实现状态：带 `[未生效]` 标记的字段当前不会改变运行期行为（仅有解析与校验）。
-# 该清单与 `liuguang_core::config::Config::PENDING_IMPLEMENTATION_OPTIONS` 及
-# `Config::pending_implementation()` 一一对应。
+# 字段状态说明：标注 `[仅兼容解析]` 的旧选项目前用于保持配置向后兼容，不改变当前引擎行为。
 
 [display]
 backend = "auto"                # auto | wayland | drm：auto = 有 WAYLAND_DISPLAY 用桌面壁纸层，否则 DRM/KMS
 device = "auto"                 # 自动检测，不写死 card0/cardN（仅 backend="drm" 时有意义）
 mode = "preferred"              # preferred 或 宽x高[@刷新率Hz]，如 1920x1080@60（wayland 下只接受合成器当前模式）
-vsync = true                    # 生效：true=阻塞提交等 flip（对齐 vblank）；false 要求非阻塞 [未生效]
+vsync = true                    # 生效：true=对齐垂直同步展示；false 允许不等待直接呈递
 
 [media]
 hardware_decode = "auto"        # auto | required | disabled（生效：映射解码策略）
 preferred_decoder = "auto"      # auto | vulkan | vaapi | software（auto 按显卡选择：NVIDIA/AMD 优先 Vulkan Video，Intel 优先 VA-API）
 video_fps_limit = 0             # 0 = 跟随源帧率（不超过输出刷新率）；写固定值会主动跳帧
-mute = true                     # 生效（管线本就不输出音频）；false（要求放音）[未生效]
+mute = true                     # [仅兼容解析] 保留兼容字段（壁纸引擎始终不输出音频）
 software_decode_fallback = true # 生效（与 hardware_decode 共同构成解码策略）
-video_vaapi = "auto"             # 生效（需 --features vaapi）：auto | off | /dev/dri/renderD129（须与合成器同卡）
-video_dmabuf_rgb = "auto"          # 生效（需 --features vaapi）：合成器只采样到 Y 时先把帧转成 RGB；auto | always | never
+video_vaapi = "auto"             # 生效：auto | off | /dev/dri/renderD129（按需动态加载 libva，须与合成器同卡）
+video_dmabuf_rgb = "auto"          # 生效：是否将解码帧经 GPU 着色器转为 XRGB DMA-BUF；auto | always | never
 refresh_matched_pacing = false  # 生效：高刷屏把播放节奏对齐刷新率整数分频（165Hz+30fps → 27.5fps，慢 8.3%，但抖动消失）
 transcode = "auto"                 # 生效：auto=用 ffmpeg 把硬件解不动的素材（8K H.264 / 10bit）转成 8bit HEVC 缓存 | off=关闭 | /path/to/ffmpeg（也可用 LIUGUANG_TRANSCODE=off）
 transcode_max_width = 0            # 生效：0=跟随屏幕（按该输出的显示宽度转码，4K 源在 1440p/1600p 屏上不再白转 4K）；非 0 时等比缩到该宽度

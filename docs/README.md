@@ -1,19 +1,19 @@
-# 流光（Liuguang）文档中心
+# 流光（Liuguang）v0.4.0 文档索引
 
-所有文档均以当前 `liuguang`（v0.3.7 / `MIT`）源码与打包配置为准。
+欢迎查阅 **流光（Liuguang）v0.4.0** 技术与使用文档。v0.4.0 已全面迁移至 **纯 Zig 0.17.1** 内核与 **ZUI + Vulkan 1.3** 自研界面，移除 Rust、Cargo、GStreamer 与 GTK4/libadwaita 依赖。
 
-## 按场景查找
+## 用户指南
 
-| 我想了解…… | 请看 |
-|---|---|
-| 项目概览与快速体验 | [README.md](../README.md) |
-| **桌面模式 / 无桌面模式**如何选择与部署、权限如何配置 | [DEPLOYMENT.md](DEPLOYMENT.md) |
-| 配置文件字段、`LIUGUANG_*` 环境变量 | [CONFIGURATION.md](CONFIGURATION.md) |
-| 命令行日常控制、查看解码器与暂停状态 | [USAGE.md](USAGE.md) |
-| GTK4 图形界面使用、快捷键与设计细节 | [GUI.md](GUI.md) |
-| SSH / 终端界面（TUI）页面与键位 | [TUI.md](TUI.md) |
-| 内部 crate 边界、零拷贝数据流、暂停仲裁原理 | [ARCHITECTURE.md](ARCHITECTURE.md) |
-| 用脚本或第三方程序接入 Unix Socket IPC | [IPC_PROTOCOL.md](IPC_PROTOCOL.md) |
-| 源码构建、CI 门禁、代码规范与扩展开发 | [DEVELOPMENT.md](DEVELOPMENT.md) |
-| 实测指标、验收口径与复现脚本 | [VERIFICATION.md](VERIFICATION.md) |
-| 当前功能盘点与规划路线 | [PROGRESS.md](PROGRESS.md) |
+- [使用手册 (USAGE)](USAGE.md) — `liuguang` 守护进程、`liuguangctl` 控制端、`liuguang-gui` 面板全部命令与退出码说明。
+- [配置指南 (CONFIGURATION)](CONFIGURATION.md) — `config.toml` 全字段定义、硬件解码策略、转码与 HDR 色调映射、7 维暂停仲裁与环境变量。
+- [ZUI 图形控制面板 (GUI)](GUI.md) — ZUI + Vulkan 1.3 控制面板 5 页功能、Mondrian 网格、可见优先缩略图、毛玻璃与快捷键。
+- [终端控制台 (TUI)](TUI.md) — 原生 ANSI/SGR 5 页控制台按键与鼠标交互，支持 SSH 无桌面运维。
+- [部署与打包指南 (DEPLOYMENT)](DEPLOYMENT.md) — Arch / Fedora / Debian / NixOS 构建运行依赖、桌面用户模式与 DRM/KMS 系统服务部署。
+
+## 架构与开发
+
+- [系统架构设计 (ARCHITECTURE)](ARCHITECTURE.md) — Zig 模块划分、Vulkan Video COINCIDE/DISTINCT 零拷贝管线、Wayland / DRM-KMS 双模式与策略状态机。
+- [IPC 控制协议 (IPC_PROTOCOL)](IPC_PROTOCOL.md) — 基于 Unix Socket 的 NDJSON 协议规范，涵盖全部 32 个 RPC 方法与异步事件订阅。
+- [开发与构建指南 (DEVELOPMENT)](DEVELOPMENT.md) — Zig 0.17.1 工具链配置、Vulkan 头文件设定、组合构建矩阵与 `./dev.sh` 用法。
+- [验收与测试标准 (VERIFICATION)](VERIFICATION.md) — `zig build check` 静态/单元测试、ReleaseFast 产物自检与真机性能基线。
+- [项目演进记录 (PROGRESS)](PROGRESS.md) — v0.4.0 重构里程碑汇总与后续规划。

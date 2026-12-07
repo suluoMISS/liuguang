@@ -1,110 +1,170 @@
-# 配置参考
+# 配置指南（v0.4.0）
 
-流光使用 TOML 格式配置文件，默认路径取决于运行形态（参见 [DEPLOYMENT.md](DEPLOYMENT.md)）：
+**流光（Liuguang）** 使用 TOML 格式配置文件。完整带注释模板位于仓库 [config/example.toml](../config/example.toml)（安装后同步在 `/usr/share/doc/liuguang/example.toml`）。
 
-| 形态 | 配置文件 | 状态文件 | 控制 Socket |
-|---|---|---|---|
-| **桌面模式（`user`）** | `$XDG_CONFIG_HOME/liuguang/config.toml` | `$XDG_STATE_HOME/liuguang/state.json` | `$XDG_RUNTIME_DIR/liuguang/control.sock` |
-| **无桌面模式（`system`）** | `/etc/liuguang/config.toml` | `/var/lib/liuguang/state.json` | `/run/liuguang/control.sock` |
+## 配置文件路径与优先级
 
-修改后可用守护进程离线校验配置文件合法性：
+### 运行人格（Persona）
+- **User（桌面用户人格）**：当存在 `WAYLAND_DISPLAY` 或使用 `--persona user` 时激活：
+  - 配置文件：`$XDG_CONFIG_HOME/liuguang/config.toml`（默认 `~/.config/liuguang/config.toml`）
+  - 控制 Socket：`$XDG_RUNTIME_DIR/liuguang/control.sock`
+  - 运行态文件：`$XDG_STATE_HOME/liuguang/state.json`
+  - 语言偏好文件：`$XDG_CONFIG_HOME/liuguang/prefs.toml`
+- **System（系统/DRM 大屏人格）**：无桌面会话或指定 `--persona system` 时激活：
+  - 配置文件：`/etc/liuguang/config.toml`
+  - 控制 Socket：`/run/liuguang/control.sock`
+  - 运行态文件：`/var/lib/liuguang/state.json`
 
-```bash
-liuguang check-config ~/.config/liuguang/config.toml
-```
-
-完整带注释示例见 [`config/example.toml`](../config/example.toml)。配置生效优先级为：`命令行参数 > 环境变量 > 配置文件 > 默认值`。GUI/TUI 或 IPC 产生的运行时修改会在确认保存后保留原注释与格式原子写回配置。
+也可通过命令行 `--config PATH`、`--socket PATH`、`--state-file PATH` 显式覆盖。通过 GUI/TUI 修改设置并调用保存后，守护进程会以**保留原注释的原子替换**方式写回配置文件。
 
 ---
 
-## `[display]`
+## 配置校验与生成器
 
-| 键 | 默认值 | 说明 |
+```bash
+# 校验配置语法、字段范围与路径安全边界
+liuguang check-config ~/.config/liuguang/config.toml
+
+# 根据本机实际连接显示器快速生成 [outputs] 配置段
+scripts/gen-outputs-config.sh
+```
+
+---
+
+## 全量配置字段说明
+
+### `[display]` — 显示后端
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `backend` | `string` | `"auto"` | `auto`（有 Wayland 用 Wayland，否则 DRM）\| `wayland` \| `drm` \| `mock` |
+| `device` | `string` | `"auto"` | DRM 设备路径（如 `/dev/dri/card0`），仅 DRM 模式生效 |
+| `mode` | `string` | `"preferred"` | `preferred` 或 `宽x高[@刷新率]`（Wayland 下随合成器当前输出模式） |
+| `vsync` | `bool` | `true` | 是否对齐垂直同步展示 |
+
+### `[media]` — 解码、色调映射与转码
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `hardware_decode` | `string` | `"auto"` | `auto` \| `required` \| `disabled`（或 `off`） |
+| `preferred_decoder` | `string` | `"auto"` | `auto`（NVIDIA/AMD 优先 Vulkan Video，Intel 优先 VA-API）\| `vulkan` \| `vaapi` \| `vaapi-force` \| `cuda` \| `nvdec` \| `software` |
+| `video_fps_limit` | `u32` | `0` | `0` = 跟随源帧率（不超过屏幕刷新率）；正数则限制最大帧率 |
+| `mute` | `bool` | `true` | 保留兼容字段（壁纸引擎始终不输出音频） |
+| `software_decode_fallback` | `bool` | `true` | 硬解不可用时是否允许自动回退软解 |
+| `video_vaapi` | `string` | `"auto"` | `auto` \| `off` \| 指定 render 节点（如 `/dev/dri/renderD129`） |
+| `video_dmabuf_rgb` | `string` | `"auto"` | `auto` \| `always` \| `never`，控制是否将 NV12 通过 GPU 着色器转为 XRGB DMA-BUF |
+| `refresh_matched_pacing` | `bool` | `false` | 高刷屏下将播放帧率对齐刷新率整数分频以消除抖动 |
+| `transcode` | `string` | `"auto"` | `auto`（自动转码超规格/10-bit HDR 素材并缓存）\| `off` \| ffmpeg 可执行文件路径 |
+| `transcode_max_width` | `u32` | `0` | `0` = 跟随目标输出宽度等比缩放；非 0 则限定最大宽度 |
+| `transcode_crf_or_bitrate` | `string` | `"hevc_nvenc -b:v 20M"` | 首词为编码器，其余参数透传给 ffmpeg；失败自动回退通用编码器 |
+| `transcode_encoder` | `string` | `"auto"` | `auto`（GPU 优先）\| `gpu`（仅硬编）\| `cpu`（仅 libx265/libx264） |
+| `hdr_tonemap` | `string` | `"auto"` | HDR10/HLG 转 SDR 曲线：`auto` \| `hable` \| `mobius` \| `reinhard` \| `none` |
+| `hdr_peak_nits` | `u32` | `1000` | HDR 母版峰值亮度参考（`100..=10000`） |
+| `hdr_reference_white_nits` | `u32` | `100` | SDR 白点映射亮度（`50..=500`） |
+| `hdr_desaturation` | `f64` | `1.0` | 高光去饱和强度（`0.0..=2.0`） |
+| `allowed_roots` | `[]string` | `[]` | IPC `set_wallpaper` 允许访问的额外根目录白名单 |
+
+### `[performance]` — 缓存与 7 维让路策略
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `preload_next` | `bool` | `true` | 轮换时预先准备下一项静态素材 |
+| `max_cache_mb` | `u32` | `128` | 内存预加载缓存软上限（MiB） |
+| `frame_queue_size` | `u32` | `3` | 视频帧缓冲队列深度（`1..=16`） |
+| `pause_when_display_off` | `bool` | `true` | 显示器熄屏时自动暂停拉帧 |
+| `pause_on_fullscreen` | `bool` | `true` | 检测到全屏窗口时暂停（约 5 秒后可释放显存） |
+| `pause_on_maximized` | `bool` | `false` | 检测到任意非最小化窗口最大化时暂停 |
+| `reduce_load_on_cpu_pressure` | `bool` | `true` | CPU 压力升高时降低提交频次并停用预加载 |
+| `pause_when_gpu_memory_above` | `u32` | `85` | 显存占用超过该百分比（`0..=100`）时暂停，给游戏/渲染让路 |
+| `resume_when_gpu_memory_below` | `u32` | `75` | 显存回落至该百分比以下自动恢复（`0` 或不设则关闭） |
+| `detect_games` | `bool` | `true` | 自动识别常见游戏/Proton/Steam/gamescope 进程并暂停 |
+| `game_processes` | `[]string` | `[]` | 额外视为游戏的进程关键词（忽略大小写子串匹配） |
+| `game_ignore_processes` | `[]string` | `[]` | 明确忽略（不当作游戏）的进程名，如 `["QQ", "chromium"]` |
+| `pause_on_battery` | `bool` | `true` | 笔记本断开电源切换电池供电时暂停视频壁纸 |
+
+### `[slideshow]` — 默认轮换列表
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enabled` | `bool` | `true` | 是否开启目录自动轮换（不影响单个播放列表内置定时） |
+| `directory` | `string` | - | 默认壁纸目录路径 |
+| `interval_seconds` | `u64` | `600` | 轮换间隔（秒） |
+| `order` | `string` | `"shuffle"` | `shuffle` \| `sequential` |
+| `avoid_repeat` | `bool` | `true` | 随机轮换时尽量避免连续重复 |
+
+### `[library]` — 媒体库与安全边界（强烈建议配置）
+
+> 若省略整个 `[library]` 段，`list_media` / `list_sources` 将无法提供媒体目录并提示未配置，但 `[slideshow].directory` 仍作为单源展示。
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `root` | `string` | - | 允许根路径（所有扫描源与文件必须在其之下） |
+| `image_dirs` | `[]string` | `[]` | 图片目录列表（支持相对 `root` 的路径） |
+| `video_dirs` | `[]string` | `[]` | 视频目录列表（图片和视频可指向同一目录，系统按扩展名自动分类并去重） |
+| `recursive` | `bool` | `true` | 是否递归扫描子目录 |
+| `allowed_extensions` | `[]string` | `[]` | 留空使用默认支持（png/jpg/jpeg/webp/bmp/gif + mp4/mkv/webm/mov） |
+| `max_file_bytes` | `u64` | `2147483648` | 单文件大小上限（字节，`0` 表示不限制） |
+
+同时支持多个额外来源条目：
+
+```toml
+[[library.sources]]
+path = "/srv/wallpapers/extra"
+kind = "all"       # image | video | all | mixed
+recursive = true
+```
+
+### `[transition]` — 转场效果
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `enabled` | `bool` | `true` | 是否启用切换转场动画 |
+| `effect` | `string` | `"fade"` | `fade` \| `slide` \| `wipe` \| `circle` \| `random` \| `none` |
+| `duration_ms` | `u32` | `350` | 转场耗时（毫秒，`0..=10000`） |
+| `easing` | `string` | `"ease-in-out"` | `linear` \| `ease-in` \| `ease-out` \| `ease-in-out` |
+| `direction` | `string` | `"left"` | `left` \| `right` \| `up` \| `down`（用于 `slide` / `wipe`） |
+
+### `[outputs."<输出名>"]` — 逐输出个性化设置
+
+输出名以 `liuguangctl outputs` 返回结果为准（如 `DP-1`、`eDP-1`、`HDMI-A-1`）：
+
+| 字段 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `fit` | `string` | `"cover"` | `cover` \| `contain` \| `stretch` \| `center` |
+| `zoom` | `f64` | `1.0` | 缩放倍率（`(0, 10.0]`） |
+| `offset_x` / `offset_y` | `f64` | `0.0` | 像素偏移 |
+| `rotation` | `string` | `"0"` | 顺时针旋转角度：`"0"` \| `"90"` \| `"180"` \| `"270"`（兼容无引号数字） |
+| `brightness` | `f64` | `1.0` | 画面亮度倍率（`0.1..=1.5`，支持实时热更新） |
+| `fallback_image` | `string` | - | 无播放源或失败时的静态兜底图片 |
+| `media_directory` | `string` | - | 覆盖该输出独立的轮换目录 |
+| `interval_seconds` | `u64` | - | 覆盖该输出独立轮换间隔 |
+| `order` | `string` | - | 覆盖该输出独立顺序 |
+
+### `[playlists]`、`[ipc]` 与 `[runtime]`
+
+- `[[playlists]]`：由 GUI/TUI/IPC 自动维护，支持字段 `id`、`name`、`entries`、`order`（`sequential` \| `shuffle` \| `random`）、`interval_seconds`、`video_end`（`next` \| `loop`）、`avoid_repeat`、`output`。
+- `[ipc].socket_path` / `[runtime].state_file`：显式覆盖控制 Socket 或状态持久化路径（支持旧版本 v0.3.x 顶层兼容键，如 `[static_wallpaper]`、`[language].locale`）。
+
+---
+
+## 环境变量速查
+
+### 运行时变量
+
+| 变量 | 可选值 | 说明 |
 |---|---|---|
-| `backend` | `"auto"` | `auto` / `wayland` / `drm` / `mock`；`auto` 检测到 `WAYLAND_DISPLAY` 优先走桌面层 |
-| `device` | `"auto"` | 仅 `drm` 后端有效，指定 `/dev/dri/cardN` 或 `"auto"` 自动选卡 |
-| `mode` | `"preferred"` | `preferred` 或 `宽x高[@刷新率]`（Wayland 下跟随合成器当前输出模式） |
-| `vsync` | `true` | `drm` 后端启用垂直同步阻塞 flip |
+| `LIUGUANG_LANG` | `zh-Hans` / `en-US` / `system` | 覆盖 CLI / TUI / GUI / Daemon 默认界面语言 |
+| `LIUGUANG_VIDEO_VULKAN` | `off` / `0` / `false` | 显式禁用纯 Zig Vulkan Video 硬解 |
+| `LIUGUANG_VIDEO_VAAPI` | `auto` / `off` / `/dev/dri/renderD*` | 覆盖配置文件的 VA-API 策略或指定渲染节点 |
+| `LIUGUANG_DMABUF_RGB` | `auto` / `always` / `never` | 覆盖 NV12 → XRGB DMA-BUF 转换策略 |
+| `LIUGUANG_TRANSCODE` | `auto` / `off` / ffmpeg 路径 | 临时关闭或指定转码使用的 ffmpeg 路径 |
 
-## `[media]`
+### 构建期变量（供 `build.zig` 使用）
 
-| 键 | 默认值 | 说明 |
-|---|---|---|
-| `hardware_decode` | `"auto"` | `auto` / `required` / `disabled` |
-| `preferred_decoder` | `"vaapi"` | 解码器策略标识 |
-| `video_fps_limit` | `0` | 视频提交帧率上限。`0` = 跟随源帧率、只受输出刷新率收窄（30/60/120 fps 素材都按自身帧率播放）；`1..=240` = 固定上限，会主动跳帧（仅在明确省电时使用）。CPU 降载档位在此基准上再减半 |
-| `software_decode_fallback` | `true` | 硬件无法解码时是否允许退回软解（超规格素材建议配合 `transcode`） |
-| `video_vaapi` | `"auto"` | `auto` / `off` / `/dev/dri/renderDNN`；同时作用于 Vulkan Video 与 VA-API 渲染节点选择，`auto` 优先挑选与显示同卡的渲染节点 |
-| `video_dmabuf_rgb` | `"auto"` | `auto` / `always` / `never`；合成器仅采样亮度平面时自动开启 GPU NV12→RGB 转换 |
-| `refresh_matched_pacing` | `false` | 把播放节奏压到刷新率的整数分频（165 Hz + 30 fps ⇒ 27.5 fps，慢 8.3% 但每帧恒定 6 个刷新周期）；只接受“放慢不超过 10%”，从不提速 |
-| `transcode` | `"auto"` | `auto` / `off` / ffmpeg 路径；将 8K H.264 / 10bit 转成可硬解缓存 |
-| `transcode_max_width` | `0` | 0 为跟随屏幕（按输出显示宽度转码，4K 源在 1440p/1600p 屏不白转 4K）；非 0 时等比限宽转码（如 `3840`，仍受屏幕宽度上限约束） |
-| `transcode_crf_or_bitrate` | `"hevc_nvenc -b:v 20M"` | 转码编码器与参数（首词为主编码器，不可用时自动退回 `libx265`） |
-| `transcode_encoder` | `"auto"` | 编码器策略：`auto` 先硬编、失败回 CPU；`gpu` 只硬编；`cpu` 只用 `libx265`/`libx264`（没有 NVENC、或不想让硬编抢 GPU 时用） |
-| `hdr_tonemap` | `"auto"` | HDR10/HLG 素材转 SDR 时的 tone mapping 曲线：`auto`/`hable`/`mobius`/`reinhard`/`none`。`auto` 对 PQ/HLG 用 Hable；`none` 会直接截断到 8bit（丢高光，仅供排查）；当前转码缓存滤镜版本 `FILTER_REVISION = "v3"` |
-| `hdr_peak_nits` | `1000` | 素材母版峰值亮度（合法校验区间 `100..=10000` nits）；主流 HDR10 母版为 1000，越大高光压得越多 |
-| `hdr_reference_white_nits` | `100` | SDR 白点对应的 HDR 亮度（合法校验区间 `50..=500` nits），按 ITU-R BT.2408 推荐取 100 |
-| `hdr_desaturation` | `1.0` | 高光去饱和强度（有限浮点，合法校验区间 `0.0..=2.0`）；`1.0` 尽量保留色相，`2.0` 接近 ffmpeg 默认（画面偏灰） |
-| `allowed_roots` | `[]` | IPC `set_wallpaper` 允许访问的额外白名单根目录（空 = 继承媒体库目录） |
-
-## `[performance]`
-
-| 键 | 默认值 | 说明 |
-|---|---|---|
-| `preload_next` | `true` | 轮换模式自动预解码下一张图片（全部输出单曲锁定时自动释放预读缓存） |
-| `max_cache_mb` | `128` | 预加载解码缓存预算上限（MiB） |
-| `frame_queue_size` | `3` | 视频帧队列深度（1–16） |
-| `pause_when_display_off` | `true` | 熄屏时暂停视频供给并亮屏恢复 |
-| `pause_on_fullscreen` | `true` | 有全屏窗口时自动暂停（需合成器支持 `zwlr_foreign_toplevel_management`；5s 后切全分辨率快照释放显存，退出零黑屏） |
-| `pause_on_maximized` | `false` | 可选：有非最小化窗口最大化时自动暂停（5s 后切全分辨率快照释放显存，退出零黑屏） |
-| `reduce_load_on_cpu_pressure` | `true` | 高 CPU 压力（PSI / loadavg）时降频减载并暂停预读 |
-| `pause_when_gpu_memory_above` | `85` | 显存占用超过该百分比时自动暂停视频（NVIDIA / AMD sysfs，0 = 关闭） |
-| `resume_when_gpu_memory_below` | `75` | 显存回落至该百分比以下自动恢复（需小于暂停阈值） |
-| `pause_on_battery` | `true` | 笔记本拔电切换电池供电时自动暂停，接通电源自动恢复 |
-| `detect_games` | `true` | 探测游戏进程（Steam/Proton/Wine/Lutris/模拟器）运行期间自动让路 |
-| `game_processes` | `[]` | 额外补充的游戏进程名子串（不区分大小写） |
-| `game_ignore_processes` | `[]` | 强制排除的非游戏特征，优先级最高（例如 `["electron"]`） |
-
-## `[slideshow]` 与 `[library]`
-
-| 段/键 | 默认值 | 说明 |
-|---|---|---|
-| `slideshow.enabled` | `true` | 是否按间隔自动轮换目录内容（`false` 时只保留手动切换与播放列表轮换） |
-| `slideshow.directory` | `"/srv/wallpapers"` | 默认轮换目录，同时自动合并为媒体库来源 |
-| `slideshow.interval_seconds` | `600` | 轮换时间间隔（秒） |
-| `slideshow.order` | `"shuffle"` | `"sequential"` 或 `"shuffle"` |
-| `slideshow.avoid_repeat` | `true` | 避免连续两次播放同一媒体 |
-| `library.root` | — | **启用媒体库必填**：所有扫描目录均限制在此根路径内 |
-| `library.image_dirs` | `[]` | 图片目录列表 |
-| `library.video_dirs` | `[]` | 视频目录列表 |
-| `library.recursive` | `true` | 是否递归扫描子目录 |
-| `library.max_file_bytes` | `2147483648` | 单文件索引上限（默认 2 GiB） |
-
-## `[transition]` 与 `[outputs."<输出名>"]`
-
-| 段/键 | 默认值 | 说明 |
-|---|---|---|
-| `transition.enabled` | `true` | 是否开启壁纸切换过渡动画 |
-| `transition.effect` | `"fade"` | `fade` / `slide` / `wipe` / `circle` |
-| `transition.duration_ms` | `350` | 过渡时长（0–10000 毫秒） |
-| `transition.easing` | `"ease-in-out"` | `linear` / `ease-in` / `ease-out` / `ease-in-out` |
-| `outputs.<name>.fit` | `"cover"` | `cover`（裁切填充）/ `contain`（完整显示）/ `stretch`（拉伸铺满）/ `center`（居中原始） |
-| `outputs.<name>.zoom` | `1.0` | 缩放倍数，区间 `(0, 10]` |
-| `outputs.<name>.offset_x` / `offset_y` | `0.0` | 画面输出像素偏移 |
-| `outputs.<name>.rotation` | `"0"` | `"0"` / `"90"` / `"180"` / `"270"`（顺时针旋转角度） |
-| `outputs.<name>.brightness` | `1.0` | 画面亮度倍率 `0.1..=1.0`（10%–100%，实时生效、无闪烁） |
-| `outputs.<name>.fallback_image` | 无 | 视频初始化或解码失败时的静态兜底图片 |
-
-## 环境变量覆盖
-
-| 变量名 | 作用 |
+| 变量 | 说明 |
 |---|---|
-| `LIUGUANG_VIDEO_VAAPI` | 覆盖 `[media].video_vaapi`（`auto` / `off` / 渲染节点路径） |
-| `LIUGUANG_VIDEO_VULKAN` | 设为 `0` / `off` / `false` / `no` 时禁用 Vulkan Video 后端并强制回退 VA-API |
-| `LIUGUANG_DMABUF_RGB` | 覆盖 `[media].video_dmabuf_rgb`（`auto` / `always` / `never`） |
-| `LIUGUANG_TRANSCODE` | 覆盖 `[media].transcode`（如设为 `off`） |
-| `LIUGUANG_VIDEO_PREFETCH` | 预读深度覆盖（`0` 退回同步解码链路） |
-| `LIUGUANG_THUMB_WORKERS` | 缩略图工作线程数（默认 2，上限 8） |
-| `LIUGUANG_RGB_STATS=1` | 在日志输出 GPU RGB 转换分段耗时 |
-| `LIUGUANG_VAAPI_PROFILE=1` | 在 stderr 输出 VA-API 管线冷启动阶段耗时 |
-| `LIUGUANG_GUI_DEBUG=1` | 开启 GUI 详细调试日志 |
+| `LIUGUANG_VULKAN_INCLUDE` / `RYN_VULKAN_INCLUDE` | 指定包含 `vulkan/vulkan.h` 的头文件根目录 |
+| `LIUGUANG_WAYLAND_PROTOCOLS` | 自定义系统 `wayland-protocols` 路径 |
+| `LIUGUANG_WLR_PROTOCOLS` | 自定义 wlr 协议路径（默认使用仓库内 `protocols/wlr`） |
+| `LIUGUANG_ZUI_DIR` | 覆盖默认的内置 `deps/zui` 目录 |
+| `LIUGUANG_LIBVA_LIB` / `LIUGUANG_VULKAN_LOADER_LIB` | 为 Nix / 非标准系统补充动态库 rpath 搜索路径 |

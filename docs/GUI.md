@@ -1,42 +1,62 @@
-# 图形界面指南（`liuguang-gui`）
+# 图形控制面板指南（`liuguang-gui`，v0.4.0）
 
-<p align="center">
-  <img src="assets/ui-editorial-showcase.png" alt="流光曜晶画报墙与检查器" width="88%" />
-</p>
-
-`liuguang-gui` 基于 GTK4 与 libadwaita 构建，采用「曜晶流光（Obsidian Crystal）」深邃墨玉视觉风格，与守护进程通过独立的 Unix Socket IPC 通信（界面进程崩溃或关闭不会中断桌面壁纸播放）。
+**`liuguang-gui`** 是自 v0.4.0 起采用纯 Zig 自研图形基座 **ZUI + Vulkan 1.3** 构建的桌面控制中心（二进制仅 **814 KB**，取代旧版 GTK4/libadwaita），采用暗色 **Obsidian Crystal** 玻璃拟态视觉语言。
 
 ---
 
-## 1. 页面布局
+## 1. 核心特性
 
-1. **媒体库（Library）**：
-   - **曜晶画报墙排版**：根据容器宽度（4 列 / 6 列）与素材真实宽高比（横屏 / 竖屏 / 超宽）自动拼接严丝合缝的马赛克拼图，配以 3px 极细黑缝、静默暗场与悬停聚光灯高亮；
-   - **快捷操作**：单击壁纸卡片即选中，在右侧属性栏按「应用」或直接双击/使用顶栏快捷控件切换；支持星标收藏（本地 `gui.json`）、搜索、排序、筛选（全部 / 图片 / 视频 / 收藏）及滑杆调节卡片高度。
-   - **角标语义**：右上角展示干净整数帧率（如 `▶ 60`）；右下角两行标题分别显示文件名与分辨率/体积。
-2. **属性与实时适配检查器（Inspector）**：
-   - 状态胶囊清晰标识 `● 正在使用`（翡翠绿）与 `✓ 可直接播放 / ⚠ 需转码 / ✘ 不支持`；
-   - **实时画质与适配**：提供输出选择、亮度滑杆与快捷预设（`50% / 75% / 100%`）、适配模式（裁切填充 / 完整显示 / 拉伸铺满 / 居中原始）、缩放、水平/垂直偏移、顺时针旋转（0°–270°），以及「重置适配」一键还原；所有调整经轻量去抖后通过 `set_output_transform` 实时无闪烁推送至 GPU 渲染层；
-   - **转码准备**：对需要转码的素材显示进度条与「准备」操作。
-3. **播放列表（Playlists）**：创建/编辑/删除播放列表，一键切换「单视频循环 / 顺序循环 / 随机播放」及轮换间隔，从媒体库一键加入当前播放列表。
-4. **显示器（Outputs）**：查看已连接显示器的物理分辨率与刷新率、单独暂停/继续、切换下一张及检查实时解码路径与暂停原因。
-5. **设置与关于（Settings）**：管理媒体库来源目录、全屏/熄屏/游戏/显存/电池供电自动暂停开关、VA-API 与 RGB 策略、HDR tone mapping 曲线 / 母版峰值亮度 / 转码编码器策略（`auto`/`gpu`/`cpu`）、桌面开机自启与项目关于弹窗（`MIT`，主页 <https://github.com/suluoMISS/liuguang>）。
+- **ZUI + Vulkan 1.3 原生渲染**：绕开桌面工具包重资产，空闲状态下通过 `epoll + eventfd` 零 CPU 唤醒等待事件，实测显存占用约 `103 MiB`。
+- **可见优先缩略图引擎**：滚动媒体库时优先加载视口可见卡片（左上优先逆序压入异步请求队列，队列容量 96），失败自动标记 `.thumb_failed` 并在约 `1.2 秒` 后退避重试，连接重连时自动清理失败缓存。
+- **GPU 平滑惯性滚动与 Mondrian 网格**：支持 4 列 / 6 列响应式瀑布排布、列表视图及实时 FPS/VRAM/解码路径遥测栏。
+- **可选毛玻璃合成背景**：支持 Wayland `ext-background-effect-v1` 毛玻璃（默认由合成器能力自动开启，可通过 `--no-frosted-glass` 开关）。
+- **动态主题色 & 全双语同步**：根据当前壁纸提取动态强调色（Accent），实时切换 `zh-Hans` / `en-US` 并同步到守护进程、CLI 与 TUI。
+- **单实例互斥与智能 ICD 过滤**：使用 `flock` 保护同 Socket 会话只开一个控制窗；启动前主动屏蔽 `lavapipe` / `swiftshader` 软件 Vulkan 驱动避免误加载 `libLLVM`。
 
 ---
 
-## 2. 常用快捷键
+## 2. 五大功能页面
 
-- `Ctrl + F`：聚焦媒体库搜索框
-- `Escape`：取消搜索或收起详情弹窗
-- `Space`：暂停 / 恢复当前播放
-- `?` / 菜单：打开内置快捷键速查窗口
+| 页面 ID | 中文名称 | 主要功能 |
+|---|---|---|
+| `library` | 媒体库 | 搜索过滤（名称/视频/图片/大小/修改时间排序）、单击即设壁纸、右键/操作按钮准备缓存（Prepare）或移除、管理来源目录、右侧即时参数微调（输出适配/缩放/水平垂直偏移/旋转/亮度） |
+| `playlists` | 播放列表 | 新建/编辑/删除播放列表，设置切换模式（`sequential`/`shuffle`/`random`）、间隔、视频播完行为（`next`/`loop`）、去重及绑定指定显示器，支持一键启停播放 |
+| `displays` | 显示器 | 枚举已连接显示输出、状态与分辨率模式，按屏幕独立设定适配方式、旋转、亮度、转场参数并持久化写回 `config.toml` |
+| `settings` | 设置 | 实时调整解码器偏好（`auto`/`vulkan`/`vaapi`/`software`）、DMA-BUF RGB 转换、HDR 色调映射（曲线与峰值亮度）、转码策略、7 维暂停策略、游戏白黑名单、界面语言与字体缩放，支持原子保存 |
+| `about` | 关于 | 查看版本、架构与运行时信息，打开交互式快捷键弹窗 |
 
 ---
 
-## 3. 命令行参数与无人值守自检
+## 3. 命令行参数
 
-```bash
-liuguang-gui [--persona user|system] [--socket <路径>] [--config <路径>] [--self-test]
+```text
+liuguang-gui [--persona auto|user|system] [--lang system|zh-Hans|en-US]
+             [--socket PATH] [--config PATH]
+             [--open-page library|playlists|displays|settings|about]
+             [--show-shortcuts] [--frosted-glass|--no-frosted-glass]
+             [--scroll-y PX] [--dump-layout PATH] [--demo-prepare ITEM]
+             [--demo-apply ITEM] [--self-test]
 ```
 
-- `--self-test`：自动化验证 IPC 连通、媒体枚举、缩略图读取、输出查询与配置读写闭环（建议配合独立测试 socket 运行）。
+| 选项 | 说明 |
+|---|---|
+| `--open-page <page>` | 启动后直接跳转到指定页面 |
+| `--show-shortcuts` | 启动后自动弹出快捷键说明弹窗 |
+| `--frosted-glass` / `--no-frosted-glass` | 强制开启或关闭背景毛玻璃效果 |
+| `--lang <pref>` | 临时覆盖界面语言（`system` / `zh-Hans` / `en-US`） |
+| `--scroll-y <px>` | 调试或截图时指定初始滚动位置 |
+| `--dump-layout <path>` | 导出当前 UI 控件布局坐标（用于自动化视觉/布局验证） |
+| `--self-test` | 在无桌面环境中执行 UI 布局、队列与状态机自检后退出 |
+
+---
+
+## 4. 快捷键速查
+
+| 快捷键 | 作用域 | 功能 |
+|---|---|---|
+| `Ctrl + F` | 媒体库 | 聚焦搜索输入框 |
+| `Esc` | 全局 / 媒体库 | 关闭弹窗 / 右键菜单 / 清空搜索关键词 |
+| `F5` | 媒体库 | 触发守护进程异步重扫媒体库 |
+| `Space` | 播放控制 | 暂停 / 恢复动态壁纸播放 |
+| `→` / `←` | 播放控制 | 切换到下一张 / 返回上一张壁纸 |
+| `F1` | 全局 | 打开或关闭内置快捷键弹窗 |

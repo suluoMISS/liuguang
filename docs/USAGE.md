@@ -1,109 +1,103 @@
-# 使用指南
+# 命令行使用手册（v0.4.0）
 
-安装完成后可直接使用以下三个命令：
-
-| 命令 | 定位 | 说明 |
-|---|---|---|
-| `liuguang` | 核心守护进程 | 建议由 `systemd` 托管运行；也支持 `check-config` / `show` 离线工具 |
-| `liuguangctl` | CLI + TUI 控制端 | 支持本机与通过 SSH 远程管理 |
-| `liuguang-gui` | GTK4 图形界面 | 曜晶流光画报墙与可视化控制中心（详见 [GUI.md](GUI.md)） |
+**流光（Liuguang）** 安装后包含三个纯 Zig 静态构建的核心可执行文件：
+1. `liuguang` — 后台动态壁纸守护进程与配置检查工具
+2. `liuguangctl` — 命令行控制工具与内置 5 页 TUI 入口
+3. `liuguang-gui` — ZUI + Vulkan 1.3 桌面控制面板
 
 ---
 
-## 1. 常用 CLI 操作
-
-```bash
-# 查看当前运行状态、解码路径、输出通道及暂停原因
-liuguangctl status
-
-# 查看显示输出名（配置 [outputs."<名>"] 时需使用这里报出的真实输出名）
-liuguangctl outputs
-
-# 应用视频壁纸并锁定单曲循环（--pin）
-liuguangctl set ~/Pictures/Wallpapers/loop.mp4 --pin
-
-# 应用图片壁纸（可同时指定适配参数）
-liuguangctl set ~/Pictures/Wallpapers/scenery.png --fit cover --zoom 1.0
-
-# 解除单曲锁定 / 手动切换下一张
-liuguangctl pin off
-liuguangctl next
-
-# 手动暂停 / 恢复播放（暂停原因记为 user）
-liuguangctl pause
-liuguangctl resume
-
-# 设置切换转场效果与时长（毫秒）
-liuguangctl transition slide --duration 600 --easing ease-in-out
-
-# 热重载配置文件（不中断播放）
-liuguangctl reload
-
-# 启动远程终端控制台（TUI）
-liuguangctl tui
-```
-
-### 控制特定形态或特定输出
-
-- 多显示器独立控制：`liuguangctl set a.mp4 --output DP-1`、`liuguangctl set b.png --output HDMI-A-1`
-- 管理**无桌面系统服务**：在命令前附加 `--persona system`（如 `liuguangctl --persona system status`）
-- 手工指定 Socket：`liuguangctl --socket /run/liuguang/control.sock status`
-
-### 退出码约定
-
-| 退出码 | 含义 |
-|---|---|
-| `0` | 命令成功执行 |
-| `1` | 守护进程拒绝请求或业务错误（文件不存在、需转码、无权限等） |
-| `2` | 命令行参数格式/取值越界（由 clap 直接校验拦截） |
-| `3` | 无法连接 `liuguang` socket（服务未启动或缺少 `liuguang-ctl` 组权限） |
-
----
-
-## 2. 守护进程独立工具命令
-
-```bash
-# 离线校验 TOML 配置合法性
-liuguang check-config ~/.config/liuguang/config.toml
-
-# 脱离守护进程单独在屏幕上点亮一张 PNG（Ctrl+C 退出并释放设备）
-liuguang show /path/to/test.png
-```
-
----
-
-## 3. 解读 `liuguangctl status`
+## 1. 守护进程 `liuguang`
 
 ```text
-state:      VideoPlaying
-output:     eDP-1
-media:      /home/user/Pictures/Wallpapers/demo.mp4
-mode:       2560x1600@165.002
-paused:     false
-backend:    wayland
-decoder:    vaapi:nvdec(dmabuf-rgb)
-channel[eDP-1]: state=VideoPlaying media=... decoder=vaapi:nvdec(dmabuf-rgb) paused=false pinned=true
-  video: presented=32815 dropped_late=0 dropped_queue=0 queue_len=2
-  present: ok=365539 failures=0 consecutive_failures=0
-  dmabuf:  is_dmabuf=true fallbacks=0 keepalive_len=0
-uptime:     6128s
+用法:
+  liuguang [--backend auto|wayland|drm|mock] [--persona auto|user|system]
+           [--lang system|zh-Hans|en-US] [--config PATH] [--socket PATH]
+           [--state-file PATH] [--device DEV] [--headless]
+  liuguang wayland-caps
+  liuguang check-config [PATH]
+  liuguang show <IMAGE> [--output NAME] [--fit cover|contain|stretch|center]
+                [--zoom N] [--offset-x N] [--offset-y N]
 ```
 
-- **`decoder`**：
-  - `vulkan:<codec>(dmabuf)` / `vaapi:nvdec(dmabuf)` / `vaapi:vah264dec(dmabuf)`：零拷贝 DMA-BUF 直通（优先 Vulkan Video，不支持时回退 VA-API）；
-  - `vulkan:<codec>(dmabuf-rgb)` / `vaapi:nvdec(dmabuf-rgb)`：GPU 端完成 NV12→RGB 后仍保持零拷贝；
-  - `software:...(rgba)`：CPU 共享内存回退路径；
-  - `static` / `none`：静态图片展示（此时不占用视频解码器与高频轮询）。
-- **`paused_by`**：展示当前触发暂停的所有原因（例如 `battery`、`fullscreen`、`game_running`、`gpu_memory`、`screen_off`、`user`）。
+### 常用运维命令
+
+```bash
+# 查看当前 Wayland 合成器对 wlr-layer-shell / dma-buf / fractional-scale / foreign-toplevel 的支持度
+liuguang wayland-caps
+
+# 校验证书与配置文件语法及路径越界守卫
+liuguang check-config ~/.config/liuguang/config.toml
+
+# 一次性直出静态图片到屏幕并常驻（不启用完整轮换库时可用）
+liuguang show ~/Pictures/wallpapers/hero.png --output DP-1 --fit cover
+
+# 在无物理显示器的 CI 或容器中以 mock 后端启动调试
+liuguang --backend mock --headless --socket /tmp/liuguang.sock
+```
 
 ---
 
-## 4. 常见问题
+## 2. 控制端 `liuguangctl`
 
-| 现象 | 原因 | 处理方式 |
+```text
+用法:
+  liuguangctl [--socket PATH] [--persona auto|user|system] [--media-dir DIR]
+              [--lang system|zh-Hans|en-US] [--json] <command> [args...]
+```
+
+### 子命令一览
+
+| 命令 | 示例 | 说明 |
 |---|---|---|
-| 返回码 `3` 连不上服务 | 服务未起或不在 `liuguang-ctl` 组 | 检查 `systemctl --user status liuguang` 或系统模式加组后重登 |
-| 媒体列表返回 `NOT_CONFIGURED` | 配置缺少 `[library]` 段 | 补全 `[library] root = "..."` 或重跑 `./scripts/install.sh --mode user` |
-| 视频应用返回 `NEEDS_PREPARATION` | 超出硬件解码规格（8K H.264 / 10bit HDR10） | 在 GUI 点击「准备」或等待自动转码完成通知 `MEDIA_PREPARED`（10bit HDR 自动在线性光做 tone map 转 SDR，旧版本缓存升版后自动重转） |
-| 壁纸整屏发红 | 合成器只读取多平面 YUV 的 Y 通道 | 确保 `[media] video_dmabuf_rgb = "auto"`（或设为 `"always"`） |
-| 需排查 Vulkan Video 驱动问题 | 确认是否与 Vulkan Video 解码相关 | 临时设置 `LIUGUANG_VIDEO_VULKAN=0` 后重启守护进程，强制回退 VA-API 对照 |
+| `status` | `liuguangctl status` / `liuguangctl --json status` | 查询运行态、输出、当前壁纸、帧率、丢帧、解码器及显存/策略暂停原因 |
+| `outputs` | `liuguangctl outputs` | 枚举已连接的显示输出名称、连接状态与当前模式 |
+| `set` | `liuguangctl set <PATH> [--output DP-1] [--fit cover] [--zoom 1.0] [--offset-x 0] [--offset-y 0] [--rotation 0] [--brightness 1.0] [--pin\|--no-pin]` | 将指定图片或视频立即设为壁纸（相对路径默认参考 `[library]` / `--media-dir`） |
+| `next` | `liuguangctl next [--output DP-1]` | 切换到播放列表或目录中的下一项 |
+| `pin` | `liuguangctl pin [on\|off\|toggle] [--output DP-1]` | 锁定或解锁当前壁纸（锁定后暂停自动定时轮换） |
+| `pause` | `liuguangctl pause [--output DP-1]` | 手动暂停播放（如长时间暂停会自动释放显存并保留全分辨率快照） |
+| `resume` | `liuguangctl resume [--output DP-1]` | 恢复动态壁纸播放 |
+| `transition` | `liuguangctl transition fade --duration 350 --easing ease-in-out --direction left` | 实时更新转场特效（`fade` \| `slide` \| `wipe` \| `circle` \| `random` \| `none`） |
+| `reload` | `liuguangctl reload` | 热重载 `config.toml` |
+| `rescan` | `liuguangctl rescan` | 通知守护进程立即后台重新扫描全量媒体库目录 |
+| `lang` | `liuguangctl lang [get\|system\|zh-Hans\|en-US]` | 查看或设置 CLI / TUI / GUI / Daemon 全局语言偏好（写入 `prefs.toml`） |
+| `tui` | `liuguangctl tui` / `liuguangctl tui --dump 120x36` | 打开原生 ANSI/SGR 交互控制台 |
+
+### `status` 典型输出示例（v0.4.0 Vulkan Video 零拷贝）
+
+```text
+状态:       Playing (来源: playlist, 后端: wayland, 解码: vulkan:h264(dmabuf-xrgb))
+主输出:     eDP-1 (2560x1600@165Hz)
+当前媒体:   /home/user/Videos/柠檬_1.mp4
+视频帧率:   60.0 fps (已呈递: 3600, 丢帧: 0, 失败: 0, 零拷贝 DMA-BUF: true)
+暂停原因:   无
+```
+
+---
+
+## 3. 图形面板 `liuguang-gui`
+
+```bash
+# 打开控制中心（默认打开媒体库页）
+liuguang-gui
+
+# 直接打开特定页面或快捷键弹窗
+liuguang-gui --open-page settings
+liuguang-gui --show-shortcuts
+
+# 关闭合成器毛玻璃（若部分驱动存在视觉兼容问题）
+liuguang-gui --no-frosted-glass
+```
+
+全部图形界面命令行开关与快捷键参见 [docs/GUI.md](GUI.md)。
+
+---
+
+## 4. `liuguangctl` 退出码约定
+
+| 退出码 | 含义 | 说明 |
+|---|---|---|
+| `0` | 成功 (`EXIT_OK`) | 命令执行成功或 `--help` / `--version` |
+| `1` | 运行期错误 (`EXIT_ERROR`) | 权限拒绝、文件不可读、配置/参数校验失败、输出名未知等 |
+| `2` | 命令行用法错误 (`EXIT_USAGE`) | 未知选项、缺少必需参数或参数格式无效 |
+| `3` | 守护进程不可达 (`EXIT_UNAVAILABLE`) | 控制 Socket 不存在或连接被拒绝（守护进程未启动） |

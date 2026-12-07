@@ -1,122 +1,118 @@
-# 开发与贡献指南
+# 开发与构建指南（v0.4.0）
+
+**流光（Liuguang）v0.4.0** 使用 **Zig 0.17.1** 统一构建守护进程（`liuguang`）、控制端（`liuguangctl`）及图形界面（`liuguang-gui`）。
+
+---
 
 ## 1. 环境准备
 
-- **Rust**：`1.85+`（edition 2024）
-- **工具链与系统依赖**：`pkg-config`、`wayland-client`、`libdrm`、GStreamer 开发包；推荐补充 `libva` + `ffmpeg`（零拷贝与转码）以及 `gtk4` + `libadwaita`（图形界面）。
+### 安装 Zig 0.17.1
 
-建议将缓存与构建产物集中放在仓库工作目录下，保持外部环境整洁：
+推荐使用官方预编译压缩包解压至 `~/.local/zig-0.17.1` 并软链 `~/.local/bin/zig -> ~/.local/zig-0.17.1/zig`（CI 中通过 `mlugg/setup-zig@v2` 安装 `0.17.1`），或使用 Nix：
 
 ```bash
-export CARGO_HOME=$PWD/.cargo-home
-export CARGO_TARGET_DIR=$PWD/.work/build
+nix develop
+```
+
+### 处理 Vulkan 头文件（可选）
+
+`build.zig` 默认检索系统头文件（如 `/usr/include/vulkan/vulkan.h`）。如果目标主机没有安装系统的 `vulkan-headers` 包，可克隆官方仓库并通过环境变量注入：
+
+```bash
+git clone --depth 1 https://github.com/KhronosGroup/Vulkan-Headers.git /tmp/Vulkan-Headers
+export LIUGUANG_VULKAN_INCLUDE=/tmp/Vulkan-Headers/include
+# build.zig 同时兼容 RYN_VULKAN_INCLUDE
+```
+
+或使用仓库内置辅助脚本 `./dev.sh`（如存在并指向本地头文件与缓存路径）。
+
+---
+
+## 2. 常用构建命令
+
+```bash
+# 完整默认构建（Debug 模式，生成 zig-out/bin/{liuguang,liuguangctl,liuguang-gui}）
+zig build
+
+# ReleaseFast 生产构建（体积最优、自动 strip）
+zig build -Doptimize=ReleaseFast
+
+# 仅构建守护进程与控制端（无头服务器/无 GUI 依赖场景）
+zig build -Doptimize=ReleaseFast -Dgui=false
+
+# 一键构建 ReleaseFast 并执行产物大小 / strip / 关键扩展符号自检
+bash scripts/build-release.sh
+
+# 仅构建并测试 GUI 控制面板
+bash scripts/build-gui.sh --check
+bash scripts/build-gui.sh --release
+```
+
+### `build.zig` 支持的构建选项
+
+| 选项 | 类型 | 默认值 | 说明 |
+|---|---|---|---|
+| `-Doptimize=...` | enum | `Debug` | 标准 Zig 优化等级，发布请使用 `ReleaseFast` |
+| `-Dgui=bool` | `bool` | `true` | 是否编译 `liuguang-gui`（`false` 可跳过 freetype/harfbuzz/fontconfig/xkb/png 依赖） |
+| `-Ddaemon=bool` | `bool` | `true` | 是否编译 `liuguang` |
+| `-Dctl=bool` | `bool` | `true` | 是否编译 `liuguangctl` |
+
+---
+
+## 3. 测试与质量门禁
+
+### 静态检查与单元测试（`zig build check`）
+
+`zig build check` 一次串联执行以下检查：
+1. **零拷贝 AST 静态检查**（扫描热路径是否有不允许的堆/帧拷贝违例）；
+2. **`zig fmt --check` 格式校验**；
+3. **全模块单元测试**：覆盖 `core`（配置/TOML/路径边界/IPC/双语）、`daemon`（H.264 解析/MP4 解复用/Vulkan Video/VA-API/Policy/转码）、`ctl`（CLI/TUI 状态机）、`gui`（主题/布局/网格/虚拟滚动/状态）。
+
+```bash
+zig build check
+```
+
+### 完整 CI 门禁与组合构建矩阵（`scripts/ci.sh`）
+
+与 GitHub Actions [`.github/workflows/ci.yml`](../.github/workflows/ci.yml) 对齐，执行：
+- 阶段 A：`zig build check`；
+- 阶段 B：`scripts/feature-matrix.sh`（验证仅 `ctl`、仅 `daemon`、仅 `gui` 与 `ReleaseFast` 全量组合构建均无条件编译断裂）。
+
+```bash
+bash scripts/ci.sh
+```
+
+### 无头 Mock 守护进程冒烟验证
+
+不依赖实体显示器或 Wayland 会话即可完整验证后端 → IPC → CLI → TUI 链路：
+
+```bash
+TMP="$(mktemp -d)"
+mkdir -p "$TMP/media" "$TMP/cache"
+printf '[display]\nbackend = "mock"\n[library]\nroot = "%s/media"\nimage_dirs = ["%s/media"]\nvideo_dirs = ["%s/media"]\n' "$TMP" "$TMP" "$TMP" > "$TMP/config.toml"
+
+XDG_CACHE_HOME="$TMP/cache" ./zig-out/bin/liuguang \
+  --backend mock --headless --socket "$TMP/control.sock" --config "$TMP/config.toml" --state-file "$TMP/state.json" &
+DPID=$!
+sleep 0.3
+
+./zig-out/bin/liuguangctl --socket "$TMP/control.sock" status
+./zig-out/bin/liuguangctl --socket "$TMP/control.sock" --json status
+./zig-out/bin/liuguangctl --socket "$TMP/control.sock" tui --dump 120x36
+kill "$DPID"
 ```
 
 ---
 
-## 2. 构建命令
+## 4. 关键开发约定
 
-```bash
-# 1) 守护进程与控制端 CLI/TUI（带 VA-API 零拷贝与 GStreamer 视频链路）
-cargo build --release -p liuguang -p liuguangctl --features liuguang/vaapi
-
-# 2) 不含 VA-API 的纯 GStreamer 构型（用于极简依赖环境或 RPM 打包）
-cargo build --release -p liuguang -p liuguangctl --features liuguang/gstreamer
-
-# 3) GTK4 + libadwaita 图形界面（独立 workspace）
-./scripts/build-gui.sh --release
-./scripts/build-gui.sh --release --install   # 安装到 ~/.local/bin 与桌面图标目录
-```
-
----
-
-## 3. Feature 与门禁测试
-
-直接运行不带 `--features` 的 `cargo test --workspace` 只覆盖核心状态机、IPC、TUI 等默认构型；**提交代码前必须同时验证非默认视频/GPU 渲染 feature 矩阵以及图形界面**：
-
-```bash
-# 完整工作区门禁（默认构型 + gstreamer / gles 矩阵）
-./scripts/ci.sh
-
-# 零拷贝模块与启用 vaapi 的守护进程测试
-cargo test -p liuguang-vaapi
-cargo test -p liuguang --features vaapi --lib
-
-# GTK4 GUI 检查与单测
-(cd apps/liuguang-gui && cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test)
-```
-
----
-
-## 4. 调试环境变量
-
-仅限开发排障时使用：
-
-| 变量 | 用途 |
-|---|---|
-| `LIUGUANG_VAAPI_PROFILE=1` | 打印 VA-API 冷启动、节点挑选与首帧导出耗时 |
-| `LIUGUANG_VIDEO_VULKAN=0` | 关闭 Vulkan Video 后端、强制走 VA-API（用于显存对比与驱动排障；可配合 `cargo run --release -p liuguang-vaapi --example vulkan_probe` / `rgb_convert_probe` 实测） |
-| `LIUGUANG_RGB_STATS=1` | 周期性打印 GPU NV12→RGB 转换各阶段耗时 |
-| `LIUGUANG_VIDEO_PREFETCH=0..4` | 调整视频解码预读缓冲队列深度（`0` 退回同步拉帧） |
-| `LIUGUANG_DMABUF_IMMED=0` | 禁用 `zwp_linux_dmabuf_v1` 同步立即导入 |
-| `LIUGUANG_VIDEO_DMABUF=off` | 强制视频回退系统内存共享路径，排查合成器兼容问题 |
-| `LIUGUANG_GUI_DEBUG=1` | 输出 GUI 详细交互与缩略图缓存日志 |
-
----
-
-## 5. 代码约束
-
-1. **`unsafe_code = "deny"`**：工作区及 GUI 默认禁止 `unsafe`；仅 FFI 与少量底层的底层模块按模块/函数作用域申请并附安全注释。
-2. **严禁业务代码 `unwrap()` / `expect()`**：非 `#[cfg(test)]` 代码开启了 Clippy `unwrap_used = "deny"` 与 `expect_used = "deny"`，所有运行时错误均应通过 `Result` 优雅降级并向用户返回可操作提示。
-3. **`liuguang-core` 纯净边界**：禁止引入 GTK、DRM、GStreamer、Wayland 等重型系统依赖，保证纯逻辑可跨环境快速测试。
-4. **中文交互文案**：用户可见提示、状态说明与错误提示统一使用清晰中文，明确告知原因与后续可操作动作。
-
----
-
-## 6. 本仓库与公开仓库的关系
-
-本仓库（本机开发主线，`main`）与公开仓库
-[`suluoMISS/liuguang`](https://github.com/suluoMISS/liuguang)（`public/main`，跟踪
-`origin/main`）是**两条独立历史**：本仓库从 `ambient-*` 时代延续，包含完整开发过程与
-`docs/archive/` 等内部材料；公开仓库是从某个版本点导出的干净镜像。
-
-因此：
-
-- **不要**把 `main` 直接 `push` 到 `origin`（历史无关，`--force` 会覆盖公开主线与已发布 tag）。
-- 发布镜像走 `public/main` 分支（`git branch --track public/main origin/main`，已建好）。
-- `origin` 的 push refspec 已限定为 `refs/heads/public/main:refs/heads/main`，
-  在 `main` 上误敲 `git push origin` 也只会推 `public/main`。
-
-### CI 覆盖
-
-公开仓库的 GitHub Actions（`.github/workflows/ci.yml`）跑两个 job：
-
-- `checks`：装 `pkg-config` + glib/GStreamer/`gbm`/`libva`/FFmpeg 开发包与
-  `gstreamer1.0-vaapi` 后，跑核心 workspace 的 fmt / clippy / test 以及
-  gstreamer、gles 两条 feature 矩阵；
-- `gui`：装 GTK4、libadwaita、gdk-pixbuf 与 `xvfb`，在 `apps/liuguang-gui`
-  （独立 workspace）里跑 fmt / clippy / test（有头用例走 `xvfb-run`）。
-
-本地复现：核心侧 `./scripts/ci.sh`；GUI 侧进 `apps/liuguang-gui` 跑
-`cargo fmt --all -- --check && cargo clippy --all-targets -- -D warnings && cargo test`。
-
-### 发布到公开仓库的推荐流程
-
-```bash
-# 1) 把要公开的改动以干净提交放进 public/main
-git switch public/main
-git checkout main -- <要公开的路径...>       # 只取需要的文件，不带内部材料
-git status                                    # 确认没有 docs/archive/、.work/ 等
-git commit -m "feat: …"
-
-# 2) 本地校验（与 CI 同口径）
-cargo fmt --all --check
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-
-# 3) 推送（凭证由本机 gh 提供）
-git -c credential.helper='!f() { echo username=x-access-token; echo password='"$(gh auth token)"'; }; f' push origin public/main:main
-```
-
-只同步个别文件时，用 `git diff main public/main -- <路径>` 先看差异，再决定取舍；
-**永远不要**用 `git push --force` 覆盖公开仓库。
+1. **只读依赖目录**：`deps/zui/` 与 `protocols/` 除非显式同步上游框架或协议 XML，否则禁止在业务提交中修改。
+2. **Wayland 协议绑定**：`build.zig` 在构建期自动调用 `wayland-scanner` 将 `protocols/{wayland,wlr}/*.xml` 生成 C/Zig 绑定并编入静态产物。
+3. **Vulkan 校验层调试**：调试 `vk_video.zig` 或 `src/gui/` 时，在确保已安装 `vulkan-validation-layers` 的机器上运行：
+   ```bash
+   VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation ./zig-out/bin/liuguang --backend wayland
+   ```
+4. **发布打包脚本**：
+   - Arch：`packaging/arch/PKGBUILD`、`packaging/arch/gui/PKGBUILD`
+   - Debian：`scripts/deb-build.sh`
+   - RPM：`scripts/rpm-build.sh`
