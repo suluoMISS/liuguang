@@ -248,13 +248,15 @@ pub const WaylandHost = struct {
             if (rel.shm_fd >= 0) _ = linux.close(rel.shm_fd);
             rel.gpa.destroy(rel);
         }
+        for (self.outputs.items) |out| self.destroyOutput(out);
+        self.outputs.deinit(self.gpa);
+        self.outputs = .empty;
         for (self.toplevels.items) |tr| {
             if (tr.handle) |h| c.zwlr_foreign_toplevel_handle_v1_destroy(h);
             self.gpa.destroy(tr);
         }
         self.toplevels.deinit(self.gpa);
-        for (self.outputs.items) |out| self.destroyOutput(out);
-        self.outputs.deinit(self.gpa);
+        self.toplevels = .empty;
         if (self.black_buf) |b| c.wl_buffer_destroy(b);
         if (self.black_pool) |p| c.wl_shm_pool_destroy(p);
         if (self.black_fd >= 0) _ = linux.close(self.black_fd);

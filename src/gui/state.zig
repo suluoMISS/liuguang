@@ -293,6 +293,7 @@ pub const AppState = struct {
     toast_until_ns: u64 = 0,
     // In-flight thumbnail timestamps (auto-recovers evicted/dropped thumbs!) & dynamic accent cache.
     requested_thumbs: std.StringHashMapUnmanaged(u64) = .empty,
+    thumb_retry_at_ns: u64 = 0,
     thumb_accents: std.StringHashMapUnmanaged([3]u8) = .empty,
     pub fn init(
         gpa: std.mem.Allocator,
@@ -494,6 +495,17 @@ pub const AppState = struct {
     }
     pub fn markThumbDone(self: *AppState, tkey: []const u8) void {
         _ = self.requested_thumbs.remove(tkey);
+    }
+    pub fn markThumbBackoff(self: *AppState, tkey: []const u8, now_ns: u64, delay_ns: u64) void {
+        const retry_at = now_ns + delay_ns;
+        if (self.requested_thumbs.getPtr(tkey)) |ts| {
+            ts.* = retry_at -| (4 * std.time.ns_per_s);
+        } else if (core.pathguard.fmtInto(self.thumb_snap.ensure(self.gpa), "{s}", .{tkey})) |stored| {
+            self.requested_thumbs.put(self.gpa, stored, retry_at -| (4 * std.time.ns_per_s)) catch return;
+        } else |_| {}
+        if (self.thumb_retry_at_ns == 0 or retry_at < self.thumb_retry_at_ns) {
+            self.thumb_retry_at_ns = retry_at;
+        }
     }
     pub fn cacheThumbAccent(self: *AppState, media_id: []const u8, rgb: [3]u8) void {
         if (self.thumb_accents.getPtr(media_id)) |slot| {

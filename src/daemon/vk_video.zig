@@ -462,6 +462,8 @@ pub const VkVideoContext = struct {
     has_vp9: bool = false,
     has_sync2: bool = false,
     coincide: bool = false,
+    distinct: bool = false,
+    max_dpb_slots: u32 = 17,
     bs_off_align: u64 = 256,
     bs_sz_align: u64 = 256,
     render_node: [64]u8 = @splat(0),
@@ -609,6 +611,9 @@ pub const VkVideoContext = struct {
         if (self.fn_.getPhysVidCaps.?(self.pd, &prof, &caps) != c.VK_SUCCESS) return error.NoH264Decode;
         self.h264_ok = true;
         self.coincide = (decc.flags & c.VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_COINCIDE_BIT_KHR) != 0;
+        self.distinct = (decc.flags & c.VK_VIDEO_DECODE_CAPABILITY_DPB_AND_OUTPUT_DISTINCT_BIT_KHR) != 0;
+        self.max_dpb_slots = @min(@max(caps.maxDpbSlots, 2), 17);
+        if (!self.coincide and !self.distinct) return error.NoH264Decode;
         self.bs_off_align = @max(caps.minBitstreamBufferOffsetAlignment, 1);
         self.bs_sz_align = @max(caps.minBitstreamBufferSizeAlignment, 1);
         self.enabled_ext_cnt = 0;
@@ -1085,6 +1090,7 @@ pub const VkExportPool = struct {
         src_layer: u32,
         src_lay0: c.VkImageLayout,
         src_lay1: c.VkImageLayout,
+        restore_src_layout: ?c.VkImageLayout,
         push: *const PushParams,
         busy_mask: u8,
         wait_sem: c.VkSemaphore,
@@ -1149,6 +1155,10 @@ pub const VkExportPool = struct {
             const post: c.VkImageMemoryBarrier = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = c.VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = c.VK_ACCESS_MEMORY_READ_BIT, .oldLayout = c.VK_IMAGE_LAYOUT_GENERAL, .newLayout = c.VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = self.vk.gfx_qf, .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_EXTERNAL, .image = self.exports[slot].img, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 } };
             f.cmdPipelineBarrier.?(cmd, c.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &post);
         }
+        if (restore_src_layout) |rl| if (src_img0 != null) {
+            const restore_b: c.VkImageMemoryBarrier = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .srcAccessMask = c.VK_ACCESS_SHADER_READ_BIT, .dstAccessMask = 0, .oldLayout = c.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, .newLayout = rl, .srcQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .image = src_img0, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = src_layer, .layerCount = 1 } };
+            f.cmdPipelineBarrier.?(cmd, c.VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &restore_b);
+        };
         if (f.endCmdBuf.?(cmd) != c.VK_SUCCESS) return error.VkCmdFail;
         self.vk.lockQueue();
         defer self.vk.unlockQueue();
@@ -1183,7 +1193,7 @@ pub const VkExportPool = struct {
         defer f.destroyImgView.?(d, yv, null);
         if (f.createImgView.?(d, &uvci, null, &uvv) != c.VK_SUCCESS) return error.VkViewFail;
         defer f.destroyImgView.?(d, uvv, null);
-        const info = try self.convertNv12Views(yv, uvv, vkf.img[0], vkf.img[1], 0, vkf.layout[0], vkf.layout[1], push, busy_mask, vkf.sem[0], vkf.sem_value[0]);
+        const info = try self.convertNv12Views(yv, uvv, vkf.img[0], vkf.img[1], 0, vkf.layout[0], vkf.layout[1], null, push, busy_mask, vkf.sem[0], vkf.sem_value[0]);
         if (vkf.sem[0] != null and f.queueSubmit2 != null and self.vk.has_sync2) vkf.sem_value[0] += 1;
         vkf.layout[0] = c.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         vkf.access[0] = c.VK_ACCESS_2_SHADER_SAMPLED_READ_BIT;
@@ -1293,12 +1303,15 @@ pub const VkH264Decoder = struct {
     dpb_img: c.VkImage = null,
     dpb_mem: c.VkDeviceMemory = null,
     dpb_views: [17]c.VkImageView = @splat(null),
+    dpb_y_views: [17]c.VkImageView = @splat(null),
+    dpb_uv_views: [17]c.VkImageView = @splat(null),
     dst_img: c.VkImage = null,
     dst_mem: c.VkDeviceMemory = null,
     dst_layers: u8 = 1,
     dst_vid_views: [4]c.VkImageView = @splat(null),
     dst_y_views: [4]c.VkImageView = @splat(null),
     dst_uv_views: [4]c.VkImageView = @splat(null),
+    use_coincide: bool = false,
     pool: VkExportPool = undefined,
     has_pool: bool = false,
     bs_buf: c.VkBuffer = null,
@@ -1309,7 +1322,8 @@ pub const VkH264Decoder = struct {
     gop_id: u32 = 0,
     need_reset: bool = true,
     slot_init: [17]bool = @splat(false),
-    dst_init: [4]bool = @splat(false),
+    slot_layout: [17]c.VkImageLayout = @splat(c.VK_IMAGE_LAYOUT_UNDEFINED),
+    dst_layout: [4]c.VkImageLayout = @splat(c.VK_IMAGE_LAYOUT_UNDEFINED),
     reorder: [4]ReorderItem = @splat(.{}),
     visible_w: u32 = 0,
     visible_h: u32 = 0,
@@ -1343,14 +1357,20 @@ pub const VkH264Decoder = struct {
         if (fps_limit > 0) fps = @min(fps, @as(f64, @floatFromInt(fps_limit)));
         const full = sps.full_range or trk.color.full_range;
         const mc: u16 = if (sps.has_vui and sps.vui.flags.color_description_present_flag != 0) sps.matrix_coeffs else trk.color.matrix;
+        const use_coincide = vk.coincide;
+        var dpb = h264.DpbState.init(sps.std_sps.max_num_ref_frames);
+        if (use_coincide) {
+            dpb.max_slots = @intCast(@min(vk.max_dpb_slots, @max(@as(u32, dpb.max_refs) + 1, @as(u32, dpb.max_refs) + dst_layers + 1)));
+        }
         self.* = .{
             .gpa = gpa,
             .vk = vk,
             .trk = trk,
             .sps = sps,
             .pps = pps,
-            .dpb = h264.DpbState.init(sps.std_sps.max_num_ref_frames),
+            .dpb = dpb,
             .dst_layers = dst_layers,
+            .use_coincide = use_coincide,
             .visible_w = vw,
             .visible_h = vh,
             .coded_w = sps.coded_w,
@@ -1396,33 +1416,71 @@ pub const VkH264Decoder = struct {
         const pci: c.VkVideoSessionParametersCreateInfoKHR = .{ .sType = c.VK_STRUCTURE_TYPE_VIDEO_SESSION_PARAMETERS_CREATE_INFO_KHR, .pNext = &h264_ci, .videoSession = self.sess };
         if (f.createVidParams.?(d, &pci, null, &self.params) != c.VK_SUCCESS) return error.VkParamsFail;
         var plist: c.VkVideoProfileListInfoKHR = .{ .sType = c.VK_STRUCTURE_TYPE_VIDEO_PROFILE_LIST_INFO_KHR, .profileCount = 1, .pProfiles = &prof };
-        const dpbi: c.VkImageCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &plist, .imageType = c.VK_IMAGE_TYPE_2D, .format = c.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .extent = .{ .width = self.coded_w, .height = self.coded_h, .depth = 1 }, .mipLevels = 1, .arrayLayers = self.dpb.max_slots, .samples = c.VK_SAMPLE_COUNT_1_BIT, .tiling = c.VK_IMAGE_TILING_OPTIMAL, .usage = c.VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR, .sharingMode = c.VK_SHARING_MODE_EXCLUSIVE, .initialLayout = c.VK_IMAGE_LAYOUT_UNDEFINED };
+        const qfs = [_]u32{ self.vk.gfx_qf, self.vk.dec_qf };
+        const conc = self.vk.gfx_qf != self.vk.dec_qf;
+        const dpbi: c.VkImageCreateInfo = if (self.use_coincide) .{
+            .sType = c.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &plist,
+            .flags = c.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | c.VK_IMAGE_CREATE_EXTENDED_USAGE_BIT,
+            .imageType = c.VK_IMAGE_TYPE_2D,
+            .format = c.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+            .extent = .{ .width = self.coded_w, .height = self.coded_h, .depth = 1 },
+            .mipLevels = 1,
+            .arrayLayers = self.dpb.max_slots,
+            .samples = c.VK_SAMPLE_COUNT_1_BIT,
+            .tiling = c.VK_IMAGE_TILING_OPTIMAL,
+            .usage = c.VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR | c.VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | c.VK_IMAGE_USAGE_SAMPLED_BIT,
+            .sharingMode = if (conc) c.VK_SHARING_MODE_CONCURRENT else c.VK_SHARING_MODE_EXCLUSIVE,
+            .queueFamilyIndexCount = if (conc) 2 else 0,
+            .pQueueFamilyIndices = if (conc) &qfs else null,
+            .initialLayout = c.VK_IMAGE_LAYOUT_UNDEFINED,
+        } else .{
+            .sType = c.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+            .pNext = &plist,
+            .imageType = c.VK_IMAGE_TYPE_2D,
+            .format = c.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM,
+            .extent = .{ .width = self.coded_w, .height = self.coded_h, .depth = 1 },
+            .mipLevels = 1,
+            .arrayLayers = self.dpb.max_slots,
+            .samples = c.VK_SAMPLE_COUNT_1_BIT,
+            .tiling = c.VK_IMAGE_TILING_OPTIMAL,
+            .usage = c.VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR,
+            .sharingMode = c.VK_SHARING_MODE_EXCLUSIVE,
+            .initialLayout = c.VK_IMAGE_LAYOUT_UNDEFINED,
+        };
         if (f.createImage.?(d, &dpbi, null, &self.dpb_img) != c.VK_SUCCESS) return error.VkImgFail;
         var mr: c.VkMemoryRequirements = undefined;
         f.getImgMemReq.?(d, self.dpb_img, &mr);
         const dpb_ai: c.VkMemoryAllocateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = try self.vk.findMemType(mr.memoryTypeBits, c.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
         if (f.allocMem.?(d, &dpb_ai, null, &self.dpb_mem) != c.VK_SUCCESS) return error.VkAllocFail;
         if (f.bindImgMem.?(d, self.dpb_img, self.dpb_mem, 0) != c.VK_SUCCESS) return error.VkBindFail;
-        for (0..self.dpb.max_slots) |i| {
-            const vi: c.VkImageViewCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = self.dpb_img, .viewType = c.VK_IMAGE_VIEW_TYPE_2D, .format = c.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
-            if (f.createImgView.?(d, &vi, null, &self.dpb_views[i]) != c.VK_SUCCESS) return error.VkViewFail;
-        }
-        const qfs = [_]u32{ self.vk.gfx_qf, self.vk.dec_qf };
-        const conc = self.vk.gfx_qf != self.vk.dec_qf;
-        const dsti: c.VkImageCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &plist, .flags = c.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | c.VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, .imageType = c.VK_IMAGE_TYPE_2D, .format = c.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .extent = .{ .width = self.coded_w, .height = self.coded_h, .depth = 1 }, .mipLevels = 1, .arrayLayers = self.dst_layers, .samples = c.VK_SAMPLE_COUNT_1_BIT, .tiling = c.VK_IMAGE_TILING_OPTIMAL, .usage = c.VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | c.VK_IMAGE_USAGE_SAMPLED_BIT, .sharingMode = if (conc) c.VK_SHARING_MODE_CONCURRENT else c.VK_SHARING_MODE_EXCLUSIVE, .queueFamilyIndexCount = if (conc) 2 else 0, .pQueueFamilyIndices = if (conc) &qfs else null, .initialLayout = c.VK_IMAGE_LAYOUT_UNDEFINED };
-        if (f.createImage.?(d, &dsti, null, &self.dst_img) != c.VK_SUCCESS) return error.VkImgFail;
-        f.getImgMemReq.?(d, self.dst_img, &mr);
-        const dst_ai: c.VkMemoryAllocateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = try self.vk.findMemType(mr.memoryTypeBits, c.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
-        if (f.allocMem.?(d, &dst_ai, null, &self.dst_mem) != c.VK_SUCCESS) return error.VkAllocFail;
-        if (f.bindImgMem.?(d, self.dst_img, self.dst_mem, 0) != c.VK_SUCCESS) return error.VkBindFail;
+        var vid_u: c.VkImageViewUsageCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = c.VK_IMAGE_USAGE_VIDEO_DECODE_DPB_BIT_KHR | c.VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR };
         var sampled_u: c.VkImageViewUsageCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, .usage = c.VK_IMAGE_USAGE_SAMPLED_BIT };
-        for (0..self.dst_layers) |i| {
-            const vv: c.VkImageViewCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = self.dst_img, .viewType = c.VK_IMAGE_VIEW_TYPE_2D, .format = c.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
-            const yv: c.VkImageViewCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &sampled_u, .image = self.dst_img, .viewType = c.VK_IMAGE_VIEW_TYPE_2D, .format = c.VK_FORMAT_R8_UNORM, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_PLANE_0_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
-            const uv: c.VkImageViewCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &sampled_u, .image = self.dst_img, .viewType = c.VK_IMAGE_VIEW_TYPE_2D, .format = c.VK_FORMAT_R8G8_UNORM, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_PLANE_1_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
-            if (f.createImgView.?(d, &vv, null, &self.dst_vid_views[i]) != c.VK_SUCCESS) return error.VkViewFail;
-            if (f.createImgView.?(d, &yv, null, &self.dst_y_views[i]) != c.VK_SUCCESS) return error.VkViewFail;
-            if (f.createImgView.?(d, &uv, null, &self.dst_uv_views[i]) != c.VK_SUCCESS) return error.VkViewFail;
+        for (0..self.dpb.max_slots) |i| {
+            const vi: c.VkImageViewCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = if (self.use_coincide) &vid_u else null, .image = self.dpb_img, .viewType = c.VK_IMAGE_VIEW_TYPE_2D, .format = c.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
+            if (f.createImgView.?(d, &vi, null, &self.dpb_views[i]) != c.VK_SUCCESS) return error.VkViewFail;
+            if (self.use_coincide) {
+                const yv: c.VkImageViewCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &sampled_u, .image = self.dpb_img, .viewType = c.VK_IMAGE_VIEW_TYPE_2D, .format = c.VK_FORMAT_R8_UNORM, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_PLANE_0_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
+                const uv: c.VkImageViewCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &sampled_u, .image = self.dpb_img, .viewType = c.VK_IMAGE_VIEW_TYPE_2D, .format = c.VK_FORMAT_R8G8_UNORM, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_PLANE_1_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
+                if (f.createImgView.?(d, &yv, null, &self.dpb_y_views[i]) != c.VK_SUCCESS) return error.VkViewFail;
+                if (f.createImgView.?(d, &uv, null, &self.dpb_uv_views[i]) != c.VK_SUCCESS) return error.VkViewFail;
+            }
+        }
+        if (!self.use_coincide) {
+            const dsti: c.VkImageCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &plist, .flags = c.VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | c.VK_IMAGE_CREATE_EXTENDED_USAGE_BIT, .imageType = c.VK_IMAGE_TYPE_2D, .format = c.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .extent = .{ .width = self.coded_w, .height = self.coded_h, .depth = 1 }, .mipLevels = 1, .arrayLayers = self.dst_layers, .samples = c.VK_SAMPLE_COUNT_1_BIT, .tiling = c.VK_IMAGE_TILING_OPTIMAL, .usage = c.VK_IMAGE_USAGE_VIDEO_DECODE_DST_BIT_KHR | c.VK_IMAGE_USAGE_SAMPLED_BIT, .sharingMode = if (conc) c.VK_SHARING_MODE_CONCURRENT else c.VK_SHARING_MODE_EXCLUSIVE, .queueFamilyIndexCount = if (conc) 2 else 0, .pQueueFamilyIndices = if (conc) &qfs else null, .initialLayout = c.VK_IMAGE_LAYOUT_UNDEFINED };
+            if (f.createImage.?(d, &dsti, null, &self.dst_img) != c.VK_SUCCESS) return error.VkImgFail;
+            f.getImgMemReq.?(d, self.dst_img, &mr);
+            const dst_ai: c.VkMemoryAllocateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = try self.vk.findMemType(mr.memoryTypeBits, c.VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) };
+            if (f.allocMem.?(d, &dst_ai, null, &self.dst_mem) != c.VK_SUCCESS) return error.VkAllocFail;
+            if (f.bindImgMem.?(d, self.dst_img, self.dst_mem, 0) != c.VK_SUCCESS) return error.VkBindFail;
+            for (0..self.dst_layers) |i| {
+                const vv: c.VkImageViewCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .image = self.dst_img, .viewType = c.VK_IMAGE_VIEW_TYPE_2D, .format = c.VK_FORMAT_G8_B8R8_2PLANE_420_UNORM, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
+                const yv: c.VkImageViewCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &sampled_u, .image = self.dst_img, .viewType = c.VK_IMAGE_VIEW_TYPE_2D, .format = c.VK_FORMAT_R8_UNORM, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_PLANE_0_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
+                const uv: c.VkImageViewCreateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO, .pNext = &sampled_u, .image = self.dst_img, .viewType = c.VK_IMAGE_VIEW_TYPE_2D, .format = c.VK_FORMAT_R8G8_UNORM, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_PLANE_1_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
+                if (f.createImgView.?(d, &vv, null, &self.dst_vid_views[i]) != c.VK_SUCCESS) return error.VkViewFail;
+                if (f.createImgView.?(d, &yv, null, &self.dst_y_views[i]) != c.VK_SUCCESS) return error.VkViewFail;
+                if (f.createImgView.?(d, &uv, null, &self.dst_uv_views[i]) != c.VK_SUCCESS) return error.VkViewFail;
+            }
         }
         self.pool = try VkExportPool.init(self.vk, self.visible_w, self.visible_h, hints);
         self.has_pool = true;
@@ -1463,6 +1521,41 @@ pub const VkH264Decoder = struct {
     }
     pub fn exportInfo(self: *const VkH264Decoder, slot: u8) ExportSlotInfo {
         return self.pool.exportInfo(slot);
+    }
+    fn allocCoincideSlot(self: *VkH264Decoder, sh: *const h264.SliceHdr) u8 {
+        if (sh.clear_dpb) self.dpb.slots = @splat(.{});
+        var pinned_mask: u32 = 0;
+        for (self.reorder[0..self.dst_layers]) |r| {
+            if (r.valid and r.dst_layer < 17) pinned_mask |= @as(u32, 1) << @intCast(r.dst_layer);
+        }
+        var free_unpinned: ?u8 = null;
+        var oldest_unpinned: ?u8 = null;
+        var oldest_unpinned_ord: u64 = std.math.maxInt(u64);
+        var oldest_any: u8 = 0;
+        var oldest_any_ord: u64 = std.math.maxInt(u64);
+        for (0..self.dpb.max_slots) |i| {
+            const pinned = (pinned_mask & (@as(u32, 1) << @intCast(i))) != 0;
+            if (!self.dpb.slots[i].active) {
+                if (!pinned and free_unpinned == null) free_unpinned = @intCast(i);
+            } else {
+                const ord = self.dpb.slots[i].order;
+                if (!pinned and ord < oldest_unpinned_ord) {
+                    oldest_unpinned_ord = ord;
+                    oldest_unpinned = @intCast(i);
+                }
+                if (ord < oldest_any_ord) {
+                    oldest_any_ord = ord;
+                    oldest_any = @intCast(i);
+                }
+            }
+        }
+        if (free_unpinned) |fi| return fi;
+        if (oldest_unpinned) |oi| {
+            self.dpb.slots[oi].active = false;
+            return oi;
+        }
+        self.dpb.slots[oldest_any].active = false;
+        return oldest_any;
     }
     fn allocDstLayer(self: *const VkH264Decoder) ?u8 {
         for (0..self.dst_layers) |l| {
@@ -1552,8 +1645,9 @@ pub const VkH264Decoder = struct {
             if (aligned_sz > woff) @memset(dst[woff..aligned_sz], 0);
             if (sh.is_idr) self.gop_id += 1;
             const poc = self.dpb.computePoc(&self.sps, &sh);
-            const dst_layer = self.allocDstLayer() orelse return error.ReorderFull;
-            try self.submitDecode(&sh, poc, dst_layer, aligned_sz, slice_offs[0..slice_cnt]);
+            const setup_slot: u8 = if (self.use_coincide) self.allocCoincideSlot(&sh) else self.dpb.allocRefSlot(&sh);
+            const dst_layer: u8 = if (self.use_coincide) setup_slot else (self.allocDstLayer() orelse return error.ReorderFull);
+            try self.submitDecode(&sh, poc, dst_layer, setup_slot, aligned_sz, slice_offs[0..slice_cnt]);
             const pts_ns: u64 = if (s.pts > 0 and self.trk.timescale > 0) @intCast(@divTrunc(@as(i128, s.pts) * std.time.ns_per_s, self.trk.timescale)) else 0;
             for (self.reorder[0..self.dst_layers]) |*r| if (!r.valid) {
                 r.* = .{ .valid = true, .dst_layer = dst_layer, .gop = self.gop_id, .poc = poc, .pts_ns = pts_ns };
@@ -1563,7 +1657,7 @@ pub const VkH264Decoder = struct {
         }
         return false;
     }
-    fn submitDecode(self: *VkH264Decoder, sh: *const h264.SliceHdr, poc: i32, dst_layer: u8, bs_len: usize, slice_offs: []const u32) !void {
+    fn submitDecode(self: *VkH264Decoder, sh: *const h264.SliceHdr, poc: i32, dst_layer: u8, setup_slot: u8, bs_len: usize, slice_offs: []const u32) !void {
         const f = &self.vk.fn_;
         const d = self.vk.dev;
         const cmd = self.vk.dec_cmd;
@@ -1572,16 +1666,40 @@ pub const VkH264Decoder = struct {
         if (f.beginCmdBuf.?(cmd, &bi) != c.VK_SUCCESS) return error.VkCmdFail;
         if (self.need_reset) {
             self.slot_init = @splat(false);
-            const dpb_b: c.VkImageMemoryBarrier = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = c.VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, .srcQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .image = self.dpb_img, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = self.dpb.max_slots } };
-            f.cmdPipelineBarrier.?(cmd, c.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, null, 0, null, 1, &dpb_b);
         }
-        const dst_b: c.VkImageMemoryBarrier = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = if (self.dst_init[dst_layer]) c.VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL else c.VK_IMAGE_LAYOUT_UNDEFINED, .newLayout = c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, .srcQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .image = self.dst_img, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = dst_layer, .layerCount = 1 } };
-        f.cmdPipelineBarrier.?(cmd, c.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, null, 0, null, 1, &dst_b);
-        self.dst_init[dst_layer] = true;
+        const is_ref = sh.nal_ref_idc != 0;
+        var bars: [19]c.VkImageMemoryBarrier = undefined;
+        var bar_cnt: u32 = 0;
+        if (self.use_coincide) {
+            for (0..self.dpb.max_slots) |i| {
+                const want = i == setup_slot or self.dpb.slots[i].active;
+                if (want and self.slot_layout[i] != c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR) {
+                    bars[bar_cnt] = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = self.slot_layout[i], .newLayout = c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, .srcQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .image = self.dpb_img, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
+                    self.slot_layout[i] = c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR;
+                    bar_cnt += 1;
+                }
+            }
+        } else {
+            for (0..self.dpb.max_slots) |i| {
+                if (i == setup_slot or self.dpb.slots[i].active) {
+                    if (self.slot_layout[i] != c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR) {
+                        bars[bar_cnt] = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = self.slot_layout[i], .newLayout = c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR, .srcQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .image = self.dpb_img, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = @intCast(i), .layerCount = 1 } };
+                        self.slot_layout[i] = c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DPB_KHR;
+                        bar_cnt += 1;
+                    }
+                }
+            }
+            if (self.dst_layout[dst_layer] != c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR) {
+                bars[bar_cnt] = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = self.dst_layout[dst_layer], .newLayout = c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, .srcQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .image = self.dst_img, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = dst_layer, .layerCount = 1 } };
+                self.dst_layout[dst_layer] = c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR;
+                bar_cnt += 1;
+            }
+        }
+        if (bar_cnt > 0) {
+            f.cmdPipelineBarrier.?(cmd, c.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, null, 0, null, bar_cnt, &bars);
+        }
         var dpb_res: [17]c.VkVideoPictureResourceInfoKHR = undefined;
         for (0..self.dpb.max_slots) |i| dpb_res[i] = .{ .sType = c.VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedOffset = .{ .x = 0, .y = 0 }, .codedExtent = .{ .width = self.coded_w, .height = self.coded_h }, .baseArrayLayer = 0, .imageViewBinding = self.dpb_views[i] };
-        const is_ref = sh.nal_ref_idc != 0;
-        const setup_slot: u8 = self.dpb.allocRefSlot(sh);
         var ref_infos: [17]h264.StdDecRefInfo = undefined;
         var dpb_infos: [17]c.VkVideoDecodeH264DpbSlotInfoKHR = undefined;
         var dec_refs: [17]c.VkVideoReferenceSlotInfoKHR = undefined;
@@ -1616,10 +1734,16 @@ pub const VkH264Decoder = struct {
         }
         var pic_std: h264.StdDecPicInfo = .{ .flags = .{ .is_intra = if (sh.slice_type == 2) 1 else 0, .IdrPicFlag = if (sh.is_idr) 1 else 0, .is_reference = if (is_ref) 1 else 0 }, .seq_parameter_set_id = self.sps.std_sps.seq_parameter_set_id, .pic_parameter_set_id = sh.pps_id, .frame_num = sh.frame_num, .idr_pic_id = sh.idr_pic_id, .PicOrderCnt = .{ poc, poc } };
         var h264_pic: c.VkVideoDecodeH264PictureInfoKHR = .{ .sType = c.VK_STRUCTURE_TYPE_VIDEO_DECODE_H264_PICTURE_INFO_KHR, .pStdPictureInfo = @ptrCast(&pic_std), .sliceCount = @intCast(slice_offs.len), .pSliceOffsets = slice_offs.ptr };
-        const dec_info: c.VkVideoDecodeInfoKHR = .{ .sType = c.VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, .pNext = &h264_pic, .srcBuffer = self.bs_buf, .srcBufferOffset = 0, .srcBufferRange = bs_len, .dstPictureResource = .{ .sType = c.VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedOffset = .{ .x = 0, .y = 0 }, .codedExtent = .{ .width = self.coded_w, .height = self.coded_h }, .baseArrayLayer = 0, .imageViewBinding = self.dst_vid_views[dst_layer] }, .pSetupReferenceSlot = &setup_ref, .referenceSlotCount = ref_cnt, .pReferenceSlots = if (ref_cnt > 0) &dec_refs else null };
+        const dst_res: c.VkVideoPictureResourceInfoKHR = if (self.use_coincide) dpb_res[setup_slot] else .{ .sType = c.VK_STRUCTURE_TYPE_VIDEO_PICTURE_RESOURCE_INFO_KHR, .codedOffset = .{ .x = 0, .y = 0 }, .codedExtent = .{ .width = self.coded_w, .height = self.coded_h }, .baseArrayLayer = 0, .imageViewBinding = self.dst_vid_views[dst_layer] };
+        const dec_info: c.VkVideoDecodeInfoKHR = .{ .sType = c.VK_STRUCTURE_TYPE_VIDEO_DECODE_INFO_KHR, .pNext = &h264_pic, .srcBuffer = self.bs_buf, .srcBufferOffset = 0, .srcBufferRange = bs_len, .dstPictureResource = dst_res, .pSetupReferenceSlot = &setup_ref, .referenceSlotCount = ref_cnt, .pReferenceSlots = if (ref_cnt > 0) &dec_refs else null };
         f.cmdDecVid.?(cmd, &dec_info);
         const end_info: c.VkVideoEndCodingInfoKHR = .{ .sType = c.VK_STRUCTURE_TYPE_VIDEO_END_CODING_INFO_KHR };
         f.cmdEndVid.?(cmd, &end_info);
+        if (!self.use_coincide) {
+            const post_dst: c.VkImageMemoryBarrier = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR, .newLayout = c.VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .image = self.dst_img, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = dst_layer, .layerCount = 1 } };
+            f.cmdPipelineBarrier.?(cmd, c.VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, c.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &post_dst);
+            self.dst_layout[dst_layer] = c.VK_IMAGE_LAYOUT_GENERAL;
+        }
         if (f.endCmdBuf.?(cmd) != c.VK_SUCCESS) return error.VkCmdFail;
         self.vk.lockQueue();
         defer self.vk.unlockQueue();
@@ -1630,6 +1754,25 @@ pub const VkH264Decoder = struct {
         self.slot_init[setup_slot] = true;
         if (is_ref) self.dpb.commitRefSlot(setup_slot, sh, poc);
     }
+    fn transitionDecSlotToGeneral(self: *VkH264Decoder, slot: u8) !void {
+        if (self.slot_layout[slot] == c.VK_IMAGE_LAYOUT_GENERAL) return;
+        const f = &self.vk.fn_;
+        const d = self.vk.dev;
+        const cmd = self.vk.dec_cmd;
+        _ = f.resetCmdBuf.?(cmd, 0);
+        const bi: c.VkCommandBufferBeginInfo = .{ .sType = c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = c.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
+        if (f.beginCmdBuf.?(cmd, &bi) != c.VK_SUCCESS) return error.VkCmdFail;
+        const b: c.VkImageMemoryBarrier = .{ .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, .oldLayout = self.slot_layout[slot], .newLayout = c.VK_IMAGE_LAYOUT_GENERAL, .srcQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED, .image = self.dpb_img, .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .baseArrayLayer = slot, .layerCount = 1 } };
+        f.cmdPipelineBarrier.?(cmd, c.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &b);
+        if (f.endCmdBuf.?(cmd) != c.VK_SUCCESS) return error.VkCmdFail;
+        self.vk.lockQueue();
+        defer self.vk.unlockQueue();
+        _ = f.resetFences.?(d, 1, &self.vk.dec_fence);
+        const si: c.VkSubmitInfo = .{ .sType = c.VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &cmd };
+        if (f.queueSubmit.?(self.vk.dec_q, 1, &si, self.vk.dec_fence) != c.VK_SUCCESS) return error.VkSubmitFail;
+        if (f.waitFences.?(d, 1, &self.vk.dec_fence, c.VK_TRUE, 2_000_000_000) != c.VK_SUCCESS) return error.VkTimeout;
+        self.slot_layout[slot] = c.VK_IMAGE_LAYOUT_GENERAL;
+    }
     pub const FrameOut = struct { slot: u8, pts_ns: u64 };
     pub fn nextFrame(self: *VkH264Decoder) !FrameOut {
         return self.nextFrameBusy(0);
@@ -1639,14 +1782,31 @@ pub const VkH264Decoder = struct {
         while (guard < 8) : (guard += 1) {
             while (self.reorderCount() < self.dst_layers) if (!try self.decodeNextPacket()) break;
             if (self.popMinReorder()) |item| {
-                const info = try self.pool.convertNv12Views(
+                const info = if (self.use_coincide) blk: {
+                    try self.transitionDecSlotToGeneral(item.dst_layer);
+                    break :blk try self.pool.convertNv12Views(
+                        self.dpb_y_views[item.dst_layer],
+                        self.dpb_uv_views[item.dst_layer],
+                        self.dpb_img,
+                        null,
+                        item.dst_layer,
+                        c.VK_IMAGE_LAYOUT_GENERAL,
+                        c.VK_IMAGE_LAYOUT_UNDEFINED,
+                        c.VK_IMAGE_LAYOUT_GENERAL,
+                        &self.push,
+                        busy_mask,
+                        null,
+                        0,
+                    );
+                } else try self.pool.convertNv12Views(
                     self.dst_y_views[item.dst_layer],
                     self.dst_uv_views[item.dst_layer],
                     self.dst_img,
                     null,
                     item.dst_layer,
-                    c.VK_IMAGE_LAYOUT_VIDEO_DECODE_DST_KHR,
+                    c.VK_IMAGE_LAYOUT_GENERAL,
                     c.VK_IMAGE_LAYOUT_UNDEFINED,
+                    c.VK_IMAGE_LAYOUT_GENERAL,
                     &self.push,
                     busy_mask,
                     null,
@@ -1686,7 +1846,11 @@ pub const VkH264Decoder = struct {
             }
             if (self.dst_img != null) f.destroyImage.?(d, self.dst_img, null);
             if (self.dst_mem != null) f.freeMem.?(d, self.dst_mem, null);
-            for (0..self.dpb.max_slots) |i| if (self.dpb_views[i] != null) f.destroyImgView.?(d, self.dpb_views[i], null);
+            for (0..self.dpb.max_slots) |i| {
+                if (self.dpb_views[i] != null) f.destroyImgView.?(d, self.dpb_views[i], null);
+                if (self.dpb_y_views[i] != null) f.destroyImgView.?(d, self.dpb_y_views[i], null);
+                if (self.dpb_uv_views[i] != null) f.destroyImgView.?(d, self.dpb_uv_views[i], null);
+            }
             if (self.dpb_img != null) f.destroyImage.?(d, self.dpb_img, null);
             if (self.dpb_mem != null) f.freeMem.?(d, self.dpb_mem, null);
             if (self.params != null) f.destroyVidParams.?(d, self.params, null);
@@ -1705,7 +1869,13 @@ test "vk_video decodes real wallpapers cleanly including staging-copy & lazy 3-s
     var vk = VkVideoContext.init("auto");
     defer vk.deinit();
     if (!vk.ensureReady() or !vk.h264_ok) return;
-    const files = [_][]const u8{ "/home/bintis/Pictures/Wallpapers/柠檬_1.mp4", "/home/bintis/Pictures/Wallpapers/初音.mp4", "/home/bintis/Pictures/Wallpapers/KleeWP.mp4" };
+    const files = [_][]const u8{
+        "/home/suluo/Pictures/Wallpapers/柠檬_1.mp4",
+        "/home/suluo/Pictures/Wallpapers/KleeWP.mp4",
+        "/home/bintis/Pictures/Wallpapers/柠檬_1.mp4",
+        "/home/bintis/Pictures/Wallpapers/初音.mp4",
+        "/home/bintis/Pictures/Wallpapers/KleeWP.mp4",
+    };
     for (files) |path| {
         const dec = VkH264Decoder.open(std.testing.allocator, path, &vk, 60) catch continue;
         defer dec.deinit();
@@ -1720,6 +1890,24 @@ test "vk_video decodes real wallpapers cleanly including staging-copy & lazy 3-s
             if (fi > 0) try std.testing.expect(f.pts_ns >= prev_pts);
             prev_pts = f.pts_ns;
             const px = dec.readbackLastFrame() orelse return error.ReadbackFailed;
+            var min_ch: [3]u8 = .{ 255, 255, 255 };
+            var max_ch: [3]u8 = .{ 0, 0, 0 };
+            {
+                var sy: usize = 0;
+                while (sy < dec.visible_h) : (sy += 16) {
+                    var sx: usize = 0;
+                    while (sx < dec.visible_w) : (sx += 16) {
+                        const o = (sy * dec.visible_w + sx) * 4;
+                        inline for (0..3) |ch| {
+                            min_ch[ch] = @min(min_ch[ch], px[o + ch]);
+                            max_ch[ch] = @max(max_ch[ch], px[o + ch]);
+                        }
+                    }
+                }
+            }
+            const spread = @max(@as(u16, max_ch[0]) - min_ch[0], @max(@as(u16, max_ch[1]) - min_ch[1], @as(u16, max_ch[2]) - min_ch[2]));
+            try std.testing.expect(spread > 20);
+            try std.testing.expect(@max(max_ch[0], max_ch[2]) > 30);
             if (fi > 0) {
                 var diff: u64 = 0;
                 var cnt: u64 = 0;

@@ -81,6 +81,7 @@ pub const WorkerReply = union(enum) {
     needs_preparation: []u8,
     rpc_error: []u8,
     daemon_offline: void,
+    thumb_failed: []u8,
     toast: state_mod.ToastKind,
 };
 /// Dual-lane background worker (urgent commands never block behind thumbnails!).
@@ -144,7 +145,7 @@ pub const IpcWorker = struct {
     }
     pub fn freeReply(self: *IpcWorker, rep: WorkerReply) void {
         switch (rep) {
-            .status_json, .outputs_json, .media_json, .sources_json, .playlists_json, .metrics_json, .settings_json, .picked_dir, .needs_preparation, .rpc_error => |s| self.gpa.free(s),
+            .status_json, .outputs_json, .media_json, .sources_json, .playlists_json, .metrics_json, .settings_json, .picked_dir, .needs_preparation, .rpc_error, .thumb_failed => |s| self.gpa.free(s),
             .thumb => |t| {
                 self.gpa.free(t.key);
                 self.gpa.free(t.rgba);
@@ -192,8 +193,15 @@ pub const IpcWorker = struct {
                 return;
             };
         } else {
-            if (self.thumb_q.items.len >= 48) {
-                self.freeReq(self.thumb_q.orderedRemove(0));
+            if (self.thumb_q.items.len >= 96) {
+                const dropped = self.thumb_q.orderedRemove(0);
+                if (dropped.arg1) |id| {
+                    if (core.pathguard.fmtInto(self.gpa, "{s}@{d}", .{ id, dropped.at_ms })) |k| {
+                        self.replies.append(self.gpa, .{ .thumb_failed = k }) catch self.gpa.free(k);
+                        loop.eventSignal(self.wake_fd);
+                    } else |_| {}
+                }
+                self.freeReq(dropped);
             }
             self.thumb_q.append(self.gpa, req) catch {
                 self.freeReq(req);
@@ -208,6 +216,10 @@ pub const IpcWorker = struct {
         defer self.mu.unlock(self.io);
         for (self.replies.items) |rep| out.append(self.gpa, rep) catch self.freeReply(rep);
         self.replies.clearRetainingCapacity();
+    }
+    fn pushThumbFailed(self: *IpcWorker, id: []const u8, at_ms: u64) void {
+        const key = core.pathguard.fmtInto(self.gpa, "{s}@{d}", .{ id, at_ms }) catch return;
+        self.pushReply(.{ .thumb_failed = key });
     }
     fn pushReply(self: *IpcWorker, rep: WorkerReply) void {
         self.mu.lockUncancelable(self.io);
@@ -251,7 +263,7 @@ pub const IpcWorker = struct {
     }
     fn ensureClient(self: *IpcWorker) !*ipc.Client {
         if (self.client == null) {
-            self.client = try ipc.Client.connect(self.socket_path, 4000);
+            self.client = try ipc.Client.connect(self.socket_path, 10000);
         }
         return &self.client.?;
     }
@@ -337,6 +349,8 @@ pub const IpcWorker = struct {
                 }
             } else if (req.kind == .refresh_all or req.kind == .poll_live or req.kind == .refresh_outputs) {
                 self.pushReply(.daemon_offline);
+            } else if (req.kind == .thumb) {
+                if (req.arg1) |id| self.pushThumbFailed(id, req.at_ms);
             }
             return;
         };
@@ -619,6 +633,8 @@ pub const IpcWorker = struct {
             },
             .thumb => {
                 const id = req.arg1 orelse return;
+                var succeeded = false;
+                defer if (!succeeded) self.pushThumbFailed(id, req.at_ms);
                 var pb: std.Io.Writer.Allocating = .init(self.gpa);
                 defer pb.deinit();
                 pb.writer.writeAll("{\"id\":") catch return;
@@ -651,6 +667,7 @@ pub const IpcWorker = struct {
                     .rgba = img.rgba,
                     .accent = accent,
                 } });
+                succeeded = true;
             },
             else => {},
         }

@@ -508,17 +508,24 @@ pub fn main(init: std.process.Init) !u8 {
                     }
                 }
                 const hover_video = if (st.hover_card_idx) |hidx| (hidx < st.media.items.len and st.media.items[hidx].isVideo()) else false;
+                var retry_ms: ?u32 = null;
                 if (!drawn and (win.dirty or win.gpu_dirty)) {
-                    loop.timerArmOnceMs(retry_tfd, 4);
-                } else if (st.transform_pending) {
-                    loop.timerArmOnceMs(retry_tfd, 65);
-                } else if (hover_video) {
-                    loop.timerArmOnceMs(retry_tfd, if (st.hover_preview_at_ms == 0) 320 else 900);
-                } else if (st.toast_kind != null and frame_ns < st.toast_until_ns) {
-                    loop.timerArmOnceMs(retry_tfd, 1000);
+                    retry_ms = 4;
                 } else {
-                    loop.timerDisarm(retry_tfd);
+                    if (st.transform_pending) retry_ms = 65;
+                    if (hover_video) {
+                        const hms: u32 = if (st.hover_preview_at_ms == 0) 320 else 900;
+                        retry_ms = if (retry_ms) |r| @min(r, hms) else hms;
+                    }
+                    if (st.toast_kind != null and frame_ns < st.toast_until_ns) {
+                        retry_ms = if (retry_ms) |r| @min(r, 1000) else 1000;
+                    }
+                    if (st.thumb_retry_at_ns != 0) {
+                        const rem_ms: u32 = @intCast(@max(@as(u64, 16), (st.thumb_retry_at_ns -| frame_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms));
+                        retry_ms = if (retry_ms) |r| @min(r, rem_ms) else rem_ms;
+                    }
                 }
+                if (retry_ms) |ms| loop.timerArmOnceMs(retry_tfd, ms) else loop.timerDisarm(retry_tfd);
             }
         }
         if (!win.prepareRead()) {
@@ -556,6 +563,10 @@ pub fn main(init: std.process.Init) !u8 {
                     if (st.transform_pending and wake_ns -| st.transform_last_send_ns >= 60 * std.time.ns_per_ms) {
                         flushPendingTransform(&st, worker, wake_ns);
                     }
+                    if (st.thumb_retry_at_ns != 0 and wake_ns >= st.thumb_retry_at_ns) {
+                        st.thumb_retry_at_ns = 0;
+                        win.dirty = true;
+                    }
                     if (st.hover_card_idx) |hidx| {
                         if (hidx < st.media.items.len and st.media.items[hidx].isVideo()) {
                             const wait_ns: u64 = if (st.hover_preview_at_ms == 0) 300 * std.time.ns_per_ms else 880 * std.time.ns_per_ms;
@@ -578,6 +589,10 @@ pub fn main(init: std.process.Init) !u8 {
                         win.dirty = true;
                     } else if (!win.dirty and !win.gpu_dirty and win.more) {
                         win.gpu_dirty = true;
+                    }
+                    if (!win.dirty and st.thumb_retry_at_ns != 0 and wake_ns < st.thumb_retry_at_ns) {
+                        const rem_ms: u32 = @intCast(@max(@as(u64, 16), (st.thumb_retry_at_ns -| wake_ns + std.time.ns_per_ms - 1) / std.time.ns_per_ms));
+                        loop.timerArmOnceMs(retry_tfd, rem_ms);
                     }
                 },
                 TAG_LIVE => {
@@ -1783,8 +1798,13 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
             }
         },
         .status_json => |raw| {
+            const was_online = st.daemon_online;
             st.daemon_online = true;
             st.offline_notice = false;
+            if (!was_online) {
+                st.requested_thumbs.clearRetainingCapacity();
+                st.thumb_retry_at_ns = 0;
+            }
             var arena = std.heap.ArenaAllocator.init(gpa);
             const o = parseResObjArena(arena.allocator(), raw) orelse {
                 arena.deinit();
@@ -2036,6 +2056,10 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
             };
             if (at) |atlas| atlas.picture(t.key, .{ .format = .rgba8, .width = t.width, .height = t.height, .bytes = t.rgba, .mips = false }) catch {};
             st.cacheThumbAccent(t.mediaId(), t.accent);
+        },
+        .thumb_failed => |key| {
+            defer gpa.free(key);
+            st.markThumbBackoff(key, now_ns, 1200 * std.time.ns_per_ms);
         },
         .toast => |kind| setToast(st, kind),
     }

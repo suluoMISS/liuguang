@@ -385,7 +385,8 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
     const active_path = st.currentMediaPath();
     const sel = st.selectedItem();
     const range = lay.visibleRange(@max(0.0, spec.vis_from - 4.0), spec.vis_to);
-    for (lay.tiles.items[range[0]..range[1]]) |t| {
+    const visible_tiles = lay.tiles.items[range[0]..range[1]];
+    for (visible_tiles) |t| {
         if (t.y + t.height < spec.vis_from - 4.0) continue;
         const ty = wall.y + 4.0 + t.y;
         const item_idx = st.filtered.items[t.index];
@@ -398,11 +399,8 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
         const fb_key = formatThumbKey(item.id, 0, &fb_buf);
         ui.rectFill(rect, 3.0, theme.rgba(0x10131d, 1.0));
         const has_main = tkey.len > 0 and ui.picture(tkey, rect, .cover, 3.0);
-        if (!has_main) {
-            if (want_at > 0 and fb_key.len > 0) _ = ui.picture(fb_key, rect, .cover, 3.0);
-            if (!ui.hasPicture(tkey) and (want_at > 0 or (t.y + t.height >= pref_lo and t.y <= pref_hi))) {
-                ensureThumbRequested(st, worker, tkey, item.id, want_at, if (rect.w > 500) 512 else 480, 320, want_at > 0, now_ns);
-            }
+        if (!has_main and want_at > 0 and fb_key.len > 0) {
+            _ = ui.picture(fb_key, rect, .cover, 3.0);
         }
         const in_use = active_path != null and std.mem.eql(u8, active_path.?, item.path);
         const is_sel = sel != null and std.mem.eql(u8, sel.?.id, item.id);
@@ -479,6 +477,28 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
             ui.registerHit(fav_id, "fav_star", st.t("收藏", "Favorite"), fr);
         }
     }
+    // Enqueue in reverse order (overscan first, on-screen visible second) so LIFO thumb_q pops top-left cards first.
+    for ([_]bool{ true, false }) |overscan_pass| {
+        var ri = visible_tiles.len;
+        while (ri > 0) {
+            ri -= 1;
+            const t = visible_tiles[ri];
+            if (t.y + t.height < spec.vis_from - 4.0) continue;
+            const is_vis = t.y + t.height >= cur_scroll and t.y <= cur_scroll + wall.h;
+            const in_pref = t.y + t.height >= pref_lo and t.y <= pref_hi;
+            if (overscan_pass and (is_vis or !in_pref)) continue;
+            if (!overscan_pass and !is_vis) continue;
+            const item_idx = st.filtered.items[t.index];
+            const item = &st.media.items[item_idx];
+            const want_at: u64 = if (item.isVideo() and st.hover_card_idx != null and st.hover_card_idx.? == item_idx and st.hover_preview_at_ms > 0) st.hover_preview_at_ms else 0;
+            var key_buf: [512]u8 = undefined;
+            const tkey = formatThumbKey(item.id, want_at, &key_buf);
+            if (tkey.len > 0 and !ui.hasPicture(tkey)) {
+                const mw: u32 = if (t.width > 500) 512 else 480;
+                ensureThumbRequested(st, worker, tkey, item.id, want_at, mw, 320, want_at > 0, now_ns);
+            }
+        }
+    }
     ui.popScroll(spec.base);
     ui.drawScrollbar(.lib, sc, st.scrollbar_drag_slot == .lib);
 }
@@ -494,7 +514,8 @@ fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zu
     ui.pushScroll(.lib, wall, 0, spec);
     const active_path = st.currentMediaPath();
     const range = virtual.uniformRange(st.filtered.items.len, row_h, 1, @max(0.0, spec.vis_from - 6.0), spec.vis_to);
-    for (st.filtered.items[range.first..range.end], range.first..) |midx, i| {
+    const vis_items = st.filtered.items[range.first..range.end];
+    for (vis_items, range.first..) |midx, i| {
         const item = &st.media.items[midx];
         const row_y = 6.0 + @as(f32, @floatFromInt(i)) * row_h;
         const ry = wall.y + row_y;
@@ -508,11 +529,7 @@ fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zu
         const tk = formatThumbKey(item.id, 0, &kb);
         const tr: zui.Rect = .{ .x = rect.x + 8, .y = rect.y + 4, .w = 104, .h = 64 };
         ui.rectFill(tr, 6, theme.rgba(0x0a0d14, 1.0));
-        if (tk.len > 0 and !ui.picture(tk, tr, .cover, 6)) {
-            if (!ui.hasPicture(tk) and row_y + row_h >= pref_lo and row_y <= pref_hi) {
-                ensureThumbRequested(st, worker, tk, item.id, 0, 240, 150, false, now_ns);
-            }
-        }
+        if (tk.len > 0) _ = ui.picture(tk, tr, .cover, 6);
         var rx = rect.x + rect.w - 12;
         const fr: zui.Rect = .{ .x = rx - 26, .y = rect.y + 23, .w = 26, .h = 26 };
         rx -= 34;
@@ -550,6 +567,24 @@ fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zu
         ui.rectFill(fr, 13, theme.rgba(0x1c202e, if (ui.isHovered(fav_id)) 0.95 else 0.72));
         ui.label(fr, if (fav) "★" else "☆", 12.0, .bold, .center, if (fav) theme.rgba(0xffd166, 1.0) else theme.rgba(0xc8d2e8, 0.85));
         ui.registerHit(fav_id, "fav_star", st.t("收藏", "Favorite"), fr);
+    }
+    for ([_]bool{ true, false }) |overscan_pass| {
+        var ri = vis_items.len;
+        while (ri > 0) {
+            ri -= 1;
+            const midx = vis_items[ri];
+            const row_y = 6.0 + @as(f32, @floatFromInt(range.first + ri)) * row_h;
+            const is_vis = row_y + row_h >= cur_scroll and row_y <= cur_scroll + wall.h;
+            const in_pref = row_y + row_h >= pref_lo and row_y <= pref_hi;
+            if (overscan_pass and (is_vis or !in_pref)) continue;
+            if (!overscan_pass and !is_vis) continue;
+            const item = &st.media.items[midx];
+            var kb: [512]u8 = undefined;
+            const tk = formatThumbKey(item.id, 0, &kb);
+            if (tk.len > 0 and !ui.hasPicture(tk)) {
+                ensureThumbRequested(st, worker, tk, item.id, 0, 240, 150, false, now_ns);
+            }
+        }
     }
     ui.popScroll(spec.base);
     ui.drawScrollbar(.lib, sc, st.scrollbar_drag_slot == .lib);
