@@ -58,9 +58,8 @@ Command line client for the Liuguang wallpaper daemon.
 %setup -q
 
 %build
-zig build \
+ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-rpm-global" zig build \
     --cache-dir .zig-rpm-cache \
-    --global-cache-dir .zig-rpm-global \
     --prefix out \
     -Doptimize=ReleaseFast \
     -Dgui=false

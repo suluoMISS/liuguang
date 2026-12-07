@@ -360,8 +360,10 @@ const Daemon = struct {
         if (env.get("LIUGUANG_DMABUF_RGB")) |v| if (v.len > 0) {
             config.video_dmabuf_rgb = v;
         };
-        const spath: []const u8 = if (state_ov) |s| s else if (config.runtime_state_file) |s| try pg.fmtInto(pa, "{s}", .{s}) else try pg.fmtInto(pa, "{s}", .{try persona.statePathBuf(&tmp_buf, env)});
-        const sock: []const u8 = if (sock_ov) |s| s else if (config.ipc_socket_path) |s| try pg.fmtInto(pa, "{s}", .{s}) else try pg.fmtInto(pa, "{s}", .{try persona.socketPathBuf(&tmp_buf, env)});
+        const spath_ov = resolveConfigPath(persona, state_ov, config.runtime_state_file, "/var/lib/liuguang/state.json");
+        const spath: []const u8 = try pg.fmtInto(pa, "{s}", .{spath_ov orelse try persona.statePathBuf(&tmp_buf, env)});
+        const sock_chosen = resolveConfigPath(persona, sock_ov, config.ipc_socket_path, "/run/liuguang/control.sock");
+        const sock: []const u8 = try pg.fmtInto(pa, "{s}", .{sock_chosen orelse try persona.socketPathBuf(&tmp_buf, env)});
         const tdir: []const u8 = try pg.fmtInto(pa, "{s}", .{try persona.thumbCacheDirBuf(&tmp_buf, env)});
         const tcdir: []const u8 = try pg.fmtInto(pa, "{s}", .{try persona.transcodeCacheDirBuf(&tmp_buf, env)});
         const lp = try loop.Loop.init();
@@ -3306,6 +3308,24 @@ fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, persona:
             if (ev.data.u64 == 2 and !wl.dispatchPending()) return 0;
         }
     }
+}
+
+/// Ignores system-persona default paths from shared config.toml when running in user persona
+/// (upgrading from Rust v0.3.7, which wrote `/run/liuguang/control.sock` & `/var/lib/liuguang/state.json`).
+fn resolveConfigPath(persona: Persona, cli_ov: ?[]const u8, cfg_val: ?[]const u8, sys_default: []const u8) ?[]const u8 {
+    if (cli_ov) |v| return v;
+    const raw = cfg_val orelse return null;
+    if (raw.len == 0) return null;
+    if (persona == .user and std.mem.eql(u8, raw, sys_default)) return null;
+    return raw;
+}
+
+test "resolveConfigPath ignores system defaults in user persona" {
+    try std.testing.expectEqual(@as(?[]const u8, null), resolveConfigPath(.user, null, "/run/liuguang/control.sock", "/run/liuguang/control.sock"));
+    try std.testing.expectEqual(@as(?[]const u8, null), resolveConfigPath(.user, null, "/var/lib/liuguang/state.json", "/var/lib/liuguang/state.json"));
+    try std.testing.expectEqualStrings("/tmp/custom.sock", resolveConfigPath(.user, null, "/tmp/custom.sock", "/run/liuguang/control.sock").?);
+    try std.testing.expectEqualStrings("/run/liuguang/control.sock", resolveConfigPath(.system, null, "/run/liuguang/control.sock", "/run/liuguang/control.sock").?);
+    try std.testing.expectEqualStrings("/tmp/cli.sock", resolveConfigPath(.user, "/tmp/cli.sock", "/tmp/custom.sock", "/run/liuguang/control.sock").?);
 }
 
 test {

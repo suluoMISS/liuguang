@@ -65,9 +65,8 @@ sha256sums=()
 # 缓存与输出目录均放在 $srcdir，绝不写进仓库工作树。
 build() {
   cd "$_srcroot"
-  zig build \
+  ZIG_GLOBAL_CACHE_DIR="$srcdir/zig-global-cache" zig build \
     --cache-dir "$srcdir/zig-cache" \
-    --global-cache-dir "$srcdir/zig-global-cache" \
     --prefix "$srcdir/out" \
     -Doptimize=ReleaseFast \
     -Dgui=false

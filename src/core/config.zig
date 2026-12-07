@@ -415,8 +415,20 @@ pub const Config = struct {
             const key = std.mem.trim(u8, line[0..eq], " \t");
             const val = std.mem.trim(u8, line[eq + 1 ..], " \t");
             switch (sec) {
-                .library => try applyScalarSec(gpa, arena, &cfg, .library, key, val),
-                .display => try applyScalarSec(gpa, arena, &cfg, .display, key, val),
+                .library => {
+                    if (eql(key, "sources")) {
+                        if (!eql(std.mem.trim(u8, val, " \t"), "[]")) return error.InvalidConfig;
+                    } else {
+                        try applyScalarSec(gpa, arena, &cfg, .library, key, val);
+                    }
+                },
+                .display => {
+                    if (eql(key, "match_content_refresh")) {
+                        _ = try parseBoolStrict(val);
+                    } else {
+                        try applyScalarSec(gpa, arena, &cfg, .display, key, val);
+                    }
+                },
                 .media => try applyScalarSec(gpa, arena, &cfg, .media, key, val),
                 .performance => try applyScalarSec(gpa, arena, &cfg, .performance, key, val),
                 .slideshow => try applyScalarSec(gpa, arena, &cfg, .slideshow, key, val),
@@ -1289,4 +1301,10 @@ test "config defaults, brightness 1.5, strict section isolation, and path valida
     var c_dotdot = try Config.parseToml(gpa, "[media]\nallowed_roots = [\"/srv/../etc\"]\n");
     defer c_dotdot.deinit(gpa);
     try std.testing.expectError(error.InvalidConfig, c_dotdot.validate());
+
+    var c_legacy = try Config.parseToml(gpa, "[library]\nsources = []\n[display]\nmatch_content_refresh = false\n");
+    defer c_legacy.deinit(gpa);
+    try c_legacy.validate();
+
+    try std.testing.expectError(error.InvalidConfig, Config.parseToml(gpa, "[library]\nsources = [\"bad\"]\n"));
 }
