@@ -1866,16 +1866,16 @@ pub const VkH264Decoder = struct {
     }
 };
 test "vk_video decodes real wallpapers cleanly including staging-copy & lazy 3-slot growth" {
+    const env_helper = struct {
+        extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+    };
+    const raw_path = env_helper.getenv("LIUGUANG_TEST_H264_MP4") orelse return;
+    const path = std.mem.span(raw_path);
+    if (path.len == 0) return;
     var vk = VkVideoContext.init("auto");
     defer vk.deinit();
     if (!vk.ensureReady() or !vk.h264_ok) return;
-    const files = [_][]const u8{
-        "/home/suluo/Pictures/Wallpapers/柠檬_1.mp4",
-        "/home/suluo/Pictures/Wallpapers/KleeWP.mp4",
-        "/home/bintis/Pictures/Wallpapers/柠檬_1.mp4",
-        "/home/bintis/Pictures/Wallpapers/初音.mp4",
-        "/home/bintis/Pictures/Wallpapers/KleeWP.mp4",
-    };
+    const files = [_][]const u8{path};
     for (files) |path| {
         const dec = VkH264Decoder.open(std.testing.allocator, path, &vk, 60) catch continue;
         defer dec.deinit();

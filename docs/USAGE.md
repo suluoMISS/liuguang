@@ -68,7 +68,7 @@ liuguang --backend mock --headless --socket /tmp/liuguang.sock
 ```text
 状态:       Playing (来源: playlist, 后端: wayland, 解码: vulkan:h264(dmabuf-xrgb))
 主输出:     eDP-1 (2560x1600@165Hz)
-当前媒体:   /home/user/Videos/柠檬_1.mp4
+当前媒体:   /home/user/Videos/demo.mp4
 视频帧率:   60.0 fps (已呈递: 3600, 丢帧: 0, 失败: 0, 零拷贝 DMA-BUF: true)
 暂停原因:   无
 ```

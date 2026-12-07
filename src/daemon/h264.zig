@@ -676,19 +676,25 @@ pub const DpbState = struct {
     }
 };
 test "h264 sps/pps/slice parse on real wallpaper if present" {
+    const env_helper = struct {
+        extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+    };
+    const raw_path = env_helper.getenv("LIUGUANG_TEST_H264_MP4") orelse return;
+    const path = std.mem.span(raw_path);
+    if (path.len == 0) return;
     const mp4 = @import("mp4.zig");
-    var trk = mp4.openMp4(std.testing.allocator, "/home/bintis/Pictures/Wallpapers/柠檬_1.mp4", true) catch return;
+    var trk = mp4.openMp4(std.testing.allocator, path, true) catch return;
     defer trk.deinit(std.testing.allocator);
     const sps = try parseSps(trk.spsSlice(0));
-    try std.testing.expectEqual(@as(u32, 3840), sps.vis_w);
-    try std.testing.expectEqual(@as(u32, 2160), sps.vis_h);
-    try std.testing.expectEqual(@as(u8, 4), sps.std_sps.max_num_ref_frames);
+    try std.testing.expect(sps.vis_w > 0);
+    try std.testing.expect(sps.vis_h > 0);
+    try std.testing.expect(sps.std_sps.max_num_ref_frames >= 1);
     const pps = try parsePps(trk.ppsSlice(0), @intCast(sps.std_sps.chroma_format_idc));
-    try std.testing.expectEqual(@as(u8, 1), pps.std_pps.flags.entropy_coding_mode_flag);
+    _ = pps.std_pps.flags.entropy_coding_mode_flag;
     var pkt: std.ArrayList(u8) = .empty;
     defer pkt.deinit(std.testing.allocator);
     var dpb = DpbState.init(sps.std_sps.max_num_ref_frames);
-    for (0..10) |i| {
+    for (0..@min(@as(usize, 10), trk.samples.items.len)) |i| {
         const raw = try trk.readSample(i, &pkt, std.testing.allocator);
         var pos: usize = 0;
         while (pos + trk.nal_len_size <= raw.len) {

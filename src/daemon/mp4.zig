@@ -489,13 +489,17 @@ pub fn probeImageFast(path: []const u8) ?struct { w: u32, h: u32, codec: []const
 }
 
 test "mp4 probe reads real wallpaper if present" {
-    const p = "/home/bintis/Pictures/Wallpapers/柠檬_1.mp4";
+    const env_helper = struct {
+        extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
+    };
+    const raw_path = env_helper.getenv("LIUGUANG_TEST_H264_MP4") orelse return;
+    const p = std.mem.span(raw_path);
+    if (p.len == 0) return;
     var trk = openMp4(std.testing.allocator, p, true) catch return;
     defer trk.deinit(std.testing.allocator);
-    try std.testing.expectEqual(@as(u32, 3840), trk.width);
-    try std.testing.expectEqual(@as(u32, 2160), trk.height);
+    try std.testing.expect(trk.width > 0);
+    try std.testing.expect(trk.height > 0);
     try std.testing.expect(trk.sps_cnt >= 1);
     try std.testing.expect(trk.pps_cnt >= 1);
-    try std.testing.expect(trk.samples.items.len > 600);
-    try std.testing.expect(trk.has_b_frames);
+    try std.testing.expect(trk.samples.items.len > 0);
 }
