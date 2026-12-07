@@ -121,12 +121,40 @@ pub const WaylandHost = struct {
     dmabuf_releases_pending: u32 = 0,
     dmabuf_fb: ?*c.zwp_linux_dmabuf_feedback_v1 = null,
     dmabuf_main_dev: u64 = 0,
+    dmabuf_tranche_dev: u64 = 0,
     dmabuf_tbl_ptr: ?[*]align(4096) const u8 = null,
     dmabuf_tbl_sz: usize = 0,
-    dmabuf_xrgb_mods: [32]u64 = @splat(0),
+    dmabuf_xrgb_mods: [64]u64 = @splat(0),
     dmabuf_xrgb_cnt: usize = 0,
+    dmabuf_nv12_mods: [64]u64 = @splat(0),
+    dmabuf_nv12_cnt: usize = 0,
+    dmabuf_warned_reject: bool = false,
     pub fn dmabufHints(self: *const WaylandHost) vk_video.DmabufHints {
-        return .{ .main_dev = self.dmabuf_main_dev, .xrgb_mods = self.dmabuf_xrgb_mods[0..self.dmabuf_xrgb_cnt] };
+        return .{
+            .main_dev = self.dmabuf_main_dev,
+            .xrgb_mods = self.dmabuf_xrgb_mods[0..self.dmabuf_xrgb_cnt],
+            .nv12_mods = self.dmabuf_nv12_mods[0..self.dmabuf_nv12_cnt],
+            .has_feedback = (self.dmabuf_xrgb_cnt > 0 or self.dmabuf_nv12_cnt > 0),
+        };
+    }
+    pub fn supportsDmabufDesc(self: *const WaylandHost, desc: *const vaapi.VaDrmPrimeDescriptor) bool {
+        const drm_fmt = if (desc.num_layers == 1 and desc.layers[0].drm_format != 0) desc.layers[0].drm_format else desc.fourcc;
+        const hints = self.dmabufHints();
+        if (!hints.has_feedback) return true;
+        const nlayers = @min(desc.num_layers, 4);
+        if (nlayers == 0) return false;
+        var checked: u32 = 0;
+        for (0..nlayers) |li| {
+            const layer = desc.layers[li];
+            const nplanes = @min(layer.num_planes, 4);
+            for (0..nplanes) |pi| {
+                const oi = layer.object_index[pi];
+                if (oi >= desc.num_objects or oi >= 4) return false;
+                if (!hints.supportsFmtMod(drm_fmt, desc.objects[oi].drm_format_modifier)) return false;
+                checked += 1;
+            }
+        }
+        return checked > 0;
     }
     fn connectDisplay() ?*c.wl_display {
         if (c.wl_display_connect(null)) |d| return d;
@@ -608,6 +636,18 @@ pub const WaylandHost = struct {
         defer desc.closeFds();
         const dmabuf = self.dmabuf orelse return false;
         const sub_s = out.sub_surface orelse return false;
+        if (!self.supportsDmabufDesc(&desc)) {
+            if (!self.dmabuf_warned_reject) {
+                self.dmabuf_warned_reject = true;
+                const drm_fmt = if (desc.num_layers == 1 and desc.layers[0].drm_format != 0) desc.layers[0].drm_format else desc.fourcc;
+                const mod0: u64 = if (desc.num_objects > 0) desc.objects[0].drm_format_modifier else 0;
+                var wbuf: [192]u8 = undefined;
+                if (std.fmt.bufPrint(&wbuf, "liuguang: WARN: compositor dmabuf feedback excludes fourcc=0x{x} mod=0x{x}; rejecting direct dmabuf\n", .{ drm_fmt, mod0 })) |msg| {
+                    _ = linux.write(2, msg.ptr, msg.len);
+                } else |_| {}
+            }
+            return false;
+        }
         const params = c.zwp_linux_dmabuf_v1_create_params(dmabuf) orelse return false;
         defer c.zwp_linux_buffer_params_v1_destroy(params);
         var plane_idx: u32 = 0;
@@ -709,11 +749,19 @@ fn onVkBufRelease(data: ?*anyopaque, _: ?*c.wl_buffer) callconv(.c) void {
     busy.* = false;
 }
 const vk_buf_listener: c.wl_buffer_listener = .{ .release = onVkBufRelease };
+fn appendModUnique(buf: []u64, cnt: *usize, mod: u64) void {
+    if (cnt.* >= buf.len) return;
+    for (buf[0..cnt.*]) |m| if (m == mod) return;
+    buf[cnt.*] = mod;
+    cnt.* += 1;
+}
 fn addDmabufMod(self: *WaylandHost, fourcc: u32, mod: u64) void {
-    if (fourcc != c.DRM_FORMAT_XRGB8888 or mod == 0x00ff_ffff_ffff_ffff or self.dmabuf_xrgb_cnt >= self.dmabuf_xrgb_mods.len) return;
-    for (self.dmabuf_xrgb_mods[0..self.dmabuf_xrgb_cnt]) |m| if (m == mod) return;
-    self.dmabuf_xrgb_mods[self.dmabuf_xrgb_cnt] = mod;
-    self.dmabuf_xrgb_cnt += 1;
+    if (mod == vk_video.DRM_FORMAT_MOD_INVALID) return;
+    if (fourcc == vk_video.DRM_FORMAT_XRGB8888 or fourcc == vk_video.DRM_FORMAT_ARGB8888) {
+        appendModUnique(&self.dmabuf_xrgb_mods, &self.dmabuf_xrgb_cnt, mod);
+    } else if (fourcc == vk_video.DRM_FORMAT_NV12) {
+        appendModUnique(&self.dmabuf_nv12_mods, &self.dmabuf_nv12_cnt, mod);
+    }
 }
 fn onDbFmt(_: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_v1, _: u32) callconv(.c) void {}
 fn onDbMod(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_v1, fmt: u32, hi: u32, lo: u32) callconv(.c) void {
@@ -756,11 +804,20 @@ fn onDbFbMainDev(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, arr: ?*
         self.dmabuf_main_dev = std.mem.readInt(u64, @as([*]const u8, @ptrCast(a.data))[0..8], .little);
     };
 }
-fn onDbFbTrDone(_: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1) callconv(.c) void {}
-fn onDbFbTrDev(_: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, _: ?*c.wl_array) callconv(.c) void {}
+fn onDbFbTrDone(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    self.dmabuf_tranche_dev = 0;
+}
+fn onDbFbTrDev(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, arr: ?*c.wl_array) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (arr) |a| if (a.size >= 8 and a.data != null) {
+        self.dmabuf_tranche_dev = std.mem.readInt(u64, @as([*]const u8, @ptrCast(a.data))[0..8], .little);
+    };
+}
 fn onDbFbTrFlags(_: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, _: u32) callconv(.c) void {}
 fn onDbFbTrFmts(data: ?*anyopaque, _: ?*c.zwp_linux_dmabuf_feedback_v1, arr: ?*c.wl_array) callconv(.c) void {
     const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (self.dmabuf_main_dev != 0 and self.dmabuf_tranche_dev != 0 and self.dmabuf_tranche_dev != self.dmabuf_main_dev) return;
     const tbl = self.dmabuf_tbl_ptr orelse return;
     const a = arr orelse return;
     if (a.data == null or a.size < 2) return;

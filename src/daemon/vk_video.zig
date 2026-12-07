@@ -17,7 +17,10 @@ const nv12_spv_words: [nv12_spv_raw.len / 4]u32 = blk: {
     }
     break :blk words;
 };
-const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+pub const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
+pub const DRM_FORMAT_ARGB8888: u32 = 0x3432_5241;
+pub const DRM_FORMAT_NV12: u32 = 0x3231_564e;
+pub const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 pub const EXPORT_SLOTS: usize = 3;
 const INIT_EXPORT_SLOTS: usize = 2;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
@@ -27,12 +30,72 @@ extern "c" fn readdir(dirp: *anyopaque) ?*Dirent;
 extern "c" fn closedir(dirp: *anyopaque) c_int;
 const Dirent = extern struct { d_ino: u64, d_off: i64, d_reclen: u16, d_type: u8, d_name: [256]u8 };
 
-pub const DmabufHints = struct { main_dev: u64 = 0, xrgb_mods: []const u64 = &.{} };
+pub const DmabufHints = struct {
+    main_dev: u64 = 0,
+    xrgb_mods: []const u64 = &.{},
+    nv12_mods: []const u64 = &.{},
+    has_feedback: bool = false,
+
+    pub fn supportsFmtMod(self: DmabufHints, fourcc: u32, mod: u64) bool {
+        if (mod == DRM_FORMAT_MOD_INVALID) return false;
+        if (!self.has_feedback) return true;
+        if (fourcc == DRM_FORMAT_XRGB8888 or fourcc == DRM_FORMAT_ARGB8888) {
+            for (self.xrgb_mods) |m| if (m == mod) return true;
+            return false;
+        }
+        if (fourcc == DRM_FORMAT_NV12) {
+            for (self.nv12_mods) |m| if (m == mod) return true;
+            return false;
+        }
+        return false;
+    }
+};
 pub fn linuxMakedev(maj: i64, min: i64) u64 {
     if (maj < 0 or min < 0) return 0;
     const M: u64 = @intCast(maj);
     const m: u64 = @intCast(min);
     return (m & 0xff) | ((M & 0xfff) << 8) | ((m & ~@as(u64, 0xff)) << 12) | ((M & ~@as(u64, 0xfff)) << 32);
+}
+pub fn readDrmVendorId(node_or_path: []const u8) u32 {
+    const node = std.fs.path.basename(node_or_path);
+    if (node.len == 0) return 0;
+    var vp: [128]u8 = undefined;
+    var vb: [16]u8 = @splat(0);
+    const p = std.fmt.bufPrintSentinel(&vp, "/sys/class/drm/{s}/device/vendor", .{node}, 0) catch return 0;
+    const rc = linux.open(p.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
+    if (linux.errno(rc) != .SUCCESS) return 0;
+    const fd: i32 = @intCast(rc);
+    defer _ = linux.close(fd);
+    const nr = linux.read(fd, &vb, vb.len);
+    if (linux.errno(nr) != .SUCCESS) return 0;
+    const vs = std.mem.trim(u8, vb[0..nr], " \t\r\n");
+    return std.fmt.parseInt(u32, vs, 0) catch 0;
+}
+pub fn drmNodeMatchesMainDev(node_z: [*:0]const u8, main_dev: u64) bool {
+    if (main_dev == 0) return true;
+    var st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, node_z, 0, .{ .INO = true }, &st)) != .SUCCESS) return false;
+    if (linuxMakedev(@intCast(st.rdev_major), @intCast(st.rdev_minor)) == main_dev) return true;
+    const base = std.fs.path.basename(std.mem.span(node_z));
+    if (base.len == 0) return false;
+    var dev_path_buf: [128]u8 = undefined;
+    const dev_path = std.fmt.bufPrintSentinel(&dev_path_buf, "/sys/class/drm/{s}/device", .{base}, 0) catch return false;
+    var dev_st: linux.Statx = undefined;
+    if (linux.errno(linux.statx(linux.AT.FDCWD, dev_path.ptr, 0, .{ .INO = true }, &dev_st)) != .SUCCESS) return false;
+    var i: u32 = 0;
+    while (i < 8) : (i += 1) {
+        var card_buf: [32]u8 = undefined;
+        const card_p = std.fmt.bufPrintSentinel(&card_buf, "/dev/dri/card{d}", .{i}, 0) catch continue;
+        var cst: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, card_p.ptr, 0, .{ .INO = true }, &cst)) != .SUCCESS) continue;
+        if (linuxMakedev(@intCast(cst.rdev_major), @intCast(cst.rdev_minor)) != main_dev) continue;
+        var cdev_buf: [64]u8 = undefined;
+        const cdev_p = std.fmt.bufPrintSentinel(&cdev_buf, "/sys/class/drm/card{d}/device", .{i}, 0) catch return false;
+        var cdev_st: linux.Statx = undefined;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, cdev_p.ptr, 0, .{ .INO = true }, &cdev_st)) != .SUCCESS) return false;
+        return cdev_st.ino == dev_st.ino and cdev_st.dev_major == dev_st.dev_major and cdev_st.dev_minor == dev_st.dev_minor;
+    }
+    return false;
 }
 /// Filters Vulkan ICDs to present hardware GPU vendors (AMD/NVIDIA/Intel), blocking lavapipe/swiftshader so libLLVM is never mapped.
 pub fn filterVulkanIcd(render_node: []const u8) void {
@@ -40,28 +103,23 @@ pub fn filterVulkanIcd(render_node: []const u8) void {
     var has_amd = false;
     var has_nv = false;
     var has_intel = false;
-    const checkVendor = struct {
+    const recordVendor = struct {
         fn f(node: []const u8, amd: *bool, nv: *bool, intel: *bool) void {
-            var vp: [128]u8 = undefined;
-            var vb: [16]u8 = @splat(0);
-            const p = std.fmt.bufPrintSentinel(&vp, "/sys/class/drm/{s}/device/vendor", .{node}, 0) catch return;
-            const rc = linux.open(p.ptr, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, 0);
-            if (linux.errno(rc) != .SUCCESS) return;
-            const fd: i32 = @intCast(rc);
-            defer _ = linux.close(fd);
-            const nr = linux.read(fd, &vb, vb.len);
-            if (linux.errno(nr) != .SUCCESS) return;
-            const vs = std.mem.trim(u8, vb[0..nr], " \t\r\n");
-            if (std.mem.eql(u8, vs, "0x1002")) amd.* = true else if (std.mem.eql(u8, vs, "0x10de")) nv.* = true else if (std.mem.eql(u8, vs, "0x8086")) intel.* = true;
+            switch (readDrmVendorId(node)) {
+                0x1002 => amd.* = true,
+                0x10de => nv.* = true,
+                0x8086 => intel.* = true,
+                else => {},
+            }
         }
     }.f;
     if (render_node.len > 0) {
-        checkVendor(std.fs.path.basename(render_node), &has_amd, &has_nv, &has_intel);
+        recordVendor(render_node, &has_amd, &has_nv, &has_intel);
     } else if (opendir("/sys/class/drm")) |dp| {
         defer _ = closedir(dp);
         while (readdir(dp)) |ent| {
             const nm = std.mem.span(@as([*:0]const u8, @ptrCast(&ent.d_name[0])));
-            if (std.mem.startsWith(u8, nm, "renderD")) checkVendor(nm, &has_amd, &has_nv, &has_intel);
+            if (std.mem.startsWith(u8, nm, "renderD")) recordVendor(nm, &has_amd, &has_nv, &has_intel);
         }
     }
     const any_v = has_amd or has_nv or has_intel;

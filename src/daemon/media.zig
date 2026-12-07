@@ -433,9 +433,68 @@ fn selectHwFmt(comptime want: c.enum_AVPixelFormat) fn (?*c.AVCodecContext, [*c]
         fn f(_: ?*c.AVCodecContext, pix_fmts: [*c]const c.enum_AVPixelFormat) callconv(.c) c.enum_AVPixelFormat {
             var i: usize = 0;
             while (pix_fmts[i] != c.AV_PIX_FMT_NONE) : (i += 1) if (pix_fmts[i] == want) return want;
-            return pix_fmts[0];
+            return c.AV_PIX_FMT_NONE;
         }
     }.f;
+}
+pub fn isVulkanEnvDisabled(val_opt: ?[]const u8) bool {
+    const raw = val_opt orelse return false;
+    const v = std.mem.trim(u8, raw, " \t\r\n");
+    if (v.len == 0) return false;
+    return std.mem.eql(u8, v, "0") or
+        std.ascii.eqlIgnoreCase(v, "false") or
+        std.ascii.eqlIgnoreCase(v, "off") or
+        std.ascii.eqlIgnoreCase(v, "no");
+}
+pub fn shouldPreferVaapiFirst(pref_dec: []const u8, va_vendor_id: u32) bool {
+    if (std.ascii.eqlIgnoreCase(pref_dec, "vaapi")) return true;
+    if (pref_dec.len == 0 or std.ascii.eqlIgnoreCase(pref_dec, "auto")) return va_vendor_id == 0x8086;
+    return false;
+}
+pub fn hwBackendOrder(pref_dec: []const u8, va_vendor_id: u32) [3]HwMode {
+    if (shouldPreferVaapiFirst(pref_dec, va_vendor_id)) return .{ .vaapi, .vulkan, .cuda };
+    if (std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec")) return .{ .cuda, .vulkan, .vaapi };
+    return .{ .vulkan, .vaapi, .cuda };
+}
+fn primeFirstHwFrame(
+    ff: *FfmpegDyn,
+    fmt_ctx: *c.AVFormatContext,
+    stream_idx: c_int,
+    codec_ctx: *c.AVCodecContext,
+    pkt: *c.AVPacket,
+    want_fmt: c.enum_AVPixelFormat,
+    eof_draining: *bool,
+) ?*c.AVFrame {
+    const averror_eagain: c_int = -@as(c_int, @backingInt(linux.E.AGAIN));
+    const frame = ff.frame_alloc() orelse return null;
+    var flushed = false;
+    var tries: u32 = 0;
+    while (tries < 64) : (tries += 1) {
+        const r = ff.receive_frame(codec_ctx, frame);
+        if (r == 0) {
+            if (frame.*.format == want_fmt) {
+                eof_draining.* = flushed;
+                return frame;
+            }
+            var f: ?*c.AVFrame = frame;
+            ff.frame_free(&f);
+            return null;
+        }
+        if (r != averror_eagain) break;
+        if (flushed) break;
+        if (ff.read_frame(fmt_ctx, pkt) < 0) {
+            flushed = true;
+            _ = ff.send_packet(codec_ctx, null);
+            continue;
+        }
+        defer ff.packet_unref(pkt);
+        if (pkt.*.stream_index != stream_idx) continue;
+        const sr = ff.send_packet(codec_ctx, pkt);
+        if (sr < 0 and sr != averror_eagain) break;
+    }
+    var f: ?*c.AVFrame = frame;
+    ff.frame_free(&f);
+    return null;
 }
 fn ffVkLockQueue(ctx: ?*c.AVHWDeviceContext, _: u32, _: u32) callconv(.c) void {
     const vk: *vk_video.VkVideoContext = @ptrCast(@alignCast((ctx orelse return).user_opaque orelse return));
@@ -496,7 +555,12 @@ const FfmpegVideo = struct {
     sws: ?*c.SwsContext = null,
     stream_idx: c_int,
     hw_mode: HwMode = .sw,
-    prefer_rgb: bool,
+    rgb_policy: vaapi.RgbPolicy = .auto,
+    force_rgb_compositor: bool = false,
+    latch_vpp_rgb: bool = false,
+    va_using_rgb: bool = false,
+    counted_fallback: bool = false,
+    dmabuf_fallbacks: u64 = 0,
     allow_dmabuf: bool = true,
     visible_w: u32,
     visible_h: u32,
@@ -510,6 +574,8 @@ const FfmpegVideo = struct {
     is_full_range: bool = false,
     matrix_coeffs: u16 = 1,
     last_frame: ?*c.AVFrame = null,
+    primed_frame: ?*c.AVFrame = null,
+    eof_draining: bool = false,
     fn open(
         _: std.mem.Allocator,
         path: []const u8,
@@ -517,7 +583,8 @@ const FfmpegVideo = struct {
         va: *vaapi.VaRuntime,
         fps_limit: u32,
         allow_sw: bool,
-        prefer_rgb: bool,
+        rgb_policy: vaapi.RgbPolicy,
+        force_rgb_compositor: bool,
         allow_vk: bool,
         allow_dmabuf: bool,
         pref_dec: []const u8,
@@ -539,15 +606,17 @@ const FfmpegVideo = struct {
         const cid = st.*.codecpar.*.codec_id;
         const hw_dec: ?*const c.AVCodec = if (cid == c.AV_CODEC_ID_AV1) (ff.find_decoder_by_name("av1") orelse base_dec) else base_dec;
         const want_hw = !std.ascii.eqlIgnoreCase(pref_dec, "software");
-        const order: [3]HwMode = if (std.ascii.eqlIgnoreCase(pref_dec, "vaapi"))
-            .{ .vaapi, .vulkan, .cuda }
-        else if (std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec"))
-            .{ .cuda, .vulkan, .vaapi }
-        else
-            .{ .vulkan, .cuda, .vaapi };
+        const order = hwBackendOrder(pref_dec, va.vendor_id);
+        var pkt_opt: ?*c.AVPacket = ff.packet_alloc();
+        if (pkt_opt == null) return error.Oom;
+        errdefer ff.packet_free(&pkt_opt);
+        const pkt = pkt_opt.?;
         var opened_ctx: ?*c.AVCodecContext = null;
         var hw_mode: HwMode = .sw;
         var shared_vk: ?*vk_video.VkVideoContext = null;
+        var primed_frame: ?*c.AVFrame = null;
+        var eof_draining = false;
+        errdefer if (primed_frame != null) ff.frame_free(&primed_frame);
         if (want_hw) for (order) |cand| {
             var hw_ref: ?*c.AVBufferRef = null;
             var cand_shared: ?*vk_video.VkVideoContext = null;
@@ -560,16 +629,12 @@ const FfmpegVideo = struct {
                             cand_shared = vk;
                         }
                     }
-                    if (hw_ref == null) {
-                        vk_video.filterVulkanIcd("");
-                        if (ff.hwdevice_ctx_create(&hw_ref, c.AV_HWDEVICE_TYPE_VULKAN, null, null, 0) < 0) hw_ref = null;
-                    }
                 },
                 .cuda => {
                     if (ff.hwdevice_ctx_create(&hw_ref, c.AV_HWDEVICE_TYPE_CUDA, null, null, 0) < 0) hw_ref = null;
                 },
                 .vaapi => {
-                    if (va.supportsCodec(cid, st.*.codecpar.*.format)) if (va.hw_dev_ctx) |hw| {
+                    if (va.supportsCodecForDevice(cid, st.*.codecpar.*.format, hints.main_dev)) if (va.hw_dev_ctx) |hw| {
                         hw_ref = ff.buffer_ref(hw);
                     };
                 },
@@ -587,6 +652,12 @@ const FfmpegVideo = struct {
                 continue;
             }
             c_opt.?.*.hw_device_ctx = hw_ref;
+            const want_fmt: c.enum_AVPixelFormat = switch (cand) {
+                .vulkan => c.AV_PIX_FMT_VULKAN,
+                .cuda => c.AV_PIX_FMT_CUDA,
+                .vaapi => c.AV_PIX_FMT_VAAPI,
+                .sw => c.AV_PIX_FMT_NONE,
+            };
             c_opt.?.*.get_format = switch (cand) {
                 .vulkan => selectHwFmt(c.AV_PIX_FMT_VULKAN),
                 .cuda => selectHwFmt(c.AV_PIX_FMT_CUDA),
@@ -595,10 +666,16 @@ const FfmpegVideo = struct {
             };
             c_opt.?.*.thread_count = 1;
             if (ff.codec_open2(c_opt.?, hw_dec, null) == 0) {
-                opened_ctx = c_opt;
-                hw_mode = cand;
-                shared_vk = cand_shared;
-                break;
+                var drained = false;
+                if (primeFirstHwFrame(ff, fmt_ctx.?, sidx, c_opt.?, pkt, want_fmt, &drained)) |pf| {
+                    opened_ctx = c_opt;
+                    hw_mode = cand;
+                    shared_vk = cand_shared;
+                    primed_frame = pf;
+                    eof_draining = drained;
+                    break;
+                }
+                _ = ff.seek_frame(fmt_ctx.?, sidx, 0, c.AVSEEK_FLAG_BACKWARD);
             }
             ff.free_context(&c_opt);
         };
@@ -614,7 +691,6 @@ const FfmpegVideo = struct {
             hw_mode = .sw;
         }
         errdefer ff.free_context(&opened_ctx);
-        const pkt = ff.packet_alloc() orelse return error.Oom;
         var fps: f64 = 30.0;
         if (st.*.avg_frame_rate.den > 0 and st.*.avg_frame_rate.num > 0) {
             const f = @as(f64, @floatFromInt(st.*.avg_frame_rate.num)) / @as(f64, @floatFromInt(st.*.avg_frame_rate.den));
@@ -629,7 +705,8 @@ const FfmpegVideo = struct {
             .pkt = pkt,
             .stream_idx = sidx,
             .hw_mode = hw_mode,
-            .prefer_rgb = prefer_rgb,
+            .rgb_policy = rgb_policy,
+            .force_rgb_compositor = force_rgb_compositor,
             .allow_dmabuf = allow_dmabuf,
             .visible_w = if (st.*.codecpar.*.width > 0) @intCast(st.*.codecpar.*.width) else 1920,
             .visible_h = if (st.*.codecpar.*.height > 0) @intCast(st.*.codecpar.*.height) else 1080,
@@ -639,9 +716,14 @@ const FfmpegVideo = struct {
             .hints = hints,
             .is_full_range = st.*.codecpar.*.color_range == c.AVCOL_RANGE_JPEG,
             .matrix_coeffs = @intCast(if (st.*.codecpar.*.color_space >= 0) st.*.codecpar.*.color_space else 1),
+            .primed_frame = primed_frame,
+            .eof_draining = eof_draining,
         };
     }
     fn deinit(self: *FfmpegVideo) void {
+        if (self.primed_frame != null) {
+            self.ff.frame_free(&self.primed_frame);
+        }
         if (self.last_frame != null) {
             self.ff.frame_free(&self.last_frame);
         }
@@ -659,14 +741,20 @@ const FfmpegVideo = struct {
     }
     fn nextFrame(self: *FfmpegVideo, busy_mask: u8) !DecodedFrame {
         const ff = self.ff;
-        const frame = ff.frame_alloc() orelse return error.Oom;
+        var have_frame = false;
+        const frame = if (self.primed_frame) |pf| blk: {
+            self.primed_frame = null;
+            have_frame = true;
+            break :blk pf;
+        } else (ff.frame_alloc() orelse return error.Oom);
         errdefer {
             var f: ?*c.AVFrame = frame;
             ff.frame_free(&f);
         }
         var loops: u32 = 0;
         while (loops < 4) {
-            if (ff.receive_frame(self.codec_ctx, frame) == 0) {
+            if (have_frame or ff.receive_frame(self.codec_ctx, frame) == 0) {
+                have_frame = false;
                 self.frame_index += 1;
                 // Zero-copy refcount retain of last decoded AVFrame for pause-unload freeze-frame snapshot.
                 if (self.last_frame == null) self.last_frame = ff.frame_alloc();
@@ -728,9 +816,24 @@ const FfmpegVideo = struct {
                 }
                 if (self.hw_mode == .vaapi and frame.*.format == c.AV_PIX_FMT_VAAPI) {
                     if (self.allow_dmabuf) {
-                        if (self.va.exportFrame(frame, self.prefer_rgb)) |desc| {
-                            return .{ .dmabuf = .{ .desc = desc, .av_frame = frame, .visible_w = vw, .visible_h = vh, .pts_ns = pts_ns } };
-                        } else |_| {}
+                        const force_rgb = self.latch_vpp_rgb or (self.rgb_policy == .auto and self.force_rgb_compositor);
+                        if (self.va.exportFrame(frame, self.rgb_policy, force_rgb, self.hints)) |res| {
+                            self.va_using_rgb = res.is_rgb;
+                            if (res.promoted_fallback) {
+                                self.latch_vpp_rgb = true;
+                                if (!self.counted_fallback) {
+                                    self.counted_fallback = true;
+                                    self.dmabuf_fallbacks += 1;
+                                }
+                            }
+                            return .{ .dmabuf = .{ .desc = res.desc, .av_frame = frame, .visible_w = vw, .visible_h = vh, .pts_ns = pts_ns } };
+                        } else |_| {
+                            self.va_using_rgb = false;
+                            if (!self.counted_fallback) {
+                                self.counted_fallback = true;
+                                self.dmabuf_fallbacks += 1;
+                            }
+                        }
                     }
                     const swf = ff.frame_alloc() orelse return error.Oom;
                     defer {
@@ -748,11 +851,17 @@ const FfmpegVideo = struct {
                 ff.frame_free(&f);
                 return .{ .shm = .{ .img = shm, .pts_ns = pts_ns } };
             }
-            if (ff.read_frame(self.fmt_ctx, self.pkt) < 0) {
+            if (self.eof_draining) {
                 if (!self.loop_on_eof) return error.EndOfStream;
                 _ = ff.seek_frame(self.fmt_ctx, self.stream_idx, 0, c.AVSEEK_FLAG_BACKWARD);
                 ff.flush_buffers(self.codec_ctx);
+                self.eof_draining = false;
                 loops += 1;
+                continue;
+            }
+            if (ff.read_frame(self.fmt_ctx, self.pkt) < 0) {
+                self.eof_draining = true;
+                _ = ff.send_packet(self.codec_ctx, null);
                 continue;
             }
             defer ff.packet_unref(self.pkt);
@@ -787,23 +896,24 @@ pub const VideoDecoder = union(enum) {
         va: *vaapi.VaRuntime,
         fps_limit: u32,
         allow_sw: bool,
-        prefer_rgb: bool,
+        rgb_policy: vaapi.RgbPolicy,
+        force_rgb_compositor: bool,
         allow_vk: bool,
         allow_dmabuf: bool,
         pref_dec: []const u8,
         hints: vk_video.DmabufHints,
     ) !VideoDecoder {
         const force_cuda = std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec");
-        const prefer_vaapi = std.ascii.eqlIgnoreCase(pref_dec, "vaapi");
-        if (prefer_vaapi and va.ensureReady()) {
-            if (FfmpegVideo.open(gpa, path, vk, va, fps_limit, false, prefer_rgb, false, allow_dmabuf, pref_dec, hints)) |ffv| {
+        const vaapi_first = shouldPreferVaapiFirst(pref_dec, va.vendor_id);
+        if (vaapi_first and va.ensureReadyForDevice(hints.main_dev)) {
+            if (FfmpegVideo.open(gpa, path, vk, va, fps_limit, false, rgb_policy, force_rgb_compositor, false, allow_dmabuf, pref_dec, hints)) |ffv| {
                 return .{ .ffmpeg = ffv };
             } else |_| {}
         }
         if (allow_vk and !force_cuda) {
             if (vk_video.VkH264Decoder.openWithHints(gpa, path, vk, fps_limit, hints)) |vkd| return .{ .vk_h264 = vkd } else |_| {}
         }
-        return .{ .ffmpeg = try FfmpegVideo.open(gpa, path, vk, va, fps_limit, allow_sw, prefer_rgb, allow_vk, allow_dmabuf, pref_dec, hints) };
+        return .{ .ffmpeg = try FfmpegVideo.open(gpa, path, vk, va, fps_limit, allow_sw, rgb_policy, force_rgb_compositor, allow_vk, allow_dmabuf, pref_dec, hints) };
     }
     pub fn readbackVkFrame(self: *VideoDecoder) ?[]const u8 {
         return switch (self.*) {
@@ -835,10 +945,33 @@ pub const VideoDecoder = union(enum) {
             .ffmpeg => |*f| switch (f.hw_mode) {
                 .vulkan => if (f.shared_vk != null and f.allow_dmabuf) "ffmpeg:vulkan(dmabuf-xrgb)" else "ffmpeg:vulkan(hw-shm)",
                 .cuda => "ffmpeg:cuda(nvdec)",
-                .vaapi => if (f.va.vpp_ready) "vaapi:zero-copy(dmabuf-xrgb)" else "vaapi:zero-copy(dmabuf-nv12)",
+                .vaapi => if (!f.allow_dmabuf)
+                    "vaapi:hw(shm)"
+                else if (f.va_using_rgb or f.latch_vpp_rgb or (f.rgb_policy == .auto and f.force_rgb_compositor) or f.rgb_policy == .always)
+                    "vaapi:zero-copy(dmabuf-xrgb)"
+                else
+                    "vaapi:zero-copy(dmabuf-nv12)",
                 .sw => "ffmpeg:sw(shm)",
             },
         };
+    }
+    pub fn dmabufFallbacks(self: *const VideoDecoder) u64 {
+        return switch (self.*) {
+            .vk_h264 => 0,
+            .ffmpeg => |*f| f.dmabuf_fallbacks,
+        };
+    }
+    pub fn notifyDmabufRejected(self: *VideoDecoder) void {
+        switch (self.*) {
+            .vk_h264 => {},
+            .ffmpeg => |*f| {
+                if (f.hw_mode == .vaapi and !f.va_using_rgb and !f.latch_vpp_rgb) {
+                    f.latch_vpp_rgb = true;
+                } else {
+                    f.allow_dmabuf = false;
+                }
+            },
+        }
     }
     pub fn nextFrame(self: *VideoDecoder, busy_mask: u8) !DecodedFrame {
         return switch (self.*) {
@@ -890,3 +1023,30 @@ pub const VideoDecoder = union(enum) {
         return null;
     }
 };
+test "selectHwFmt rejects missing hardware pixel format instead of silent sw downgrade" {
+    const fmts = [_]c.enum_AVPixelFormat{ c.AV_PIX_FMT_YUV420P, c.AV_PIX_FMT_NV12, c.AV_PIX_FMT_NONE };
+    const vk_cb = selectHwFmt(c.AV_PIX_FMT_VULKAN);
+    try std.testing.expectEqual(c.AV_PIX_FMT_NONE, vk_cb(null, &fmts));
+
+    const va_fmts = [_]c.enum_AVPixelFormat{ c.AV_PIX_FMT_YUV420P, c.AV_PIX_FMT_VAAPI, c.AV_PIX_FMT_NONE };
+    const va_cb = selectHwFmt(c.AV_PIX_FMT_VAAPI);
+    try std.testing.expectEqual(c.AV_PIX_FMT_VAAPI, va_cb(null, &va_fmts));
+}
+test "hardware backend ordering and vulkan env parsing" {
+    try std.testing.expect(isVulkanEnvDisabled("0"));
+    try std.testing.expect(isVulkanEnvDisabled("FALSE"));
+    try std.testing.expect(isVulkanEnvDisabled(" off "));
+    try std.testing.expect(isVulkanEnvDisabled("No"));
+    try std.testing.expect(!isVulkanEnvDisabled("1"));
+    try std.testing.expect(!isVulkanEnvDisabled(""));
+    try std.testing.expect(!isVulkanEnvDisabled(null));
+
+    try std.testing.expect(shouldPreferVaapiFirst("auto", 0x8086));
+    try std.testing.expect(!shouldPreferVaapiFirst("auto", 0x10de));
+    try std.testing.expect(shouldPreferVaapiFirst("vaapi", 0x10de));
+    try std.testing.expect(!shouldPreferVaapiFirst("vulkan", 0x8086));
+
+    try std.testing.expectEqual([3]HwMode{ .vaapi, .vulkan, .cuda }, hwBackendOrder("auto", 0x8086));
+    try std.testing.expectEqual([3]HwMode{ .vulkan, .vaapi, .cuda }, hwBackendOrder("auto", 0x10de));
+    try std.testing.expectEqual([3]HwMode{ .cuda, .vulkan, .vaapi }, hwBackendOrder("nvdec", 0x8086));
+}

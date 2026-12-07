@@ -144,6 +144,7 @@ const Channel = struct {
     transform: wayland.OutputTransform = .{},
     present_ok: u64 = 0,
     present_failures: u64 = 0,
+    dmabuf_fallbacks: u64 = 0,
     last_pts_ms: u64 = 0,
     next_frame_ns: u64 = 0,
     fps_est: f64 = 0.0,
@@ -758,16 +759,22 @@ const Daemon = struct {
                 },
                 .dmabuf => |dm| {
                     ch.last_pts_ms = dm.pts_ns / std.time.ns_per_ms;
-                    ch.is_dmabuf = true;
                     const presented = if (self.wl) |w| (if (ch.wl_out) |wo| w.presentDmaBuf(wo, dm.desc, dm.av_frame, dm.visible_w, dm.visible_h) else false) else false;
                     if (presented) {
+                        ch.is_dmabuf = true;
                         ch.present_ok += 1;
                     } else {
                         if (self.wl == null or ch.wl_out == null) {
                             var d = dm.desc;
                             d.closeFds();
+                            ch.is_dmabuf = true;
                             ch.present_ok += 1;
-                        } else ch.present_failures += 1;
+                        } else {
+                            ch.is_dmabuf = false;
+                            ch.dmabuf_fallbacks += 1;
+                            ch.present_failures += 1;
+                            dec.notifyDmabufRejected();
+                        }
                         media.freeAvFrame(dm.av_frame);
                     }
                 },
@@ -900,6 +907,15 @@ const Daemon = struct {
             wo.transition_alpha = 1.0;
         }
     }
+    fn compositorNeedsRgb(env: *const std.process.Environ.Map) bool {
+        if (env.get("HYPRLAND_INSTANCE_SIGNATURE") != null) return true;
+        const keys = [_][]const u8{ "XDG_CURRENT_DESKTOP", "XDG_SESSION_DESKTOP", "DESKTOP_SESSION" };
+        for (keys) |k| {
+            const v = env.get(k) orelse continue;
+            if (strContainsIcase(v, "hyprland") or strContainsIcase(v, "denial") or strContainsIcase(v, "umbriel")) return true;
+        }
+        return false;
+    }
     fn setChannelMedia(self: *Daemon, ch: *Channel, raw_path: []const u8, pinned_opt: ?bool) !void {
         var canon_buf: [4096]u8 = undefined;
         const canon = try self.checkPathBuf(&canon_buf, raw_path);
@@ -909,6 +925,7 @@ const Daemon = struct {
         ch.decoder = null;
         ch.unloaded_while_paused = false;
         ch.is_dmabuf = false;
+        ch.dmabuf_fallbacks = 0;
         ch.using_transcode_cache = false;
         ch.fps_est = 0.0;
         const same_media = if (ch.mediaPath()) |old| std.mem.eql(u8, old, canon) else false;
@@ -950,21 +967,21 @@ const Daemon = struct {
             }
             vaapi.trimMemory();
         } else {
-            const want_rgb = !std.ascii.eqlIgnoreCase(self.config.video_dmabuf_rgb, "never") and
-                (std.ascii.eqlIgnoreCase(self.config.video_dmabuf_rgb, "always") or self.env.get("HYPRLAND_INSTANCE_SIGNATURE") != null);
+            const rgb_policy = vaapi.RgbPolicy.parse(self.config.video_dmabuf_rgb);
+            const force_rgb_comp = compositorNeedsRgb(self.env);
             const allow_vk = !std.ascii.eqlIgnoreCase(self.config.hardware_decode, "disabled") and
                 !std.ascii.eqlIgnoreCase(self.config.hardware_decode, "off") and !std.ascii.eqlIgnoreCase(self.config.preferred_decoder, "software") and
-                !(self.env.get("LIUGUANG_VIDEO_VULKAN") != null and std.mem.eql(u8, self.env.get("LIUGUANG_VIDEO_VULKAN").?, "0"));
+                !media.isVulkanEnvDisabled(self.env.get("LIUGUANG_VIDEO_VULKAN"));
             const hints = if (self.wl) |w| w.dmabufHints() else vk_video.DmabufHints{};
             var tcbuf: [4096]u8 = undefined;
             const cached = self.transcoder.readyCachePathBuf(&tcbuf, self.transcode_dir, canon, &self.config);
             var used_cache = cached != null;
-            var dec = media.VideoDecoder.open(self.gpa, cached orelse canon, &self.vk, &self.va, self.config.video_fps_limit, self.config.software_decode_fallback, want_rgb, allow_vk, self.backend_kind == .wayland, self.config.preferred_decoder, hints) catch |err| blk: {
+            var dec = media.VideoDecoder.open(self.gpa, cached orelse canon, &self.vk, &self.va, self.config.video_fps_limit, self.config.software_decode_fallback, rgb_policy, force_rgb_comp, allow_vk, self.backend_kind == .wayland, self.config.preferred_decoder, hints) catch |err| blk: {
                 if (cached) |cp| {
                     var uzbuf: [4096]u8 = undefined;
                     if (pg.toZ(&uzbuf, cp)) |z| _ = linux.unlink(z.ptr) else |_| {}
                     used_cache = false;
-                    break :blk try media.VideoDecoder.open(self.gpa, canon, &self.vk, &self.va, self.config.video_fps_limit, self.config.software_decode_fallback, want_rgb, allow_vk, self.backend_kind == .wayland, self.config.preferred_decoder, hints);
+                    break :blk try media.VideoDecoder.open(self.gpa, canon, &self.vk, &self.va, self.config.video_fps_limit, self.config.software_decode_fallback, rgb_policy, force_rgb_comp, allow_vk, self.backend_kind == .wayland, self.config.preferred_decoder, hints);
                 }
                 if (!std.ascii.eqlIgnoreCase(self.config.transcode, "off")) {
                     const po: ?media.ProbeInfo = if (self.lib.findById(canon)) |e| e.probe else null;
@@ -2026,7 +2043,8 @@ const Daemon = struct {
             try w.print(",\"paused\":{},\"pinned\":{}", .{ ch.isPaused(), ch.pinned });
             if (ch.pause_reason) |r| try jKv(w, ",\"pause_reason\":", r);
             if (ch.kind == .video) {
-                try w.print(",\"video\":{{\"presented\":{d},\"present_ok\":{d},\"present_failures\":{d},\"dropped_late\":0,\"dropped_queue_full\":0,\"queue_len\":1,\"last_pts_ms\":{d},\"is_dmabuf\":{},\"dmabuf_fallbacks\":0,\"dmabuf_keepalive_len\":1,\"fps\":{d:.1},\"source_fps\":{d:.1}}}", .{ ch.present_ok, ch.present_ok, ch.present_failures, ch.last_pts_ms, ch.is_dmabuf, ch.fps_est, ch.fps_est });
+                const fb_cnt = ch.dmabuf_fallbacks + (if (ch.decoder) |*d| d.dmabufFallbacks() else 0);
+                try w.print(",\"video\":{{\"presented\":{d},\"present_ok\":{d},\"present_failures\":{d},\"dropped_late\":0,\"dropped_queue_full\":0,\"queue_len\":1,\"last_pts_ms\":{d},\"is_dmabuf\":{},\"dmabuf_fallbacks\":{d},\"dmabuf_keepalive_len\":1,\"fps\":{d:.1},\"source_fps\":{d:.1}}}", .{ ch.present_ok, ch.present_ok, ch.present_failures, ch.last_pts_ms, ch.is_dmabuf, fb_cnt, ch.fps_est, ch.fps_est });
             }
             try w.writeByte('}');
         }
@@ -2723,6 +2741,7 @@ fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, backend_
 test {
     _ = drm_kms;
     _ = vaapi;
+    _ = media;
     _ = transcode;
     _ = library;
     _ = policy;

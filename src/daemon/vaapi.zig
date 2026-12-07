@@ -5,6 +5,7 @@ const std = @import("std");
 const linux = std.os.linux;
 const c = @import("c");
 const media = @import("media.zig");
+const vk_video = @import("vk_video.zig");
 extern "c" fn malloc_trim(pad: usize) c_int;
 extern "c" fn mallopt(param: c_int, value: c_int) c_int;
 pub fn tuneAllocator() void {
@@ -22,7 +23,6 @@ pub const VA_EXPORT_SURFACE_SEPARATE_LAYERS: c_uint = 4;
 pub const VA_EXPORT_SURFACE_COMPOSED_LAYERS: c_uint = 8;
 const VA_RT_FORMAT_RGB32: c_uint = 0x0002_0000;
 const VA_FOURCC_BGRX: c_long = 0x5852_4742;
-const DRM_FORMAT_XRGB8888: u32 = 0x3432_5258;
 const VPP_SLOTS: usize = 2;
 const VaRect = extern struct { x: i16 = 0, y: i16 = 0, width: u16 = 0, height: u16 = 0 };
 const VaSurfaceAttrib = extern struct { type: c_int = 1, flags: u32 = 2, value_type: c_int = 1, _pad: u32 = 0, value_i: c_long = VA_FOURCC_BGRX };
@@ -78,7 +78,30 @@ comptime {
         }
     }
 }
-pub const VaProfile = enum(c_int) { h264_main = 6, h264_high = 7, vp9_0 = 19, vp9_2 = 21, hevc_main = 17, hevc_main10 = 18, av1_0 = 32 };
+pub const VaProfile = enum(c_int) { h264_main = 6, h264_high = 7, h264_constrained_baseline = 13, vp9_0 = 19, vp9_2 = 21, hevc_main = 17, hevc_main10 = 18, av1_0 = 32 };
+pub const RgbPolicy = enum {
+    auto,
+    always,
+    never,
+    pub fn parse(raw: []const u8) RgbPolicy {
+        if (std.ascii.eqlIgnoreCase(raw, "always")) return .always;
+        if (std.ascii.eqlIgnoreCase(raw, "never")) return .never;
+        return .auto;
+    }
+};
+pub const VaExportResult = struct {
+    desc: VaDrmPrimeDescriptor,
+    is_rgb: bool,
+    promoted_fallback: bool,
+};
+pub fn shouldPromoteNv12ToRgb(policy: RgbPolicy, nv12_mod: u64, nv12_supported: bool) bool {
+    if (!nv12_supported) return true;
+    return switch (policy) {
+        .always => true,
+        .never => false,
+        .auto => nv12_mod != 0,
+    };
+}
 pub const VaDrmObject = extern struct { fd: c_int = -1, size: u32 = 0, drm_format_modifier: u64 = 0 };
 pub const VaDrmLayer = extern struct { drm_format: u32 = 0, num_planes: u32 = 0, object_index: [4]u32 = @splat(0), offset: [4]u32 = @splat(0), pitch: [4]u32 = @splat(0) };
 pub const VaDrmPrimeDescriptor = extern struct {
@@ -131,6 +154,11 @@ pub const VaRuntime = struct {
     caps: VaCaps = .{},
     render_node: [64]u8 = @splat(0),
     render_node_len: usize = 0,
+    disabled: bool = false,
+    explicit_node: bool = false,
+    vendor_id: u32 = 0,
+    probed_main_dev: u64 = 0,
+    warned_nv12_mod: bool = false,
     initialized: bool = false,
     vpp_dpy: ?*anyopaque = null,
     vpp_cfg: c_uint = 0,
@@ -143,37 +171,93 @@ pub const VaRuntime = struct {
     vpp_failed: bool = false,
     pub fn init(device_hint: []const u8) VaRuntime {
         var self: VaRuntime = .{};
-        if (selectRenderNode(&self.render_node, device_hint)) |node| self.render_node_len = node.len;
+        if (std.ascii.eqlIgnoreCase(device_hint, "off") or std.ascii.eqlIgnoreCase(device_hint, "disabled")) {
+            self.disabled = true;
+            return self;
+        }
+        const is_explicit = device_hint.len > 0 and !std.ascii.eqlIgnoreCase(device_hint, "auto") and !std.ascii.eqlIgnoreCase(device_hint, "on") and !std.ascii.eqlIgnoreCase(device_hint, "force");
+        if (selectRenderNode(&self.render_node, device_hint)) |node| {
+            self.render_node_len = node.len;
+            self.explicit_node = is_explicit;
+            self.vendor_id = vk_video.readDrmVendorId(node);
+        } else if (is_explicit) {
+            self.explicit_node = true;
+        }
         return self;
     }
-    pub fn ensureReady(self: *VaRuntime) bool {
-        if (self.initialized) return self.caps.available;
-        self.initialized = true;
-        if (self.render_node_len == 0) return false;
-        const ff = media.ensureFfmpeg() orelse return false;
-        self.lib_va = std.DynLib.open("libva.so.2") catch return false;
-        self.fn_max_profiles = self.lib_va.?.lookup(FnMaxProfiles, "vaMaxNumProfiles") orelse return false;
-        self.fn_query_profiles = self.lib_va.?.lookup(FnQueryProfiles, "vaQueryConfigProfiles") orelse return false;
-        self.fn_sync = self.lib_va.?.lookup(FnSyncSurface, "vaSyncSurface") orelse return false;
-        self.fn_export = self.lib_va.?.lookup(FnExportHandle, "vaExportSurfaceHandle") orelse return false;
-        self.fn_create_cfg = self.lib_va.?.lookup(FnCreateConfig, "vaCreateConfig");
-        self.fn_destroy_cfg = self.lib_va.?.lookup(FnDestroyId, "vaDestroyConfig");
-        self.fn_create_ctx = self.lib_va.?.lookup(FnCreateContext, "vaCreateContext");
-        self.fn_destroy_ctx = self.lib_va.?.lookup(FnDestroyId, "vaDestroyContext");
-        self.fn_create_surfs = self.lib_va.?.lookup(FnCreateSurfaces, "vaCreateSurfaces");
-        self.fn_destroy_surfs = self.lib_va.?.lookup(FnDestroySurfaces, "vaDestroySurfaces");
-        self.fn_create_buf = self.lib_va.?.lookup(FnCreateBuffer, "vaCreateBuffer");
-        self.fn_destroy_buf = self.lib_va.?.lookup(FnDestroyId, "vaDestroyBuffer");
-        self.fn_begin_pic = self.lib_va.?.lookup(FnBeginPicture, "vaBeginPicture");
-        self.fn_render_pic = self.lib_va.?.lookup(FnRenderPicture, "vaRenderPicture");
-        self.fn_end_pic = self.lib_va.?.lookup(FnEndPicture, "vaEndPicture");
+    fn tryOpenNode(self: *VaRuntime, ff: *media.FfmpegDyn, node_z: [:0]const u8) bool {
         var dev_ctx: ?*c.AVBufferRef = null;
-        if (ff.hwdevice_ctx_create(&dev_ctx, c.AV_HWDEVICE_TYPE_VAAPI, @ptrCast(&self.render_node[0]), null, 0) < 0 or dev_ctx == null) return false;
-        self.hw_dev_ctx = dev_ctx;
+        if (ff.hwdevice_ctx_create(&dev_ctx, c.AV_HWDEVICE_TYPE_VAAPI, node_z.ptr, null, 0) < 0 or dev_ctx == null) return false;
+        self.caps = .{};
         const hw_dev: *c.AVHWDeviceContext = @ptrCast(@alignCast(dev_ctx.?.*.data));
         const va_dpy_ptr: *?*anyopaque = @ptrCast(@alignCast(hw_dev.hwctx));
         if (va_dpy_ptr.*) |dpy| self.probeProfiles(dpy);
-        return self.caps.available;
+        if (!self.caps.available) {
+            ff.buffer_unref(&dev_ctx);
+            return false;
+        }
+        self.hw_dev_ctx = dev_ctx;
+        if (!std.mem.eql(u8, self.nodeSlice(), node_z)) {
+            if (std.fmt.bufPrintSentinel(&self.render_node, "{s}", .{node_z}, 0)) |p| {
+                self.render_node_len = p.len;
+            } else |_| {}
+        }
+        self.vendor_id = vk_video.readDrmVendorId(node_z);
+        return true;
+    }
+    pub fn ensureReady(self: *VaRuntime) bool {
+        return self.ensureReadyForDevice(0);
+    }
+    pub fn ensureReadyForDevice(self: *VaRuntime, main_dev: u64) bool {
+        if (self.disabled) return false;
+        if (self.initialized) {
+            if (self.caps.available) return true;
+            if (main_dev == 0 or main_dev == self.probed_main_dev) return false;
+        }
+        self.initialized = true;
+        self.probed_main_dev = main_dev;
+        const ff = media.ensureFfmpeg() orelse return false;
+        if (self.lib_va == null) {
+            self.lib_va = std.DynLib.open("libva.so.2") catch return false;
+            self.fn_max_profiles = self.lib_va.?.lookup(FnMaxProfiles, "vaMaxNumProfiles") orelse return false;
+            self.fn_query_profiles = self.lib_va.?.lookup(FnQueryProfiles, "vaQueryConfigProfiles") orelse return false;
+            self.fn_sync = self.lib_va.?.lookup(FnSyncSurface, "vaSyncSurface") orelse return false;
+            self.fn_export = self.lib_va.?.lookup(FnExportHandle, "vaExportSurfaceHandle") orelse return false;
+            self.fn_create_cfg = self.lib_va.?.lookup(FnCreateConfig, "vaCreateConfig");
+            self.fn_destroy_cfg = self.lib_va.?.lookup(FnDestroyId, "vaDestroyConfig");
+            self.fn_create_ctx = self.lib_va.?.lookup(FnCreateContext, "vaCreateContext");
+            self.fn_destroy_ctx = self.lib_va.?.lookup(FnDestroyId, "vaDestroyContext");
+            self.fn_create_surfs = self.lib_va.?.lookup(FnCreateSurfaces, "vaCreateSurfaces");
+            self.fn_destroy_surfs = self.lib_va.?.lookup(FnDestroySurfaces, "vaDestroySurfaces");
+            self.fn_create_buf = self.lib_va.?.lookup(FnCreateBuffer, "vaCreateBuffer");
+            self.fn_destroy_buf = self.lib_va.?.lookup(FnDestroyId, "vaDestroyBuffer");
+            self.fn_begin_pic = self.lib_va.?.lookup(FnBeginPicture, "vaBeginPicture");
+            self.fn_render_pic = self.lib_va.?.lookup(FnRenderPicture, "vaRenderPicture");
+            self.fn_end_pic = self.lib_va.?.lookup(FnEndPicture, "vaEndPicture");
+        }
+        if (self.fn_max_profiles == null or self.fn_query_profiles == null or self.fn_sync == null or self.fn_export == null) return false;
+        if (self.explicit_node) {
+            if (self.render_node_len == 0) return false;
+            var nbuf: [64]u8 = undefined;
+            const p = std.fmt.bufPrintSentinel(&nbuf, "{s}", .{self.nodeSlice()}, 0) catch return false;
+            return self.tryOpenNode(ff, p);
+        }
+        var pass: u8 = 0;
+        while (pass < 2) : (pass += 1) {
+            var n: u32 = 128;
+            while (n < 136) : (n += 1) {
+                var nbuf: [64]u8 = undefined;
+                const p = std.fmt.bufPrintSentinel(&nbuf, "/dev/dri/renderD{d}", .{n}, 0) catch continue;
+                const matches = main_dev != 0 and vk_video.drmNodeMatchesMainDev(p.ptr, main_dev);
+                if (pass == 0 and !matches) continue;
+                if (pass == 1 and matches) continue;
+                const rc = linux.open(p.ptr, .{ .ACCMODE = .RDWR, .CLOEXEC = true }, 0);
+                if (linux.errno(rc) != .SUCCESS) continue;
+                _ = linux.close(@intCast(rc));
+                if (self.tryOpenNode(ff, p)) return true;
+            }
+        }
+        return false;
     }
     fn destroyVpp(self: *VaRuntime) void {
         if (self.vpp_dpy) |dpy| if (self.vpp_ready) {
@@ -243,6 +327,8 @@ pub const VaRuntime = struct {
             self.hw_dev_ctx = null;
         }
         self.initialized = false;
+        self.probed_main_dev = 0;
+        self.warned_nv12_mod = false;
         self.caps = .{};
         trimMemory();
     }
@@ -260,7 +346,7 @@ pub const VaRuntime = struct {
         if (self.fn_query_profiles.?(dpy, &buf, &count) != VA_STATUS_SUCCESS) return;
         self.caps.available = true;
         for (buf[0..@intCast(@min(count, @as(c_int, buf.len)))]) |p| {
-            if (p == @backingInt(VaProfile.h264_main) or p == @backingInt(VaProfile.h264_high)) self.caps.h264 = true;
+            if (p == @backingInt(VaProfile.h264_main) or p == @backingInt(VaProfile.h264_high) or p == @backingInt(VaProfile.h264_constrained_baseline)) self.caps.h264 = true;
             if (p == @backingInt(VaProfile.hevc_main)) self.caps.hevc = true;
             if (p == @backingInt(VaProfile.hevc_main10)) self.caps.hevc10 = true;
             if (p == @backingInt(VaProfile.vp9_0)) self.caps.vp9 = true;
@@ -269,7 +355,10 @@ pub const VaRuntime = struct {
         }
     }
     pub fn supportsCodec(self: *VaRuntime, codec_id: c.enum_AVCodecID, pix_fmt: c_int) bool {
-        if (!self.ensureReady()) return false;
+        return self.supportsCodecForDevice(codec_id, pix_fmt, 0);
+    }
+    pub fn supportsCodecForDevice(self: *VaRuntime, codec_id: c.enum_AVCodecID, pix_fmt: c_int, main_dev: u64) bool {
+        if (!self.ensureReadyForDevice(main_dev)) return false;
         const is_10bit = pix_fmt == c.AV_PIX_FMT_YUV420P10LE or pix_fmt == c.AV_PIX_FMT_P010LE;
         return switch (codec_id) {
             c.AV_CODEC_ID_H264 => self.caps.h264 and !is_10bit,
@@ -279,7 +368,69 @@ pub const VaRuntime = struct {
             else => false,
         };
     }
-    pub fn exportFrame(self: *VaRuntime, frame: *const c.AVFrame, prefer_rgb: bool) !VaDrmPrimeDescriptor {
+    fn descModsSupported(desc: *const VaDrmPrimeDescriptor, drm_fmt: u32, hints: vk_video.DmabufHints) bool {
+        if (!hints.has_feedback) return true;
+        if (desc.num_objects == 0) return false;
+        for (0..@min(desc.num_objects, 4)) |i| {
+            if (!hints.supportsFmtMod(drm_fmt, desc.objects[i].drm_format_modifier)) return false;
+        }
+        return true;
+    }
+    fn exportVppRgb(
+        self: *VaRuntime,
+        dpy: *anyopaque,
+        surf_id: c_uint,
+        frame: *const c.AVFrame,
+        frames_ctx: *const c.AVHWFramesContext,
+        hints: vk_video.DmabufHints,
+    ) !VaDrmPrimeDescriptor {
+        const fn_sync = self.fn_sync orelse return error.VaUnavailable;
+        const fn_export = self.fn_export orelse return error.VaUnavailable;
+        const fw: u32 = if (frame.width > 0) @intCast(frame.width) else @intCast(frames_ctx.width);
+        const fh: u32 = if (frame.height > 0) @intCast(frame.height) else @intCast(frames_ctx.height);
+        if (!self.ensureVpp(dpy, fw, fh)) return error.VppUnavailable;
+        const dst = self.vpp_surfs[self.vpp_idx];
+        self.vpp_idx = (self.vpp_idx + 1) % @as(u8, VPP_SLOTS);
+        const rect: VaRect = .{ .width = @intCast(fw), .height = @intCast(fh) };
+        const cs: c_int = if (frame.colorspace == c.AVCOL_SPC_BT2020_NCL or frame.colorspace == c.AVCOL_SPC_BT2020_CL) 12 else if (frame.colorspace == c.AVCOL_SPC_BT470BG or frame.colorspace == c.AVCOL_SPC_SMPTE170M) 1 else 2;
+        var param: VaProcPipelineParam = .{
+            .surface = surf_id,
+            .surface_region = &rect,
+            .surface_color_standard = cs,
+            .output_region = &rect,
+            .output_color_standard = 8,
+            .input_color_properties = .{ .color_range = if (frame.color_range == c.AVCOL_RANGE_JPEG) 2 else 1 },
+            .output_color_properties = .{ .color_range = 2 },
+        };
+        var buf_id: c_uint = 0;
+        if (self.fn_begin_pic.?(dpy, self.vpp_ctx, dst) != VA_STATUS_SUCCESS) return error.VppFailed;
+        if (self.fn_create_buf.?(dpy, self.vpp_ctx, 41, @sizeOf(VaProcPipelineParam), 1, &param, &buf_id) != VA_STATUS_SUCCESS) {
+            _ = self.fn_end_pic.?(dpy, self.vpp_ctx);
+            return error.VppFailed;
+        }
+        const r1 = self.fn_render_pic.?(dpy, self.vpp_ctx, @ptrCast(&buf_id), 1);
+        const r2 = self.fn_end_pic.?(dpy, self.vpp_ctx);
+        if (self.fn_destroy_buf) |fb| _ = fb(dpy, buf_id);
+        if (r1 != VA_STATUS_SUCCESS or r2 != VA_STATUS_SUCCESS or fn_sync(dpy, dst) != VA_STATUS_SUCCESS) return error.VppFailed;
+        var rdesc: VaDrmPrimeDescriptor = .{};
+        if (fn_export(dpy, dst, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &rdesc) != VA_STATUS_SUCCESS) {
+            rdesc.closeFds();
+            return error.VaExportFailed;
+        }
+        rdesc.fourcc = if (rdesc.num_layers > 0 and rdesc.layers[0].drm_format != 0) rdesc.layers[0].drm_format else vk_video.DRM_FORMAT_XRGB8888;
+        if (!descModsSupported(&rdesc, rdesc.fourcc, hints)) {
+            rdesc.closeFds();
+            return error.ModifierUnsupported;
+        }
+        return rdesc;
+    }
+    pub fn exportFrame(
+        self: *VaRuntime,
+        frame: *const c.AVFrame,
+        rgb_policy: RgbPolicy,
+        force_rgb: bool,
+        hints: vk_video.DmabufHints,
+    ) !VaExportResult {
         const fn_sync = self.fn_sync orelse return error.VaUnavailable;
         const fn_export = self.fn_export orelse return error.VaUnavailable;
         if (frame.format != c.AV_PIX_FMT_VAAPI) return error.NotVaapiFrame;
@@ -290,47 +441,42 @@ pub const VaRuntime = struct {
         const dpy = va_dpy_ptr.* orelse return error.NoVaDisplay;
         const surf_id: c_uint = @intCast(@intFromPtr(frame.data[3]));
         if (fn_sync(dpy, surf_id) != VA_STATUS_SUCCESS) return error.VaSyncFailed;
-        if (prefer_rgb) {
-            const fw: u32 = if (frame.width > 0) @intCast(frame.width) else @intCast(frames_ctx.width);
-            const fh: u32 = if (frame.height > 0) @intCast(frame.height) else @intCast(frames_ctx.height);
-            if (!self.ensureVpp(dpy, fw, fh)) return error.VppUnavailable;
-            const dst = self.vpp_surfs[self.vpp_idx];
-            self.vpp_idx = (self.vpp_idx + 1) % @as(u8, VPP_SLOTS);
-            const rect: VaRect = .{ .width = @intCast(fw), .height = @intCast(fh) };
-            const cs: c_int = if (frame.colorspace == c.AVCOL_SPC_BT2020_NCL or frame.colorspace == c.AVCOL_SPC_BT2020_CL) 12 else if (frame.colorspace == c.AVCOL_SPC_BT470BG or frame.colorspace == c.AVCOL_SPC_SMPTE170M) 1 else 2;
-            var param: VaProcPipelineParam = .{
-                .surface = surf_id,
-                .surface_region = &rect,
-                .surface_color_standard = cs,
-                .output_region = &rect,
-                .output_color_standard = 8,
-                .input_color_properties = .{ .color_range = if (frame.color_range == c.AVCOL_RANGE_JPEG) 2 else 1 },
-                .output_color_properties = .{ .color_range = 2 },
-            };
-            var buf_id: c_uint = 0;
-            if (self.fn_begin_pic.?(dpy, self.vpp_ctx, dst) != VA_STATUS_SUCCESS) return error.VppFailed;
-            if (self.fn_create_buf.?(dpy, self.vpp_ctx, 41, @sizeOf(VaProcPipelineParam), 1, &param, &buf_id) != VA_STATUS_SUCCESS) {
-                _ = self.fn_end_pic.?(dpy, self.vpp_ctx);
-                return error.VppFailed;
-            }
-            const r1 = self.fn_render_pic.?(dpy, self.vpp_ctx, @ptrCast(&buf_id), 1);
-            const r2 = self.fn_end_pic.?(dpy, self.vpp_ctx);
-            if (self.fn_destroy_buf) |fb| _ = fb(dpy, buf_id);
-            if (r1 != VA_STATUS_SUCCESS or r2 != VA_STATUS_SUCCESS or fn_sync(dpy, dst) != VA_STATUS_SUCCESS) return error.VppFailed;
-            var rdesc: VaDrmPrimeDescriptor = .{};
-            if (fn_export(dpy, dst, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_COMPOSED_LAYERS, &rdesc) != VA_STATUS_SUCCESS) {
-                rdesc.closeFds();
-                return error.VaExportFailed;
-            }
-            rdesc.fourcc = if (rdesc.num_layers > 0 and rdesc.layers[0].drm_format != 0) rdesc.layers[0].drm_format else DRM_FORMAT_XRGB8888;
-            return rdesc;
+        if (force_rgb or rgb_policy == .always) {
+            const rdesc = try self.exportVppRgb(dpy, surf_id, frame, frames_ctx, hints);
+            return .{ .desc = rdesc, .is_rgb = true, .promoted_fallback = false };
         }
         var desc: VaDrmPrimeDescriptor = .{};
         if (fn_export(dpy, surf_id, VA_SURFACE_ATTRIB_MEM_TYPE_DRM_PRIME_2, VA_EXPORT_SURFACE_READ_ONLY | VA_EXPORT_SURFACE_SEPARATE_LAYERS, &desc) != VA_STATUS_SUCCESS) {
             desc.closeFds();
             return error.VaExportFailed;
         }
-        return desc;
+        const nv12_fmt = if (desc.num_layers == 1 and desc.layers[0].drm_format != 0)
+            desc.layers[0].drm_format
+        else if (desc.fourcc != 0)
+            desc.fourcc
+        else
+            vk_video.DRM_FORMAT_NV12;
+        const nv12_ok = descModsSupported(&desc, nv12_fmt, hints);
+        const mod0: u64 = if (desc.num_objects > 0) desc.objects[0].drm_format_modifier else 0;
+        if (shouldPromoteNv12ToRgb(rgb_policy, mod0, nv12_ok)) {
+            if (!self.warned_nv12_mod) {
+                self.warned_nv12_mod = true;
+                const why: []const u8 = if (!nv12_ok) "unadvertised by compositor" else "tiled NV12 auto-rgb";
+                var wbuf: [192]u8 = undefined;
+                if (std.fmt.bufPrint(&wbuf, "liuguang: WARN: VA-API NV12 mod=0x{x} ({s}); promoting to VPP dmabuf-xrgb\n", .{ mod0, why })) |msg| {
+                    _ = linux.write(2, msg.ptr, msg.len);
+                } else |_| {}
+            }
+            if (self.exportVppRgb(dpy, surf_id, frame, frames_ctx, hints)) |rdesc| {
+                desc.closeFds();
+                return .{ .desc = rdesc, .is_rgb = true, .promoted_fallback = true };
+            } else |_| {
+                if (nv12_ok) return .{ .desc = desc, .is_rgb = false, .promoted_fallback = false };
+                desc.closeFds();
+                return error.ModifierUnsupported;
+            }
+        }
+        return .{ .desc = desc, .is_rgb = false, .promoted_fallback = false };
     }
     pub fn nodeSlice(self: *const VaRuntime) []const u8 {
         return self.render_node[0..self.render_node_len];
@@ -356,4 +502,38 @@ test "vaapi caps defaults" {
     const caps: VaCaps = .{};
     try std.testing.expect(!caps.available);
     try std.testing.expect(!caps.av1);
+}
+test "vaapi rgb policy and NV12 modifier promotion" {
+    try std.testing.expectEqual(RgbPolicy.always, RgbPolicy.parse("ALWAYS"));
+    try std.testing.expectEqual(RgbPolicy.never, RgbPolicy.parse("never"));
+    try std.testing.expectEqual(RgbPolicy.auto, RgbPolicy.parse("auto"));
+    try std.testing.expectEqual(RgbPolicy.auto, RgbPolicy.parse(""));
+
+    const y_tiled: u64 = 0x0100_0000_0000_0002;
+    try std.testing.expect(shouldPromoteNv12ToRgb(.auto, y_tiled, true));
+    try std.testing.expect(!shouldPromoteNv12ToRgb(.auto, 0, true));
+    try std.testing.expect(shouldPromoteNv12ToRgb(.auto, 0, false));
+    try std.testing.expect(shouldPromoteNv12ToRgb(.never, y_tiled, false));
+    try std.testing.expect(!shouldPromoteNv12ToRgb(.never, y_tiled, true));
+    try std.testing.expect(shouldPromoteNv12ToRgb(.always, 0, true));
+}
+test "DmabufHints supportsFmtMod validates per-fourcc modifiers" {
+    const empty: vk_video.DmabufHints = .{};
+    try std.testing.expect(empty.supportsFmtMod(vk_video.DRM_FORMAT_NV12, 0));
+    try std.testing.expect(empty.supportsFmtMod(vk_video.DRM_FORMAT_XRGB8888, 0x0100_0000_0000_0002));
+    try std.testing.expect(!empty.supportsFmtMod(vk_video.DRM_FORMAT_NV12, vk_video.DRM_FORMAT_MOD_INVALID));
+
+    const xrgb = [_]u64{ 0, 0x0100_0000_0000_0002 };
+    const nv12 = [_]u64{0};
+    const fb: vk_video.DmabufHints = .{
+        .xrgb_mods = &xrgb,
+        .nv12_mods = &nv12,
+        .has_feedback = true,
+    };
+    try std.testing.expect(fb.supportsFmtMod(vk_video.DRM_FORMAT_XRGB8888, 0x0100_0000_0000_0002));
+    try std.testing.expect(fb.supportsFmtMod(vk_video.DRM_FORMAT_ARGB8888, 0));
+    try std.testing.expect(fb.supportsFmtMod(vk_video.DRM_FORMAT_NV12, 0));
+    try std.testing.expect(!fb.supportsFmtMod(vk_video.DRM_FORMAT_NV12, 0x0100_0000_0000_0002));
+    try std.testing.expect(!fb.supportsFmtMod(vk_video.DRM_FORMAT_NV12, vk_video.DRM_FORMAT_MOD_INVALID));
+    try std.testing.expect(!fb.supportsFmtMod(0x1234_5678, 0));
 }
