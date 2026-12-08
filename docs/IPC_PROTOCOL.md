@@ -60,7 +60,7 @@
 |---|---|---|
 | `status` | `{}` | 返回守护进程全局状态、后端、主输出、各通道 `channels[]` 帧率/丢帧/`is_dmabuf`/解码路径与暂停原因 |
 | `outputs` | `{}` | 枚举全部输出设备、`connected`、分辨率模式与所属频道状态 |
-| `set_wallpaper` | `path`, `output?`, `fit?`, `zoom?`, `offset_x?`, `offset_y?`, `rotation?`, `brightness?`, `pin?`, `clear_static?` | 在单路或全部输出上立即应用壁纸 |
+| `set_wallpaper` | `path`, `output?`, `fit?`, `zoom?`, `offset_x?`, `offset_y?`, `rotation?`, `brightness?`, `layer?`, `pin?`, `clear_static?` | 在单路或全部输出上立即应用壁纸（可附带 `layer` 热切换 `bottom`/`background`） |
 | `next` | `output?` | 切换到播放列表或目录中的下一项 |
 | `pause` | `output?` | 暂停壁纸播放 |
 | `resume` | `output?` | 恢复壁纸播放（Zig 枚举名 `resume_play`，线上传输名 `"resume"`） |
@@ -102,7 +102,7 @@
 | `get_media_options` | `id` 或 `path` | 查询单条媒体的独立播放设置覆盖 |
 | `set_media_options` | `id` 或 `path`, `fit?`, `zoom?`, ... | 保存单条媒体的独立适配参数 |
 | `get_settings` | `{}` | 读取守护进程全量可在线调节设置（解码/转码/HDR/策略/转场） |
-| `set_settings` | `preferred_decoder?`, `hardware_decode?`, `video_dmabuf_rgb?`, `hdr_tonemap?`, `hdr_peak_nits?`, `transcode_encoder?`, `pause_on_*?`, `transition_*?`, `game_processes?`, ... | 在线校验、生效并自动原子保存核心设置字段 |
+| `set_settings` | `preferred_decoder?`, `hardware_decode?`, `video_vaapi?`, `video_dmabuf_rgb?`, `wayland_layer?`, `hdr_tonemap?`, `hdr_peak_nits?`, `transcode_encoder?`, `pause_on_*?`, `transition_*?`, `game_processes?`, ... | 在线校验、实时生效（含层切换与视频解码器重开）并自动原子保存核心设置字段 |
 | `set_static_wallpaper` | `path` 或 `id`, `output?` | 设置持久静态兜底/覆盖壁纸模式 |
 | `clear_static_wallpaper` | `output?` | 清除静态壁纸覆盖并恢复轮换/播放列表 |
 

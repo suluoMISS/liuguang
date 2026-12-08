@@ -5,7 +5,7 @@
 [![Zig 0.17.1](https://img.shields.io/badge/Zig-0.17.1-f7a41d?logo=zig&logoColor=white)](https://ziglang.org/)
 [![ZUI + Vulkan 1.3](https://img.shields.io/badge/UI-ZUI%20%2B%20Vulkan%201.3-ac162c?logo=vulkan&logoColor=white)](https://www.vulkan.org/)
 [![Wayland & DRM/KMS](https://img.shields.io/badge/Display-Wayland%20%26%20DRM%2FKMS-00add8)](https://wayland.freedesktop.org/)
-[![Version v0.4.0](https://img.shields.io/badge/release-v0.4.0-10b981)](https://github.com/suluoMISS/liuguang/releases)
+[![Version v0.4.1](https://img.shields.io/badge/release-v0.4.1-10b981)](https://github.com/suluoMISS/liuguang/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 ![流光 Liuguang 英雄横幅](docs/assets/hero-banner.png)
@@ -14,17 +14,17 @@
 
 ---
 
-## 核心特性（v0.4.0）
+## 核心特性（v0.4.1）
 
 - **纯 Zig 0.17.1 + 极微静态体积**：彻底告别 Rust / GStreamer / GTK4 / libadwaita / Ratatui 重量级运行时；ReleaseFast + strip 后三端产物总计不足 **2.4 MB**（`liuguang` `1.2 MB`、`liuguang-gui` `814 KB`、`liuguangctl` `359 KB`）。
 - **Vulkan Video 零拷贝与多后端硬解**：
   - 原生实现 `VK_KHR_video_decode_h264`（同时支持 NVIDIA / Intel 的 **COINCIDE** 与 **DISTINCT** DPB 模式），配合 SPIR-V 计算着色器 `nv12_bgra.spv` 与 2→3 槽 **DMA-BUF 导出池**，零拷贝直推 Wayland 合成器（`vulkan:h264(dmabuf-xrgb)`）；
   - 按需 `dlopen` 加载 **VA-API**（`libva` / `libva-drm`，含 VPP RGB 提升）与 **FFmpeg**（HEVC / AV1 / VP9 / MKV / WebM 与 `AVVkFrame` 零拷贝桥接），软解作为可控兜底。
 - **双模式架构，同一套内核**：
-  - **桌面人格（User）**：Wayland `zwlr_layer_shell_v1` `Bottom` 层常驻渲染，支持多显示器、分数缩放（`wp_fractional_scale_v1` + `wp_viewporter`）、Linux DMA-BUF v4 feedback 与平滑 GPU 转场（`fade` / `slide` / `wipe` / `circle` / `random`）。
+  - **桌面人格（User）**：Wayland `zwlr_layer_shell_v1` 壁纸层常驻渲染（支持 `bottom` / `background` 层级及 `liuguangctl layer` / GUI 实时热切换），支持多显示器、分数缩放（`wp_fractional_scale_v1` + `wp_viewporter`）、Linux DMA-BUF v4 feedback 与平滑 GPU 转场（`fade` / `slide` / `wipe` / `circle` / `random`），同时支持 `liuguang show` 多实例并发 CLI 直出。
   - **大屏人格（System）**：无桌面环境直占 **DRM/KMS** 渲染动态壁纸，支持 DRM Master 抢占自愈与 systemd 隔离运行。
 - **ZUI + Vulkan 1.3 控制面板（`liuguang-gui`）**：
-  - 暗色 **Obsidian Crystal** 视觉风格，Mondrian 4/6 列自适应媒体网格、GPU 丝滑惯性滚动、可见优先异步缩略图加载（带失败自动退避重试）、可选 Wayland 毛玻璃背景（`ext-background-effect-v1`）与动态主题色。
+  - 暗色 **Obsidian Crystal** 视觉风格，Mondrian 4/6 列自适应媒体网格、GPU 丝滑惯性滚动、可见优先异步缩略图加载（带失败自动退避重试）、可选 Wayland 毛玻璃背景（`ext-background-effect-v1`）与动态主题色；设置项全部实时生效并自动原子持久化（含自动探测 `/dev/dri/renderD*` 的 VA-API 节点下拉与 Wayland 层级切换）。
   - FreeType + HarfBuzz + Fontconfig 清晰中英混排，内置矢量图标集；空闲时 `epoll + eventfd` 零 CPU 唤醒，单实例互斥锁。
 - **原生 ANSI/SGR 交互控制台（`liuguangctl tui`）**：5 页双栏排版，支持鼠标与完整键盘控制，SSH 远程/无桌面立即可用。
 - **7 维智能让路仲裁**：全屏应用、最大化窗口、显示器熄屏、游戏进程识别（Steam/Proton/Wine/模拟器/自定义进程）、显存阈值、电池供电与 CPU 压力降载自动暂停并按需释放显存。
@@ -36,7 +36,7 @@
 
 ## 实测对比（4K60 H.264 @ 2560×1600, RTX 4060 + niri）
 
-| 指标 | v0.3.x（Rust + VA-API/EGL） | v0.4.0（Zig 0.17.1 + Vulkan Video） |
+| 指标 | v0.3.x（Rust + VA-API/EGL） | v0.4.1（Zig 0.17.1 + Vulkan Video） |
 |---|---|---|
 | 解码输出路径 | `vaapi` + EGL 上传 | `vulkan:h264(dmabuf-xrgb)` 直通合成器 |
 | 实测帧率 / 丢帧 | 60 fps | **60.0 fps**（`dropped_late = 0`，`present_fail = 0`） |
@@ -54,10 +54,10 @@
 
 #### Arch Linux（推荐）
 
-从 [Releases](https://github.com/suluoMISS/liuguang/releases) 下载 `liuguang-0.4.0-1-x86_64.pkg.tar.zst` 与 `liuguang-gui-0.4.0-1-x86_64.pkg.tar.zst`：
+从 [Releases](https://github.com/suluoMISS/liuguang/releases) 下载 `liuguang-0.4.1-1-x86_64.pkg.tar.zst` 与 `liuguang-gui-0.4.1-1-x86_64.pkg.tar.zst`：
 
 ```bash
-sudo pacman -U liuguang-0.4.0-1-x86_64.pkg.tar.zst liuguang-gui-0.4.0-1-x86_64.pkg.tar.zst
+sudo pacman -U liuguang-0.4.1-1-x86_64.pkg.tar.zst liuguang-gui-0.4.1-1-x86_64.pkg.tar.zst
 ```
 
 或使用 `packaging/arch/PKGBUILD` / `packaging/arch/gui/PKGBUILD` 本地构建，见 [Arch 打包说明](packaging/arch/README.md)。
@@ -67,7 +67,7 @@ sudo pacman -U liuguang-0.4.0-1-x86_64.pkg.tar.zst liuguang-gui-0.4.0-1-x86_64.p
 从 Releases 下载 `.deb` 包或使用 `scripts/deb-build.sh` 构建：
 
 ```bash
-sudo apt install ./liuguang_0.4.0-1_amd64.deb ./liuguangctl_0.4.0-1_amd64.deb ./liuguang-gui_0.4.0-1_amd64.deb
+sudo apt install ./liuguang_0.4.1-1_amd64.deb ./liuguangctl_0.4.1-1_amd64.deb ./liuguang-gui_0.4.1-1_amd64.deb
 ```
 
 #### Fedora / RPM 与 NixOS
@@ -152,7 +152,7 @@ liuguangctl tui
 | [docs/IPC_PROTOCOL.md](docs/IPC_PROTOCOL.md) | Unix Socket NDJSON 控制协议（32 个 IPC 方法与事件） |
 | [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) | 开发环境、构建矩阵与自检指南 |
 | [docs/VERIFICATION.md](docs/VERIFICATION.md) | CI 门禁、硬件真机验收指标与无头测试 |
-| [docs/PROGRESS.md](docs/PROGRESS.md) | v0.4.0 演进里程碑与后续路线 |
+| [docs/PROGRESS.md](docs/PROGRESS.md) | v0.4.1 演进里程碑与后续路线 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献规范与提交要求 |
 
 ---

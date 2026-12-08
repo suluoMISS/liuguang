@@ -1,4 +1,4 @@
-# 图形控制面板指南（`liuguang-gui`，v0.4.0）
+# 图形控制面板指南（`liuguang-gui`，v0.4.1）
 
 **`liuguang-gui`** 是自 v0.4.0 起采用纯 Zig 自研图形基座 **ZUI + Vulkan 1.3** 构建的桌面控制中心（二进制仅 **814 KB**，取代旧版 GTK4/libadwaita），采用暗色 **Obsidian Crystal** 玻璃拟态视觉语言。
 
@@ -22,7 +22,7 @@
 | `library` | 媒体库 | 搜索过滤（名称/视频/图片/大小/修改时间排序）、单击即设壁纸、右键/操作按钮准备缓存（Prepare）或移除、管理来源目录、右侧即时参数微调（输出适配/缩放/水平垂直偏移/旋转/亮度） |
 | `playlists` | 播放列表 | 新建/编辑/删除播放列表，设置切换模式（`sequential`/`shuffle`/`random`）、间隔、视频播完行为（`next`/`loop`）、去重及绑定指定显示器，支持一键启停播放 |
 | `displays` | 显示器 | 枚举已连接显示输出、状态与分辨率模式，按屏幕独立设定适配方式、旋转、亮度、转场参数并持久化写回 `config.toml` |
-| `settings` | 设置 | 实时调整解码器偏好（`auto`/`vulkan`/`vaapi`/`software`）、DMA-BUF RGB 转换、HDR 色调映射（曲线与峰值亮度）、转码策略、7 维暂停策略、游戏白黑名单、界面语言与字体缩放，支持原子保存 |
+| `settings` | 设置 | 实时调整并自动原子持久化解码器偏好（`auto`/`vulkan`/`vaapi`/`software`）、自动探测 `/dev/dri/renderD*` 的 VA-API 节点下拉选择、Wayland 层级切换（`bottom`/`background`）、DMA-BUF RGB 转换、HDR 色调映射（曲线与峰值亮度）、转码策略、7 维暂停策略、游戏白黑名单、界面语言与字体缩放 |
 | `about` | 关于 | 查看版本、架构与运行时信息，打开交互式快捷键弹窗 |
 
 ---

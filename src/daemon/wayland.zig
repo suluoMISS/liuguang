@@ -121,6 +121,10 @@ pub const WaylandHost = struct {
     subcompositor: ?*c.wl_subcompositor = null,
     shm: ?*c.wl_shm = null,
     layer_shell: ?*c.zwlr_layer_shell_v1 = null,
+    layer_shell_ver: u32 = 0,
+    layer: u32 = c.ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM,
+    namespace_buf: [64]u8 = @splat(0),
+    namespace_len: usize = 0,
     dmabuf: ?*c.zwp_linux_dmabuf_v1 = null,
     viewporter: ?*c.wp_viewporter = null,
     fractional_mgr: ?*c.wp_fractional_scale_manager_v1 = null,
@@ -186,12 +190,22 @@ pub const WaylandHost = struct {
         }
         return null;
     }
+    pub fn parseLayer(name: []const u8) u32 {
+        return if (std.ascii.eqlIgnoreCase(name, "background")) c.ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND else c.ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
+    }
+    fn namespaceZ(self: *const WaylandHost) [*:0]const u8 {
+        return if (self.namespace_len > 0) @ptrCast(self.namespace_buf[0..self.namespace_len :0].ptr) else "liuguang";
+    }
     pub fn init(gpa: std.mem.Allocator) !*WaylandHost {
+        return initWith(gpa, "bottom", "liuguang");
+    }
+    pub fn initWith(gpa: std.mem.Allocator, layer_name: []const u8, namespace: []const u8) !*WaylandHost {
         const dpy = connectDisplay() orelse return error.WaylandConnect;
         errdefer c.wl_display_disconnect(dpy);
         const reg = c.wl_display_get_registry(dpy) orelse return error.WaylandRegistry;
         const self = try gpa.create(WaylandHost);
-        self.* = .{ .gpa = gpa, .display = dpy, .registry = reg };
+        self.* = .{ .gpa = gpa, .display = dpy, .registry = reg, .layer = parseLayer(layer_name) };
+        self.namespace_len = core.pathguard.copyToBuf(&self.namespace_buf, namespace);
         _ = c.wl_registry_add_listener(reg, &registry_listener, self);
         _ = c.wl_display_roundtrip(dpy);
         _ = c.wl_display_roundtrip(dpy);
@@ -200,6 +214,24 @@ pub const WaylandHost = struct {
         _ = c.wl_display_roundtrip(dpy);
         _ = c.wl_display_roundtrip(dpy);
         return self;
+    }
+    pub fn setLayer(self: *WaylandHost, layer_name: []const u8) void {
+        const next = parseLayer(layer_name);
+        if (next == self.layer) return;
+        self.layer = next;
+        for (self.outputs.items) |out| {
+            const ps = out.parent_surface orelse continue;
+            if (self.layer_shell_ver >= 2 and out.layer_surface != null) {
+                c.zwlr_layer_surface_v1_set_layer(out.layer_surface.?, next);
+                c.wl_surface_commit(ps);
+            } else if (self.layer_shell) |ls| {
+                if (out.layer_surface) |old| c.zwlr_layer_surface_v1_destroy(old);
+                out.layer_surface = null;
+                self.attachLayerSurface(out, ls, ps);
+                c.wl_surface_commit(ps);
+            }
+        }
+        self.flush();
     }
     fn destroyOutput(self: *WaylandHost, out: *WlOutput) void {
         if (out.frame_cb) |cb| {
@@ -314,6 +346,18 @@ pub const WaylandHost = struct {
         self.black_pool = pool;
         self.black_buf = c.wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, c.WL_SHM_FORMAT_XRGB8888);
     }
+    fn attachLayerSurface(self: *WaylandHost, out: *WlOutput, ls: *c.zwlr_layer_shell_v1, surf: *c.wl_surface) void {
+        const lsurf = c.zwlr_layer_shell_v1_get_layer_surface(ls, surf, out.wl_output, self.layer, self.namespaceZ()) orelse return;
+        out.layer_surface = lsurf;
+        c.zwlr_layer_surface_v1_set_anchor(
+            lsurf,
+            c.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
+                c.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
+        );
+        c.zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);
+        c.zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, c.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
+        _ = c.zwlr_layer_surface_v1_add_listener(lsurf, &layer_listener, out);
+    }
     fn setupOutputSurface(self: *WaylandHost, out: *WlOutput) void {
         const comp = self.compositor orelse return;
         const ls = self.layer_shell orelse return;
@@ -334,22 +378,7 @@ pub const WaylandHost = struct {
             out.output_power = c.zwlr_output_power_manager_v1_get_output_power(pm, out.wl_output);
             if (out.output_power) |op| _ = c.zwlr_output_power_v1_add_listener(op, &power_listener, out);
         }
-        const lsurf = c.zwlr_layer_shell_v1_get_layer_surface(
-            ls,
-            surf,
-            out.wl_output,
-            c.ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM,
-            "liuguang",
-        ) orelse return;
-        out.layer_surface = lsurf;
-        c.zwlr_layer_surface_v1_set_anchor(
-            lsurf,
-            c.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-                c.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
-        );
-        c.zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);
-        c.zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, c.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-        _ = c.zwlr_layer_surface_v1_add_listener(lsurf, &layer_listener, out);
+        self.attachLayerSurface(out, ls, surf);
         if (self.subcompositor) |subc| {
             if (c.wl_compositor_create_surface(comp)) |prev_s| {
                 out.prev_surface = prev_s;
@@ -970,7 +999,8 @@ fn onRegistryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface_c:
     } else if (std.mem.eql(u8, iface, "wl_shm")) {
         self.shm = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_shm_interface, 1));
     } else if (std.mem.eql(u8, iface, "zwlr_layer_shell_v1")) {
-        self.layer_shell = @ptrCast(c.wl_registry_bind(reg, name, &c.zwlr_layer_shell_v1_interface, @min(ver, 4)));
+        self.layer_shell_ver = @min(ver, 4);
+        self.layer_shell = @ptrCast(c.wl_registry_bind(reg, name, &c.zwlr_layer_shell_v1_interface, self.layer_shell_ver));
     } else if (std.mem.eql(u8, iface, "zwp_linux_dmabuf_v1")) {
         const bv = @min(ver, 4);
         self.dmabuf = @ptrCast(c.wl_registry_bind(reg, name, &c.zwp_linux_dmabuf_v1_interface, bv));

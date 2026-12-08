@@ -1,4 +1,4 @@
-# 项目进度与版本演进（v0.4.0）
+# 项目进度与版本演进（v0.4.1）
 
 ## 版本里程碑总览
 
@@ -6,7 +6,16 @@
 |---|---|---|
 | **v0.1.x – v0.2.x** | 最初双人格（Wayland + DRM/KMS）守护进程与 IPC 原型 | 已完成（历史归档） |
 | **v0.3.0 – v0.3.7** | 跨发行版打包、7 维让路策略、HDR 色调映射与 Rust + GTK4 生态调优 | 已归档（Tag `v0.3.7`） |
-| **v0.4.0（当前）** | **全面迁移至纯 Zig 0.17.1 + ZUI/Vulkan 1.3 与零拷贝 Vulkan Video 重写** | **已发布并验证通过** |
+| **v0.4.0** | 全面迁移至纯 Zig 0.17.1 + ZUI/Vulkan 1.3 与零拷贝 Vulkan Video 重写 | 已发布（Tag `v0.4.0`） |
+| **v0.4.1（当前）** | **设置实时生效、VA-API 节点下拉与解码重开、Wayland 层级热切换与并发 `show` CLI** | **已发布并验证通过** |
+
+---
+
+## v0.4.1 更新清单
+
+- **GUI 设置实时生效与布局重构**：移除"保存 / 重新读取配置 / 应用设置"按钮行，所有开关、步进、下拉与输入框失焦/回车即刻下发并原子写回配置；将宽文本 `VA-API 节点` 输入框重构为自动扫描 `/dev/dri/renderD*` 与 GPU 厂商标签的对齐下拉框。
+- **VA-API 节点/解码偏好热重开**：显式选择 `preferred_decoder = "vaapi"` 或指定 `/dev/dri/renderD*` 节点时立即优先走 VA-API，并在配置变化后安全卸载并重开活动视频通道的解码器。
+- **Wayland 层级热切换与并发 `liuguang show` CLI**：新增 `[display].layer`（`bottom` / `background`）、`liuguangctl layer`、`liuguangctl set --layer` 及 GUI 下拉实时切换（`wlr-layer-shell v2+` 热更新与 `v1` 重建兜底）；增强 `liuguang show` 支持视频零拷贝直出、`--layer`、`--namespace`、`--rotation`、`--brightness` 并与守护进程多实例自由并存。
 
 ---
 

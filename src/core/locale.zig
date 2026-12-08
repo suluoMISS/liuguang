@@ -246,6 +246,18 @@ pub fn transcodeEncoderLabel(lang: Lang, v: []const u8) []const u8 {
     return pick(lang, "自动（GPU 优先）", "Auto (GPU first)");
 }
 
+pub fn waylandLayerLabel(lang: Lang, v: []const u8) []const u8 {
+    if (eqlAsciiFold(v, "background")) return pick(lang, "背景层 (background)", "Background");
+    return pick(lang, "桌面底层 (bottom)", "Bottom");
+}
+
+pub fn vaapiNodeLabel(lang: Lang, v: []const u8) []const u8 {
+    if (eqlAsciiFold(v, "off") or eqlAsciiFold(v, "disabled")) return pick(lang, "关闭 VA-API", "Off");
+    if (v.len == 0 or eqlAsciiFold(v, "auto")) return pick(lang, "自动（默认）", "Auto");
+    if (std.mem.startsWith(u8, v, "/dev/dri/")) return v["/dev/dri/".len..];
+    return v;
+}
+
 fn eqlAsciiFold(a: []const u8, b: []const u8) bool {
     return std.ascii.eqlIgnoreCase(a, b);
 }

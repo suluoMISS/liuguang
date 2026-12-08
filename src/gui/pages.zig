@@ -83,8 +83,6 @@ pub const ID_SET_BATTERY: u32 = 100;
 pub const ID_SET_CPU: u32 = 101;
 pub const ID_SET_AUTOSTART: u32 = 102;
 pub const ID_SET_FROSTED_GLASS: u32 = 103;
-pub const ID_SET_RELOAD: u32 = 104;
-pub const ID_SET_APPLY: u32 = 105;
 pub const ID_SET_ABOUT: u32 = 106;
 pub const ID_SET_PICK_FOLDER: u32 = 107;
 pub const ID_SET_SRC_KIND: u32 = 108;
@@ -98,11 +96,12 @@ pub const ID_SET_VRAM_ABOVE_INC: u32 = 119;
 pub const ID_SET_VRAM_BELOW_DEC: u32 = 120;
 pub const ID_SET_VRAM_BELOW_INC: u32 = 121;
 pub const ID_SET_DMABUF_RGB: u32 = 122;
-pub const ID_SET_VAAPI_INPUT: u32 = 123;
+pub const ID_SET_VAAPI_NODE: u32 = 123;
 pub const ID_SET_TONEMAP: u32 = 124;
 pub const ID_SET_PEAK_DEC: u32 = 125;
 pub const ID_SET_PEAK_INC: u32 = 126;
 pub const ID_SET_ENCODER: u32 = 127;
+pub const ID_SET_LAYER: u32 = 143;
 pub const ID_ABOUT_SHORTCUTS: u32 = 110;
 pub const ID_ABOUT_DIALOG: u32 = 111;
 pub const ID_MODAL_CLOSE: u32 = 112;
@@ -1041,10 +1040,11 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
     const src_rows: usize = @max(1, st.sources.items.len);
     const g1_h: f32 = if (is_user) 294.0 else 0.0;
     const g2_h: f32 = 168.0 + @as(f32, @floatFromInt(src_rows)) * 56.0;
+    const play_h: f32 = 115.0;
     const perf_h: f32 = 10.0 * 56.0;
     const decode_h: f32 = 7.0 * 56.0;
     const desktop_h: f32 = if (is_user) 174.0 else 116.0;
-    const total_h: f32 = 75.0 + g1_h + (g2_h + 90.0) + 122.0 + (perf_h + 62.0) + (decode_h + 60.0) + (desktop_h + 58.0) + 190.0;
+    const total_h: f32 = 75.0 + g1_h + (59.0 + g2_h + 32.0) + (play_h + 62.0) + (perf_h + 60.0) + (decode_h + 58.0) + (desktop_h + 58.0) + 120.0;
     const sc = st.scrollPtr(.settings);
     const spec = sc.prepareBuild(vp, total_h, now_ns);
     const col_w: f32 = 576.0;
@@ -1138,11 +1138,11 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         }
     }
     y += 59.0 + g2_h + 32.0;
-    if (ui.isVisibleY(y, 96.0)) {
-        ui.label(.{ .x = col_x, .y = y, .w = col_w, .h = 20 }, st.t("播放", "Playback"), 14.0, .bold, .start, theme.Palette.textPrimary());
-        ui.rectBorder(.{ .x = col_x, .y = y + 32, .w = col_w, .h = 59 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
+    if (ui.isVisibleY(y, play_h + 36.0)) {
+        ui.label(.{ .x = col_x, .y = y, .w = col_w, .h = 20 }, st.t("播放与层级", "Playback & Layer"), 14.0, .bold, .start, theme.Palette.textPrimary());
+        ui.rectBorder(.{ .x = col_x, .y = y + 32, .w = col_w, .h = play_h }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
         ui.label(.{ .x = col_x + 14, .y = y + 41, .w = 240, .h = 20 }, st.t("轮换间隔", "Slideshow interval"), 13.0, .medium, .start, theme.Palette.textPrimary());
-        ui.label(.{ .x = col_x + 14, .y = y + 63, .w = 390, .h = 16 }, st.t("秒；输出自己的 interval_seconds 会覆盖这个值", "Seconds; per-output interval_seconds overrides this"), 11.0, .regular, .start, theme.Palette.textMuted());
+        ui.label(.{ .x = col_x + 14, .y = y + 63, .w = 330, .h = 16 }, st.t("秒；输出自己的 interval_seconds 会覆盖这个值", "Seconds; per-output interval_seconds overrides this"), 11.0, .regular, .start, theme.Palette.textMuted());
         var ivb: [16]u8 = undefined;
         ui.label(.{ .x = col_x + 420, .y = y + 51, .w = 56, .h = 20 }, std.fmt.bufPrint(&ivb, "{d}", .{st.config.slideshow_interval_seconds}) catch "600", 13.0, .regular, .end, theme.Palette.textPrimary());
         const r_iv_dec: zui.Rect = .{ .x = col_x + 490, .y = y + 46, .w = 30, .h = 30 };
@@ -1153,8 +1153,10 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         ui.rectBorder(r_iv_inc, 15, theme.rgba(0x3a3a3d, 1.0), theme.rgba(0xffffff, 0.08), 1.0);
         ui.label(r_iv_inc, "+", 14.0, .medium, .center, theme.Palette.textPrimary());
         ui.registerHit(ID_SET_IV_INC, "spin_inc", st.t("轮换间隔加", "Increase interval"), r_iv_inc);
+        ui.divider(col_x, y + 91, col_w, 1, theme.Palette.cardDivider());
+        drawDropdownRow(ui, st, st.t("Wayland 层级", "Wayland layer"), core.locale.waylandLayerLabel(st.lang, st.config.display_layer), ID_SET_LAYER, col_x + 14, col_x + 356, y + 102, 206);
     }
-    y += 122.0;
+    y += play_h + 62.0;
     const perf_y = y + 32.0;
     if (ui.isVisibleY(y, perf_h + 36.0)) {
         ui.label(.{ .x = col_x, .y = y, .w = col_w, .h = 20 }, st.t("性能", "Performance"), 14.0, .bold, .start, theme.Palette.textPrimary());
@@ -1198,7 +1200,7 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         ui.divider(col_x, d0 + 112, col_w, 1, theme.Palette.cardDivider());
         drawDropdownRow(ui, st, st.t("RGB策略", "RGB strategy"), core.locale.dmabufRgbLabel(st.lang, st.config.video_dmabuf_rgb), ID_SET_DMABUF_RGB, col_x + 14, col_x + 356, d0 + 123, 206);
         ui.divider(col_x, d0 + 168, col_w, 1, theme.Palette.cardDivider());
-        drawSettingsTextRow(ui, st, .vaapi_node, st.t("VA-API 节点", "VA-API node"), st.vaapi_buf[0..st.vaapi_len], "auto / /dev/dri/renderD128", ID_SET_VAAPI_INPUT, col_x, d0 + 168, col_w);
+        drawDropdownRow(ui, st, st.t("VA-API 节点", "VA-API node"), st.vaapiCurrentLabel(), ID_SET_VAAPI_NODE, col_x + 14, col_x + 356, d0 + 179, 206);
         ui.divider(col_x, d0 + 224, col_w, 1, theme.Palette.cardDivider());
         drawDropdownRow(ui, st, st.t("HDR映射", "HDR tonemap"), core.locale.hdrTonemapLabel(st.lang, st.config.hdr_tonemap), ID_SET_TONEMAP, col_x + 14, col_x + 356, d0 + 235, 206);
         ui.divider(col_x, d0 + 280, col_w, 1, theme.Palette.cardDivider());
@@ -1226,19 +1228,11 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         ui.toggleSwitch(ID_SET_FROSTED_GLASS, col_x + 516, dy6 + 16, st.prefs.frosted_glass, st.t("毛玻璃效果", "Frosted glass"));
     }
     const g7_y = g6_y + desktop_h + 58.0;
-    if (ui.isVisibleY(g7_y, 152.0)) {
+    if (ui.isVisibleY(g7_y, 96.0)) {
         ui.label(.{ .x = col_x, .y = g7_y, .w = col_w, .h = 20 }, st.t("其他", "Other"), 14.0, .bold, .start, theme.Palette.textPrimary());
-        ui.rectBorder(.{ .x = col_x, .y = g7_y + 30, .w = col_w, .h = 116 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
-        ui.divider(col_x, g7_y + 88, col_w, 1, theme.Palette.cardDivider());
-        ui.label(.{ .x = col_x + 14, .y = g7_y + 48, .w = 140, .h = 20 }, st.t("保存", "Configuration"), 13.0, .medium, .start, theme.Palette.textPrimary());
-        ui.button(ID_SET_RELOAD, .{ .x = col_x + 346, .y = g7_y + 41, .w = 114, .h = 36 }, st.t("重新读取配置", "Reload Config"), 8.0, false);
-        if (st.settings_dirty) {
-            ui.primaryButton(ID_SET_APPLY, .{ .x = col_x + 468, .y = g7_y + 41, .w = 94, .h = 36 }, st.t("应用设置", "Apply"), 8.0);
-        } else {
-            ui.button(ID_SET_APPLY, .{ .x = col_x + 468, .y = g7_y + 41, .w = 94, .h = 36 }, st.t("应用设置", "Apply"), 8.0, true);
-        }
-        ui.label(.{ .x = col_x + 14, .y = g7_y + 106, .w = 180, .h = 20 }, st.t("版本 " ++ core.version, "Version " ++ core.version), 13.0, .medium, .start, theme.Palette.textPrimary());
-        ui.button(ID_SET_ABOUT, .{ .x = col_x + 468, .y = g7_y + 99, .w = 94, .h = 36 }, st.t("关于流光", "About"), 8.0, false);
+        ui.rectBorder(.{ .x = col_x, .y = g7_y + 30, .w = col_w, .h = 58 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
+        ui.label(.{ .x = col_x + 14, .y = g7_y + 49, .w = 240, .h = 20 }, st.t("版本 " ++ core.version, "Version " ++ core.version), 13.0, .medium, .start, theme.Palette.textPrimary());
+        ui.button(ID_SET_ABOUT, .{ .x = col_x + 468, .y = g7_y + 41, .w = 94, .h = 36 }, st.t("关于流光", "About"), 8.0, false);
     }
     ui.popScroll(spec.base);
     ui.drawScrollbar(.settings, sc, st.scrollbar_drag_slot == .settings);
@@ -1330,6 +1324,22 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
             for (core.locale.Pref.ALL, 0..) |lp, i| labels[i] = lp.label(st.lang);
             count = core.locale.Pref.ALL.len;
             selected = @backingInt(st.lang_pref);
+        },
+        ID_SET_LAYER => {
+            const opts = [_][]const u8{ "bottom", "background" };
+            for (opts, 0..) |o, i| {
+                labels[i] = core.locale.waylandLayerLabel(st.lang, o);
+                if (std.ascii.eqlIgnoreCase(st.config.display_layer, o)) selected = i;
+            }
+            count = opts.len;
+        },
+        ID_SET_VAAPI_NODE => {
+            const n = @min(labels.len, st.vaapiOptionCount());
+            for (0..n) |i| {
+                labels[i] = st.vaapiOptionLabel(i);
+                if (std.ascii.eqlIgnoreCase(st.config.video_vaapi, st.vaapiOptionValue(i))) selected = i;
+            }
+            count = n;
         },
         ID_SET_HW_DECODE => {
             const opts = [_][]const u8{ "auto", "required", "off" };
@@ -1583,8 +1593,10 @@ fn buildAboutModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
 
 fn drawSettingsTextRow(ui: *Ui, st: *AppState, field: state_mod.FocusedField, title: []const u8, val: []const u8, ph: []const u8, id: u32, col_x: f32, ry: f32, col_w: f32) void {
     const focused = st.focused == field;
-    ui.label(.{ .x = col_x + 14, .y = ry + 18, .w = 150, .h = 20 }, title, 13.0, .medium, .start, theme.Palette.textPrimary());
-    const r: zui.Rect = .{ .x = col_x + 170, .y = ry + 11, .w = col_w - 184, .h = 34 };
+    const cx2 = col_x + 356.0;
+    const cw2 = col_w - 370.0;
+    ui.label(.{ .x = col_x + 14, .y = ry + 18, .w = 330, .h = 20 }, title, 13.0, .medium, .start, theme.Palette.textPrimary());
+    const r: zui.Rect = .{ .x = cx2, .y = ry + 11, .w = cw2, .h = 34 };
     if (focused) st.ime_rect = .{ .x = r.x, .y = r.y + ui.offset_y, .w = r.w, .h = r.h };
     ui.rectBorder(r, 7, st.pal.inputFill(), if (focused) st.pal.accent(0.8) else theme.rgba(0xffffff, 0.08), 1.0);
     var disp_buf: [384]u8 = undefined;

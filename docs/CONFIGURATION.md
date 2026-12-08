@@ -1,4 +1,4 @@
-# 配置指南（v0.4.0）
+# 配置指南（v0.4.1）
 
 **流光（Liuguang）** 使用 TOML 格式配置文件。完整带注释模板位于仓库 [config/example.toml](../config/example.toml)（安装后同步在 `/usr/share/doc/liuguang/example.toml`）。
 
@@ -15,7 +15,7 @@
   - 控制 Socket：`/run/liuguang/control.sock`
   - 运行态文件：`/var/lib/liuguang/state.json`
 
-也可通过命令行 `--config PATH`、`--socket PATH`、`--state-file PATH` 显式覆盖。通过 GUI/TUI 修改设置并调用保存后，守护进程会以**保留原注释的原子替换**方式写回配置文件。
+也可通过命令行 `--config PATH`、`--socket PATH`、`--state-file PATH` 显式覆盖。通过 GUI 修改设置时会立即实时生效并自动以**保留原注释的原子替换**方式写回配置文件。
 
 ---
 
@@ -41,6 +41,7 @@ scripts/gen-outputs-config.sh
 | `device` | `string` | `"auto"` | DRM 设备路径（如 `/dev/dri/card0`），仅 DRM 模式生效 |
 | `mode` | `string` | `"preferred"` | `preferred` 或 `宽x高[@刷新率]`（Wayland 下随合成器当前输出模式） |
 | `vsync` | `bool` | `true` | 是否对齐垂直同步展示 |
+| `layer` | `string` | `"bottom"` | Wayland `wlr-layer-shell` 壁纸层级：`bottom` \| `background`（支持运行时热切换） |
 
 ### `[media]` — 解码、色调映射与转码
 

@@ -25,7 +25,7 @@ fn writeFd(fd: i32, data: []const u8) void {
     }
 }
 const help_text_zh =
-    \\liuguangctl 0.4.0 — 流光控制端 CLI
+    \\liuguangctl 0.4.1 — 流光控制端 CLI
     \\
     \\用法:
     \\  liuguangctl [--socket PATH] [--persona auto|user|system] [--media-dir DIR]
@@ -36,11 +36,12 @@ const help_text_zh =
     \\  outputs                              枚举显示输出（name\tconnected\tmode）
     \\  set <PATH> [--output NAME] [--fit cover|contain|stretch|center]
     \\             [--zoom N] [--offset-x N] [--offset-y N] [--rotation 0|90|180|270]
-    \\             [--brightness 0.1..1.5] [--pin|--no-pin]
+    \\             [--brightness 0.1..1.5] [--layer bottom|background] [--pin|--no-pin]
     \\  next [--output NAME]                 切换到下一项
     \\  pin [on|off|toggle] [--output NAME]  锁定/解锁当前项（省略参数则切换）
     \\  pause [--output NAME]                暂停播放
     \\  resume [--output NAME]               恢复播放
+    \\  layer [get|bottom|background]        查看或热切换 Wayland 壁纸层级
     \\  transition <fade|slide|wipe|circle|random|none>
     \\             [--duration 0..10000] [--easing linear|ease-in|ease-out|ease-in-out]
     \\             [--direction left|right|up|down]
@@ -51,7 +52,7 @@ const help_text_zh =
     \\
 ;
 const help_text_en =
-    \\liuguangctl 0.4.0 — Liuguang Control CLI
+    \\liuguangctl 0.4.1 — Liuguang Control CLI
     \\
     \\Usage:
     \\  liuguangctl [--socket PATH] [--persona auto|user|system] [--media-dir DIR]
@@ -62,11 +63,12 @@ const help_text_en =
     \\  outputs                              List display outputs (name\tconnected\tmode)
     \\  set <PATH> [--output NAME] [--fit cover|contain|stretch|center]
     \\             [--zoom N] [--offset-x N] [--offset-y N] [--rotation 0|90|180|270]
-    \\             [--brightness 0.1..1.5] [--pin|--no-pin]
+    \\             [--brightness 0.1..1.5] [--layer bottom|background] [--pin|--no-pin]
     \\  next [--output NAME]                 Switch to the next item
     \\  pin [on|off|toggle] [--output NAME]  Pin/unpin current item (toggles if omitted)
     \\  pause [--output NAME]                Pause playback
     \\  resume [--output NAME]               Resume playback
+    \\  layer [get|bottom|background]        Get or live-switch Wayland layer
     \\  transition <fade|slide|wipe|circle|random|none>
     \\             [--duration 0..10000] [--easing linear|ease-in|ease-out|ease-in-out]
     \\             [--direction left|right|up|down]
@@ -206,6 +208,7 @@ fn run(
     }
     // Validate ALL CLI arguments BEFORE connecting to the daemon (exit code 2 wins over 3).
     var method: proto.Method = .status;
+    var is_layer_cmd = false;
     var params_buf: std.Io.Writer.Allocating = .init(gpa);
     var toggle_pin = false;
     var pin_output: ?[]const u8 = null;
@@ -223,6 +226,19 @@ fn run(
     } else if (std.mem.eql(u8, cmd, "rescan")) {
         method = .rescan_library;
         try params_buf.writer.writeAll("{}");
+    } else if (std.mem.eql(u8, cmd, "layer")) {
+        is_layer_cmd = true;
+        if (rest.len == 0 or (rest.len == 1 and std.mem.eql(u8, rest[0], "get"))) {
+            method = .get_settings;
+            try params_buf.writer.writeAll("{}");
+        } else if (rest.len == 1) {
+            const lv = cfg.matchOneOf(rest[0], &.{ "bottom", "background" }) orelse
+                return usageErr(err, loc.pick(lang, "layer 参数应为 get|bottom|background", "layer argument must be get|bottom|background"));
+            method = .set_settings;
+            try params_buf.writer.print("{{\"wayland_layer\":\"{s}\"}}", .{lv});
+        } else {
+            return usageErr(err, loc.pick(lang, "layer 用法：liuguangctl layer [get|bottom|background]", "usage: liuguangctl layer [get|bottom|background]"));
+        }
     } else if (std.mem.eql(u8, cmd, "next") or std.mem.eql(u8, cmd, "pause") or std.mem.eql(u8, cmd, "resume")) {
         method = if (std.mem.eql(u8, cmd, "next")) .next else if (std.mem.eql(u8, cmd, "pause")) .pause else .resume_play;
         const output = parseOutputOpt(rest) orelse return usageErr(err, loc.pick(lang, "无效选项（仅支持 --output NAME）", "invalid option (only --output NAME is supported)"));
@@ -266,6 +282,7 @@ fn run(
         var oy: ?f64 = null;
         var rot: ?cfg.Rotation = null;
         var bri: ?f64 = null;
+        var layer: ?[]const u8 = null;
         var pin: ?bool = null;
         var j: usize = 0;
         while (j < rest.len) : (j += 1) {
@@ -294,6 +311,9 @@ fn run(
                 const b = parseFinite(sv) orelse return usageErr(err, loc.pick(lang, "--brightness 必须是有限数值", "--brightness must be a finite number"));
                 if (!(b >= cfg.MIN_BRIGHTNESS and b <= cfg.MAX_BRIGHTNESS)) return usageErr(err, loc.pick(lang, "--brightness 必须在 0.1..=1.5 之间", "--brightness must be between 0.1 and 1.5"));
                 bri = b;
+            } else if (takeOpt(rest, &j, "--layer")) |v| {
+                const sv = v orelse return usageErr(err, loc.pick(lang, "--layer 需要 bottom|background", "--layer requires bottom|background"));
+                layer = cfg.matchOneOf(sv, &.{ "bottom", "background" }) orelse return usageErr(err, loc.pick(lang, "无效 --layer（bottom|background）", "invalid --layer (bottom|background)"));
             } else if (std.mem.eql(u8, a, "--pin")) {
                 if (pin != null and pin.? == false) return usageErr(err, loc.pick(lang, "--pin 与 --no-pin 互斥", "--pin and --no-pin are mutually exclusive"));
                 pin = true;
@@ -325,6 +345,7 @@ fn run(
         if (oy) |v| try w.print(",\"offset_y\":{d}", .{v});
         if (rot) |r| try w.print(",\"rotation\":{d}", .{@backingInt(r)});
         if (bri) |b| try w.print(",\"brightness\":{d}", .{b});
+        if (layer) |l| try w.print(",\"layer\":\"{s}\"", .{l});
         if (pin) |p| try w.print(",\"pin\":{}", .{p});
         try w.writeByte('}');
     } else if (std.mem.eql(u8, cmd, "transition")) {
@@ -417,6 +438,9 @@ fn run(
     switch (method) {
         .status => try printStatus(out, res, lang),
         .outputs => try printOutputs(out, res),
+        .get_settings, .set_settings => if (is_layer_cmd and res == .object) {
+            try out.print("{s}\n", .{jsonStr(res.object, "wayland_layer", "bottom")});
+        } else try out.writeAll("ok\n"),
         .next => {}, // Upstream `liuguangctl next` is silent on stdout!
         .set_pinned => if (res == .object) {
             const p = jsonBool(res.object, "pinned");
@@ -543,6 +567,7 @@ fn printStatus(out: *std.Io.Writer, res: std.json.Value, lang: Lang) !void {
         try out.writeAll("active:     true\n");
     }
     try out.print("backend:    {s}\n", .{jsonStr(obj, "display_backend", "wayland")});
+    try out.print("layer:      {s}\n", .{jsonStr(obj, "wayland_layer", "bottom")});
     try out.print("decoder:    {s}\n", .{jsonStr(obj, "decoder", "vaapi")});
     if (obj.get("channels")) |chs| if (chs == .array) {
         var any_reason = false;

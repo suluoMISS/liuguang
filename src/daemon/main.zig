@@ -339,6 +339,8 @@ const Daemon = struct {
         sock_ov: ?[]const u8,
         state_ov: ?[]const u8,
         dev_ov: ?[]const u8,
+        layer_ov: ?[]const u8,
+        ns_ov: ?[]const u8,
         headless: bool,
     ) !*Daemon {
         const self = try gpa.create(Daemon);
@@ -351,6 +353,7 @@ const Daemon = struct {
         if (persona == .user and cfg_ov == null) _ = cfg.Config.ensureUserSetup(gpa, env, cpath) catch false;
         var config = try cfg.Config.loadFile(gpa, cpath);
         if (dev_ov) |d| config.display_device = d;
+        if (layer_ov) |l| config.display_layer = try config.intern(l);
         if (env.get("LIUGUANG_TRANSCODE")) |v| if (v.len > 0) {
             config.transcode = v;
         };
@@ -436,7 +439,7 @@ const Daemon = struct {
             try self.lp.add(self.pol.hypr_fd, linux.EPOLL.IN, TAG_HYPR);
         }
         if (bkind == .wayland) {
-            if (wayland.WaylandHost.init(gpa)) |host| {
+            if (wayland.WaylandHost.initWith(gpa, self.config.display_layer, ns_ov orelse "liuguang")) |host| {
                 host.vsync_enabled = self.config.vsync;
                 self.wl = host;
                 try self.lp.add(host.fd(), linux.EPOLL.IN, TAG_WAYLAND);
@@ -1144,10 +1147,32 @@ const Daemon = struct {
     }
     fn syncVaRuntimeFromConfig(self: *Daemon) void {
         const next_hint = effectiveVaHint(&self.config);
+        vk_video.initVulkanLoaderEnv(next_hint);
         if (std.mem.eql(u8, self.va_hint_buf[0..self.va_hint_len], next_hint)) return;
         self.va_hint_len = pg.copyToBuf(&self.va_hint_buf, next_hint);
         self.va.deinit();
         self.va = vaapi.VaRuntime.init(next_hint);
+    }
+    fn reopenVideoChannelsForSettings(self: *Daemon) void {
+        // Close active decoders before reinitializing VA runtime to prevent dangling hw_dev_ctx references.
+        for (self.channels.items) |*ch| {
+            if (ch.kind != .video) continue;
+            if (self.wl) |w| if (ch.wl_out) |wo| w.clearPersistentBuffers(wo);
+            if (ch.decoder) |*old| old.deinit();
+            ch.decoder = null;
+            if (ch.isPaused()) ch.unloaded_while_paused = true;
+        }
+        self.vk.unload();
+        self.va.unload();
+        self.syncVaRuntimeFromConfig();
+        vaapi.trimMemory();
+        for (self.channels.items) |*ch| {
+            if (ch.kind != .video or ch.isPaused()) continue;
+            var pbuf: [4096]u8 = undefined;
+            const mp = ch.mediaPath() orelse continue;
+            const n = pg.copyToBuf(&pbuf, mp);
+            if (n > 0) self.setChannelMedia(ch, pbuf[0..n], null) catch {};
+        }
     }
     fn setChannelMedia(self: *Daemon, ch: *Channel, raw_path: []const u8, pinned_opt: ?bool) !void {
         var canon_buf: [4096]u8 = undefined;
@@ -1680,10 +1705,26 @@ const Daemon = struct {
         var next = try cfg.Config.loadFile(self.gpa, self.config_path);
         errdefer next.deinit(self.gpa);
         try next.validate();
+        const decode_changed = !std.mem.eql(u8, self.config.hardware_decode, next.hardware_decode) or
+            !std.mem.eql(u8, self.config.preferred_decoder, next.preferred_decoder) or
+            !std.mem.eql(u8, self.config.video_vaapi, next.video_vaapi) or
+            !std.mem.eql(u8, self.config.video_dmabuf_rgb, next.video_dmabuf_rgb) or
+            !std.mem.eql(u8, self.config.hdr_tonemap, next.hdr_tonemap) or
+            self.config.hdr_peak_nits != next.hdr_peak_nits or
+            !std.mem.eql(u8, self.config.transcode_encoder, next.transcode_encoder);
+        if (decode_changed) {
+            for (self.channels.items) |*ch| if (ch.kind == .video) {
+                if (ch.decoder) |*old| old.deinit();
+                ch.decoder = null;
+            };
+        }
         self.config.deinit(self.gpa);
         self.config = next;
-        self.syncVaRuntimeFromConfig();
-        if (self.wl) |host| host.vsync_enabled = self.config.vsync;
+        if (self.wl) |host| {
+            host.vsync_enabled = self.config.vsync;
+            host.setLayer(self.config.display_layer);
+        }
+        if (decode_changed) self.reopenVideoChannelsForSettings() else self.syncVaRuntimeFromConfig();
         for (self.channels.items) |*ch| {
             if (self.config.findOutput(ch.outputName())) |oc| {
                 ch.transform = oc.toTransform();
@@ -2037,6 +2078,11 @@ const Daemon = struct {
                 if (ju.getOptFloat(params, "brightness")) |b| {
                     if (!(b >= cfg.MIN_BRIGHTNESS and b <= cfg.MAX_BRIGHTNESS)) return proto.writeErrorResp(w, id, "INVALID_PARAMS", "brightness out of range");
                     ch.transform.brightness = b;
+                }
+                if (ju.getOptStr(params, "layer")) |ls| {
+                    const nl = cfg.matchOneOf(ls, &.{ "bottom", "background" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid layer");
+                    self.config.display_layer = nl;
+                    if (self.wl) |host| host.setLayer(nl);
                 }
                 const pin_opt = ju.getOptBool(params, "pin") orelse ju.getOptBool(params, "pinned");
                 self.setChannelMedia(ch, path, pin_opt) catch |err| {
@@ -2486,9 +2532,10 @@ const Daemon = struct {
         try jOpt(w, ",\"media\":", if (primary) |p| p.mediaPath() else null);
         try jKv(w, ",\"mode\":", mode_s);
         const uptime_s = (loop.monoNs() -| self.start_ns) / std.time.ns_per_s;
-        try w.print(",\"paused\":{},\"uptime_seconds\":{d},\"display_backend\":\"{s}\",\"playback_source\":\"{s}\"", .{
-            if (primary) |p| p.isPaused() else false, uptime_s,
-            self.backend_kind.name(),                 if (self.staticWallpaper() != null) "static" else if (primary != null and self.activePlaylistFor(primary.?.outputName()) != null) "playlist" else "directory",
+        try w.print(",\"paused\":{},\"uptime_seconds\":{d},\"display_backend\":\"{s}\",\"wayland_layer\":\"{s}\",\"playback_source\":\"{s}\"", .{
+            if (primary) |p| p.isPaused() else false,                                                                                                                      uptime_s,
+            self.backend_kind.name(),                                                                                                                                      self.config.display_layer,
+            if (self.staticWallpaper() != null) "static" else if (primary != null and self.activePlaylistFor(primary.?.outputName()) != null) "playlist" else "directory",
         });
         var paused_fs: usize = 0;
         for (self.channels.items) |*ch| {
@@ -2791,6 +2838,7 @@ const Daemon = struct {
         try jKv(w, ",\"preferred_decoder\":", co.preferred_decoder);
         try jKv(w, ",\"video_dmabuf_rgb\":", co.video_dmabuf_rgb);
         try jKv(w, ",\"video_vaapi\":", co.video_vaapi);
+        try jKv(w, ",\"wayland_layer\":", co.display_layer);
         try jKv(w, ",\"hdr_tonemap\":", co.hdr_tonemap);
         try jKv(w, ",\"transcode_encoder\":", co.transcode_encoder);
         try jKv(w, ",\"transition_effect\":", co.transition_effect);
@@ -2891,12 +2939,28 @@ const Daemon = struct {
             cfg.matchOneOf(s, &.{ "left", "right", "up", "down" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid transition_direction")
         else
             self.config.transition_direction;
+        const next_layer: []const u8 = if (ju.getOptStr(params, "wayland_layer") orelse ju.getOptStr(params, "layer")) |s|
+            cfg.matchOneOf(s, &.{ "bottom", "background" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid wayland_layer")
+        else
+            self.config.display_layer;
+        const next_vaapi: []const u8 = if (ju.getOptStr(params, "video_vaapi")) |s| blk: {
+            const t = std.mem.trim(u8, s, " \t\r\n");
+            if (t.len == 0) break :blk "auto";
+            if (cfg.matchOneOf(t, &.{ "auto", "on", "force", "off", "disabled" })) |m| break :blk m;
+            if (std.mem.startsWith(u8, t, "/dev/dri/")) break :blk try self.config.intern(t);
+            return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid video_vaapi");
+        } else self.config.video_vaapi;
         if (params.get("game_processes")) |v| self.replaceStringListParam(&self.config.game_processes, v) catch return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid game_processes");
         if (params.get("game_ignore_processes")) |v| self.replaceStringListParam(&self.config.game_ignore_processes, v) catch return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid game_ignore_processes");
-        if (ju.getOptStr(params, "video_vaapi")) |s| {
-            const t = std.mem.trim(u8, s, " \t\r\n");
-            self.config.video_vaapi = if (t.len > 0) try self.config.intern(t) else "auto";
-        }
+        const decode_changed = !std.mem.eql(u8, self.config.hardware_decode, next_hw) or
+            !std.mem.eql(u8, self.config.preferred_decoder, next_pref) or
+            !std.mem.eql(u8, self.config.video_vaapi, next_vaapi) or
+            !std.mem.eql(u8, self.config.video_dmabuf_rgb, next_rgb) or
+            !std.mem.eql(u8, self.config.hdr_tonemap, next_tm) or
+            self.config.hdr_peak_nits != next_peak or
+            !std.mem.eql(u8, self.config.transcode_encoder, next_enc);
+        self.config.display_layer = next_layer;
+        self.config.video_vaapi = next_vaapi;
         self.config.slideshow_interval_seconds = next_iv;
         self.config.pause_when_gpu_memory_above = next_above;
         self.config.resume_when_gpu_memory_below = next_below;
@@ -2921,8 +2985,11 @@ const Daemon = struct {
         if (ju.getOptBool(params, "vsync")) |b| self.config.vsync = b;
         if (ju.getOptBool(params, "refresh_matched_pacing")) |b| self.config.refresh_matched_pacing = b;
         if (ju.getOptBool(params, "preload_next")) |b| self.config.preload_next = b;
-        self.syncVaRuntimeFromConfig();
-        if (self.wl) |host| host.vsync_enabled = self.config.vsync;
+        if (self.wl) |host| {
+            host.vsync_enabled = self.config.vsync;
+            host.setLayer(self.config.display_layer);
+        }
+        if (decode_changed) self.reopenVideoChannelsForSettings() else self.syncVaRuntimeFromConfig();
         self.pruneRemovedSources();
         try self.config.saveAtomic(self.gpa, self.config_path);
         self.applyPolicyState();
@@ -3078,6 +3145,8 @@ pub fn main(init: std.process.Init) !u8 {
     var sock_ov: ?[]const u8 = null;
     var state_ov: ?[]const u8 = null;
     var dev_ov: ?[]const u8 = null;
+    var layer_ov: ?[]const u8 = null;
+    var ns_ov: ?[]const u8 = null;
     var lang_arg: ?[]const u8 = null;
     var want_help = false;
     var want_version = false;
@@ -3103,6 +3172,11 @@ pub fn main(init: std.process.Init) !u8 {
             state_ov = v orelse return 2;
         } else if (cfg.takeOpt(argv, &i, "--device")) |v| {
             dev_ov = v orelse return 2;
+        } else if (cfg.takeOpt(argv, &i, "--layer")) |v| {
+            const lv = v orelse return 2;
+            layer_ov = cfg.matchOneOf(lv, &.{ "bottom", "background" }) orelse return 2;
+        } else if (cfg.takeOpt(argv, &i, "--namespace")) |v| {
+            ns_ov = v orelse return 2;
         } else if (cfg.takeOpt(argv, &i, "--backend")) |v| {
             const bv = v orelse return 2;
             if (!isStrIn(bv, &.{ "auto", "wayland", "wl", "drm", "kms", "mock" })) {
@@ -3144,24 +3218,30 @@ pub fn main(init: std.process.Init) !u8 {
     const lang = core.locale.resolve(lang_arg, saved_locale, init.environ_map);
     if (want_help) {
         const msg = core.locale.pick(lang,
-            \\liuguang 0.4.0 — 零拷贝 Wayland / DRM 动态壁纸守护进程
+            \\liuguang 0.4.1 — 零拷贝 Wayland / DRM 动态壁纸守护进程
             \\用法:
             \\  liuguang [--backend auto|wayland|drm|mock] [--persona auto|user|system]
+            \\           [--layer bottom|background] [--namespace NAME]
             \\           [--lang system|zh-Hans|en-US] [--config PATH] [--socket PATH]
             \\           [--state-file PATH] [--device DEV] [--headless]
             \\  liuguang wayland-caps
             \\  liuguang check-config [PATH]
-            \\  liuguang show <IMAGE> [--output NAME] [--fit cover|contain|stretch|center] [--zoom N] [--offset-x N] [--offset-y N]
+            \\  liuguang show <PATH> [--output NAME] [--layer bottom|background] [--namespace NAME]
+            \\                [--fit cover|contain|stretch|center] [--zoom N] [--offset-x N]
+            \\                [--offset-y N] [--rotation 0|90|180|270] [--brightness 0.1..1.5]
             \\
         ,
-            \\liuguang 0.4.0 — Zero-copy Wayland / DRM live wallpaper daemon
+            \\liuguang 0.4.1 — Zero-copy Wayland / DRM live wallpaper daemon
             \\Usage:
             \\  liuguang [--backend auto|wayland|drm|mock] [--persona auto|user|system]
+            \\           [--layer bottom|background] [--namespace NAME]
             \\           [--lang system|zh-Hans|en-US] [--config PATH] [--socket PATH]
             \\           [--state-file PATH] [--device DEV] [--headless]
             \\  liuguang wayland-caps
             \\  liuguang check-config [PATH]
-            \\  liuguang show <IMAGE> [--output NAME] [--fit cover|contain|stretch|center] [--zoom N] [--offset-x N] [--offset-y N]
+            \\  liuguang show <PATH> [--output NAME] [--layer bottom|background] [--namespace NAME]
+            \\                [--fit cover|contain|stretch|center] [--zoom N] [--offset-x N]
+            \\                [--offset-y N] [--rotation 0|90|180|270] [--brightness 0.1..1.5]
             \\
         );
         writeMsg(1, msg);
@@ -3206,12 +3286,12 @@ pub fn main(init: std.process.Init) !u8 {
                 std.fmt.bufPrint(&b, "Config valid: {s} ({d} output section(s), interval {d}s)\n", .{ cp, parsed.outputs.items.len, parsed.slideshow_interval_seconds }) catch "";
             writeMsg(1, ok_msg);
             return 0;
-        } else if (std.mem.eql(u8, sub, "show")) return runShow(gpa, init.environ_map, persona, cfg_ov, backend_arg, dev_ov, pos.items[1..]) else {
+        } else if (std.mem.eql(u8, sub, "show")) return runShow(gpa, init.environ_map, persona, cfg_ov, backend_arg, dev_ov, layer_ov, ns_ov, pos.items[1..]) else {
             writeMsg(2, core.locale.pick(lang, "liuguang: 未知子命令\n", "liuguang: unknown subcommand\n"));
             return 2;
         }
     }
-    const daemon = Daemon.init(gpa, init.environ_map, persona, backend_arg, cfg_ov, sock_ov, state_ov, dev_ov, headless) catch |err| {
+    const daemon = Daemon.init(gpa, init.environ_map, persona, backend_arg, cfg_ov, sock_ov, state_ov, dev_ov, layer_ov, ns_ov, headless) catch |err| {
         var b: [128]u8 = undefined;
         const msg = std.fmt.bufPrint(&b, "liuguang: init failed: {s}\n", .{@errorName(err)}) catch "liuguang: init failed\n";
         _ = linux.write(2, msg.ptr, msg.len);
@@ -3222,7 +3302,53 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, persona: Persona, cfg_ov: ?[]const u8, backend_arg: ?[]const u8, dev_init: ?[]const u8, args: []const []const u8) u8 {
+fn dupShmImage(src: media.ShmImage) ?media.ShmImage {
+    const fd_rc = linux.fcntl(src.fd, linux.F.DUPFD_CLOEXEC, 3);
+    if (linux.errno(fd_rc) != .SUCCESS) return null;
+    var cp = src;
+    cp.fd = @intCast(fd_rc);
+    return cp;
+}
+
+fn presentFrameShow(wl: *wayland.WaylandHost, outs: []*wayland.WlOutput, frame: media.DecodedFrame, dec: *media.VideoDecoder) void {
+    switch (frame) {
+        .vk_slot => |vs| for (outs) |o| {
+            _ = wl.presentExportSlot(o, vs.info);
+        },
+        .dmabuf => |dm| {
+            const first = if (outs.len > 0) outs[0] else null;
+            if (first == null or !wl.presentDmaBuf(first.?, dm.desc, dm.av_frame, dm.visible_w, dm.visible_h)) {
+                var d = dm.desc;
+                d.closeFds();
+                dec.notifyDmabufRejected();
+                media.freeAvFrame(dm.av_frame);
+            }
+        },
+        .shm => |sm| {
+            var base = sm.img;
+            defer base.deinit();
+            for (outs) |o| {
+                const cp = dupShmImage(base) orelse continue;
+                if (!wl.presentShm(o, cp)) {
+                    var tmp = cp;
+                    tmp.deinit();
+                }
+            }
+        },
+    }
+}
+
+fn runShow(
+    gpa: std.mem.Allocator,
+    env: *const std.process.Environ.Map,
+    persona: Persona,
+    cfg_ov: ?[]const u8,
+    backend_arg: ?[]const u8,
+    dev_init: ?[]const u8,
+    layer_init: ?[]const u8,
+    ns_init: ?[]const u8,
+    args: []const []const u8,
+) u8 {
     var cfg_buf: [4096]u8 = undefined;
     var loaded_cfg: ?cfg.Config = blk: {
         const cp = if (cfg_ov) |p| p else persona.configPathBuf(&cfg_buf, env) catch break :blk null;
@@ -3233,10 +3359,14 @@ fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, persona:
     var out_name: ?[]const u8 = null;
     var dev_spec: []const u8 = dev_init orelse (if (loaded_cfg) |*lc| lc.display_device else "auto");
     var mode_spec: []const u8 = if (loaded_cfg) |*lc| lc.display_mode else "preferred";
+    var layer_spec: []const u8 = layer_init orelse (if (loaded_cfg) |*lc| lc.display_layer else "bottom");
+    var ns_spec: ?[]const u8 = ns_init;
     var fit_ov: ?cfg.FitMode = null;
     var zoom_ov: ?f64 = null;
     var ox_ov: ?f64 = null;
     var oy_ov: ?f64 = null;
+    var rot_ov: ?cfg.Rotation = null;
+    var bri_ov: ?f64 = null;
     var j: usize = 0;
     while (j < args.len) : (j += 1) {
         if (cfg.takeOpt(args, &j, "--output")) |v| {
@@ -3245,6 +3375,10 @@ fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, persona:
             dev_spec = v orelse return 2;
         } else if (cfg.takeOpt(args, &j, "--mode")) |v| {
             mode_spec = v orelse return 2;
+        } else if (cfg.takeOpt(args, &j, "--layer")) |v| {
+            layer_spec = cfg.matchOneOf(v orelse return 2, &.{ "bottom", "background" }) orelse return 2;
+        } else if (cfg.takeOpt(args, &j, "--namespace")) |v| {
+            ns_spec = v orelse return 2;
         } else if (cfg.takeOpt(args, &j, "--fit")) |v| {
             fit_ov = cfg.FitMode.parse(v orelse return 2) orelse return 2;
         } else if (cfg.takeOpt(args, &j, "--zoom")) |v| {
@@ -3253,11 +3387,18 @@ fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, persona:
             ox_ov = std.fmt.parseFloat(f64, v orelse return 2) catch return 2;
         } else if (cfg.takeOpt(args, &j, "--offset-y")) |v| {
             oy_ov = std.fmt.parseFloat(f64, v orelse return 2) catch return 2;
+        } else if (cfg.takeOpt(args, &j, "--rotation")) |v| {
+            rot_ov = cfg.Rotation.parse(v orelse return 2) orelse return 2;
+        } else if (cfg.takeOpt(args, &j, "--brightness")) |v| {
+            const bv = std.fmt.parseFloat(f64, v orelse return 2) catch return 2;
+            if (!(bv >= cfg.MIN_BRIGHTNESS and bv <= cfg.MAX_BRIGHTNESS)) return 2;
+            bri_ov = bv;
         } else if (path == null) {
             path = args[j];
         } else return 2;
     }
-    const img_path = path orelse return 2;
+    const media_path = path orelse return 2;
+    const kind = pg.classifyPath(media_path) orelse .image;
     var tr: wayland.OutputTransform = .{};
     if (loaded_cfg) |*lc| {
         if (out_name) |on| {
@@ -3270,6 +3411,8 @@ fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, persona:
     if (zoom_ov) |v| tr.zoom = v;
     if (ox_ov) |v| tr.offset_x = v;
     if (oy_ov) |v| tr.offset_y = v;
+    if (rot_ov) |v| tr.rotation = v;
+    if (bri_ov) |v| tr.brightness = v;
     const backend_conf = if (loaded_cfg) |*lc| lc.display_backend else "auto";
     const bkind = BackendKind.resolve(backend_arg, backend_conf, env, false);
     if (bkind == .drm) {
@@ -3277,7 +3420,7 @@ fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, persona:
         defer dh.deinit();
         const out = dh.findOutput(out_name) orelse return 1;
         out.transform = tr;
-        var img = media.decodeImageToShm(gpa, img_path, 3840, 2160) catch return 1;
+        var img = media.decodeImageToShm(gpa, media_path, 3840, 2160) catch return 1;
         defer img.deinit();
         Daemon.presentShmToDrm(dh, out, img) catch return 1;
         var lp = loop.Loop.init() catch return 1;
@@ -3288,24 +3431,81 @@ fn runShow(gpa: std.mem.Allocator, env: *const std.process.Environ.Map, persona:
         var evs: [4]linux.epoll_event = undefined;
         while (true) for (lp.wait(&evs, -1)) |ev| if (ev.data.u64 == 1) return 0;
     }
-    const wl = wayland.WaylandHost.init(gpa) catch return 1;
+    const ns_final = ns_spec orelse (if (std.ascii.eqlIgnoreCase(layer_spec, "background")) "liuguang-bg" else "liuguang-show");
+    const wl = wayland.WaylandHost.initWith(gpa, layer_spec, ns_final) catch return 1;
     defer wl.deinit();
-    const out = wl.findOutput(out_name) orelse return 1;
-    out.transform = tr;
-    const img = media.decodeImageToShm(gpa, img_path, 3840, 2160) catch return 1;
-    if (!wl.presentShm(out, img)) return 1;
+    var targets: [16]*wayland.WlOutput = undefined;
+    var n_targets: usize = 0;
+    if (out_name) |on| {
+        targets[0] = wl.findOutput(on) orelse return 1;
+        n_targets = 1;
+    } else {
+        for (wl.outputs.items) |o| {
+            if (n_targets < targets.len) {
+                targets[n_targets] = o;
+                n_targets += 1;
+            }
+        }
+    }
+    if (n_targets == 0) return 1;
+    for (targets[0..n_targets]) |o| o.transform = tr;
     var lp = loop.Loop.init() catch return 1;
     defer lp.deinit();
     const sfd = loop.signalCreate() catch return 1;
     defer _ = linux.close(sfd);
     lp.add(sfd, linux.EPOLL.IN, 1) catch {};
     lp.add(wl.fd(), linux.EPOLL.IN, 2) catch {};
-    var evs: [4]linux.epoll_event = undefined;
+    const va_hint = if (loaded_cfg) |*lc| effectiveVaHint(lc) else "auto";
+    var vk = vk_video.VkVideoContext.init(va_hint);
+    defer vk.deinit();
+    var va = vaapi.VaRuntime.init(va_hint);
+    defer va.deinit();
+    var vdec: ?media.VideoDecoder = null;
+    defer if (vdec) |*d| d.deinit();
+    const frame_tfd = loop.timerCreate() catch -1;
+    defer if (frame_tfd >= 0) {
+        _ = linux.close(frame_tfd);
+    };
+    if (kind == .image) {
+        var img = media.decodeImageToShm(gpa, media_path, 3840, 2160) catch return 1;
+        defer img.deinit();
+        for (targets[0..n_targets]) |o| {
+            const cp = dupShmImage(img) orelse continue;
+            if (!wl.presentShm(o, cp)) {
+                var tmp = cp;
+                tmp.deinit();
+            }
+        }
+    } else {
+        const pref = if (loaded_cfg) |*lc| lc.preferred_decoder else "auto";
+        const rgb_p = if (loaded_cfg) |*lc| vaapi.RgbPolicy.parse(lc.video_dmabuf_rgb) else .auto;
+        const fps_lim: u32 = if (loaded_cfg) |*lc| lc.video_fps_limit else 0;
+        const allow_vk = !media.isVulkanEnvDisabled(env.get("LIUGUANG_VIDEO_VULKAN")) and !std.ascii.eqlIgnoreCase(pref, "software");
+        var dec = media.VideoDecoder.open(gpa, media_path, &vk, &va, fps_lim, true, rgb_p, Daemon.compositorNeedsRgb(env), allow_vk, true, pref, wl.dmabufHints()) catch return 1;
+        dec.setLoopOnEof(true);
+        vdec = dec;
+        if (frame_tfd >= 0) {
+            lp.add(frame_tfd, linux.EPOLL.IN, 3) catch {};
+            loop.timerArmOnceNs(frame_tfd, 1_000_000);
+        }
+    }
+    var evs: [8]linux.epoll_event = undefined;
     while (true) {
         wl.flush();
         for (lp.wait(&evs, -1)) |ev| {
             if (ev.data.u64 == 1) return 0;
             if (ev.data.u64 == 2 and !wl.dispatchPending()) return 0;
+            if (ev.data.u64 == 3) {
+                _ = loop.timerDrain(frame_tfd);
+                if (vdec) |*dec| {
+                    var busy: u8 = 0;
+                    for (targets[0..n_targets]) |o| busy |= o.busyMask();
+                    if (dec.nextFrame(busy)) |frame| {
+                        presentFrameShow(wl, targets[0..n_targets], frame, dec);
+                        loop.timerArmOnceNs(frame_tfd, dec.frameIntervalNs());
+                    } else |_| loop.timerArmOnceNs(frame_tfd, 33 * std.time.ns_per_ms);
+                }
+            }
         }
     }
 }

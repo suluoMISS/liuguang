@@ -12,7 +12,7 @@
 # 自己不做壁纸合成 —— 所以守护进程重启后它会自动重连。
 
 pkgname=liuguang-gui
-pkgver=0.4.0
+pkgver=0.4.1
 pkgrel=1
 pkgdesc='Liuguang 的 ZUI / Vulkan 1.3 图形控制面板（挑选媒体、适配/缩放/偏移、目标输出、播放列表）'
 arch=('x86_64' 'aarch64')

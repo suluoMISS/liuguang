@@ -168,7 +168,7 @@ pub const ToastKind = enum {
         };
     }
 };
-pub const FocusedField = enum { none, search, src_path, pl_name, vaapi_node, game_procs, game_ignore };
+pub const FocusedField = enum { none, search, src_path, pl_name, game_procs, game_ignore };
 pub const AppState = struct {
     gpa: std.mem.Allocator,
     socket_path: []const u8,
@@ -205,12 +205,15 @@ pub const AppState = struct {
     src_kind_idx: u8 = 0, // 0=image, 1=video, 2=all
     pl_name_buf: [128]u8 = @splat(0),
     pl_name_len: usize = 0,
-    vaapi_buf: [128]u8 = @splat(0),
-    vaapi_len: usize = 0,
     games_buf: [256]u8 = @splat(0),
     games_len: usize = 0,
     ignore_buf: [256]u8 = @splat(0),
     ignore_len: usize = 0,
+    drm_nodes: [8][32]u8 = @splat(@splat(0)),
+    drm_node_lens: [8]usize = @splat(0),
+    drm_node_labels: [8][48]u8 = @splat(@splat(0)),
+    drm_node_label_lens: [8]usize = @splat(0),
+    drm_node_cnt: usize = 0,
     preedit_buf: [128]u8 = @splat(0),
     preedit_len: usize = 0,
     ime_rect: ?zui.Rect = null,
@@ -259,7 +262,6 @@ pub const AppState = struct {
     dd_y: f32 = 0,
     dd_w: f32 = 0,
     dd_h: f32 = 0,
-    settings_dirty: bool = false,
     daemon_online: bool = false,
     svc_enabled: bool = false,
     autostart_enabled: bool = false,
@@ -330,7 +332,48 @@ pub const AppState = struct {
             st.rotation = o.rotation;
             st.brightness = o.brightness;
         }
+        st.probeDrmNodes();
+        st.syncTextBuffersFromConfig();
         return st;
+    }
+    fn probeDrmNodes(self: *AppState) void {
+        self.drm_node_cnt = 0;
+        var vbuf: [32]u8 = undefined;
+        var sbuf: [64]u8 = undefined;
+        var n: u32 = 128;
+        while (n < 136 and self.drm_node_cnt < self.drm_nodes.len) : (n += 1) {
+            const p = std.fmt.bufPrintSentinel(&self.drm_nodes[self.drm_node_cnt], "/dev/dri/renderD{d}", .{n}, 0) catch continue;
+            if (std.os.linux.errno(std.os.linux.access(p.ptr, 0)) != .SUCCESS) continue;
+            const sp = std.fmt.bufPrint(&sbuf, "/sys/class/drm/renderD{d}/device/vendor", .{n}) catch "";
+            const vtxt = if (sp.len > 0) (core.pathguard.readFileBuf(&vbuf, sp) catch "") else "";
+            const vt = std.mem.trim(u8, vtxt, " \t\r\n");
+            const tag: []const u8 = if (std.ascii.eqlIgnoreCase(vt, "0x8086")) " (Intel)" else if (std.ascii.eqlIgnoreCase(vt, "0x10de")) " (NVIDIA)" else if (std.ascii.eqlIgnoreCase(vt, "0x1002")) " (AMD)" else "";
+            const lbl = std.fmt.bufPrint(&self.drm_node_labels[self.drm_node_cnt], "renderD{d}{s}", .{ n, tag }) catch p["/dev/dri/".len..];
+            self.drm_node_lens[self.drm_node_cnt] = p.len;
+            self.drm_node_label_lens[self.drm_node_cnt] = lbl.len;
+            self.drm_node_cnt += 1;
+        }
+    }
+    pub fn vaapiOptionCount(self: *const AppState) usize {
+        return 2 + self.drm_node_cnt;
+    }
+    pub fn vaapiOptionValue(self: *const AppState, idx: usize) []const u8 {
+        if (idx == 0) return "auto";
+        if (idx == 1) return "off";
+        const di = idx - 2;
+        return if (di < self.drm_node_cnt) self.drm_nodes[di][0..self.drm_node_lens[di]] else "auto";
+    }
+    pub fn vaapiOptionLabel(self: *const AppState, idx: usize) []const u8 {
+        if (idx < 2) return core.locale.vaapiNodeLabel(self.lang, self.vaapiOptionValue(idx));
+        const di = idx - 2;
+        return if (di < self.drm_node_cnt) self.drm_node_labels[di][0..self.drm_node_label_lens[di]] else self.t("自动（默认）", "Auto");
+    }
+    pub fn vaapiCurrentLabel(self: *const AppState) []const u8 {
+        const cur = self.config.video_vaapi;
+        for (0..self.vaapiOptionCount()) |i| {
+            if (std.ascii.eqlIgnoreCase(cur, self.vaapiOptionValue(i))) return self.vaapiOptionLabel(i);
+        }
+        return core.locale.vaapiNodeLabel(self.lang, cur);
     }
     pub inline fn t(self: *const AppState, zh: []const u8, en: []const u8) []const u8 {
         return core.locale.pick(self.lang, zh, en);
@@ -523,9 +566,8 @@ pub const AppState = struct {
         }
     }
     pub fn syncTextBuffersFromConfig(self: *AppState) void {
-        self.vaapi_len = copyBuf(&self.vaapi_buf, self.config.video_vaapi);
-        self.games_len = joinBuf(&self.games_buf, self.config.game_processes.items);
-        self.ignore_len = joinBuf(&self.ignore_buf, self.config.game_ignore_processes.items);
+        if (self.focused != .game_procs) self.games_len = joinBuf(&self.games_buf, self.config.game_processes.items);
+        if (self.focused != .game_ignore) self.ignore_len = joinBuf(&self.ignore_buf, self.config.game_ignore_processes.items);
     }
     pub fn setPreedit(self: *AppState, txt: []const u8) void {
         self.preedit_len = core.pathguard.copyToBuf(&self.preedit_buf, txt);
@@ -632,6 +674,9 @@ pub fn applySettingsObj(gpa: std.mem.Allocator, conf: *cfg.Config, obj: std.json
     };
     if (ju.getOptStr(obj, "video_dmabuf_rgb")) |s| if (cfg.matchOneOf(s, &.{ "auto", "always", "never" })) |m| {
         conf.video_dmabuf_rgb = m;
+    };
+    if (ju.getOptStr(obj, "wayland_layer") orelse ju.getOptStr(obj, "layer")) |s| if (cfg.matchOneOf(s, &.{ "bottom", "background" })) |m| {
+        conf.display_layer = m;
     };
     if (ju.getOptStr(obj, "video_vaapi")) |s| {
         const t = std.mem.trim(u8, s, " \t\r\n");

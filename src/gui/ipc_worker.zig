@@ -180,10 +180,10 @@ pub const IpcWorker = struct {
         self.mu.lockUncancelable(self.io);
         defer self.mu.unlock(self.io);
         if (req.urgent) {
-            if (req.kind == .set_transform) {
+            if (req.kind == .set_transform or req.kind == .apply_settings) {
                 var i: usize = 0;
                 while (i < self.urgent_q.items.len) {
-                    if (self.urgent_q.items[i].kind == .set_transform) {
+                    if (self.urgent_q.items[i].kind == req.kind) {
                         self.freeReq(self.urgent_q.orderedRemove(i));
                     } else i += 1;
                 }
@@ -614,7 +614,6 @@ pub const IpcWorker = struct {
                 if (self.callRpc(.set_settings, sjson)) |resp| {
                     if (std.mem.indexOf(u8, resp, "\"ok\":true") != null) {
                         self.pushReply(.{ .settings_json = resp });
-                        self.pushToast(.settings_saved);
                         return;
                     }
                     const is_unimpl = std.mem.indexOf(u8, resp, "UNSUPPORTED_METHOD") != null;
@@ -629,7 +628,6 @@ pub const IpcWorker = struct {
                 self.saveSettingsOffline(sjson);
                 if (req.arg2) |mjson| _ = self.reqChecked(.set_media_options, mjson);
                 _ = self.reqChecked(.reload, "{}");
-                self.pushToast(.settings_saved);
             },
             .thumb => {
                 const id = req.arg1 orelse return;

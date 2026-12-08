@@ -1,4 +1,4 @@
-# 终端交互控制台指南（`liuguangctl tui`，v0.4.0）
+# 终端交互控制台指南（`liuguangctl tui`，v0.4.1）
 
 **`liuguangctl tui`** 是使用 **纯 Zig 原生 ANSI/SGR 终端渲染** 的 5 页全键盘+鼠标交互控制台（自 v0.4.0 起彻底移除旧版 Rust/Ratatui 依赖，复用 `liuguangctl` 同一枚 359 KB 静态二进制），非常适合 SSH 远程管理桌面或无桌面（DRM/KMS）展示主机。
 

@@ -10,7 +10,7 @@
     let
       systems = [ "x86_64-linux" "aarch64-linux" ];
       forAllSystems = f: nixpkgs.lib.genAttrs systems (system: f nixpkgs.legacyPackages.${system});
-      version = "0.4.0";
+      version = "0.4.1";
     in
     {
       overlays.default = final: _prev: {

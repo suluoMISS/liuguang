@@ -4,7 +4,7 @@
 #   Zig ReleaseFast 构建已剥离调试符号，避免 rpmbuild 产出空的 debuginfo 子包。
 
 Name:           liuguang
-Version:        0.4.0
+Version:        0.4.1
 Release:        1%{?dist}
 Summary:        Dynamic wallpaper engine: Wayland layer (desktop) and DRM/KMS (headless)
 
@@ -155,6 +155,11 @@ install -d %{buildroot}/srv/wallpapers/videos
 %{_bindir}/liuguangctl
 
 %changelog
+* Tue Dec 08 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.4.1-1
+- GUI settings now apply live and auto-save atomically without a manual Save button; replace VA-API node input with an aligned DRM render node dropdown and add Wayland layer selector
+- Support live Wayland layer switching (`bottom` / `background`) via `[display].layer`, `liuguangctl layer`, `liuguangctl set --layer`, and daemon `--layer`/`--namespace`
+- Fix explicit VA-API decoder/node selection and hot-reopen active video channels on decode/HDR/VA-API changes
+- Upgrade standalone `liuguang show` to support videos, `--layer`, `--namespace`, `--rotation`, `--brightness`, and concurrent multi-instance CLI execution alongside the daemon
 * Mon Dec 07 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.4.0-1
 - Complete Zig 0.17.1 zero-copy rewrite for liuguang daemon, liuguangctl CLI/TUI, and ZUI/Vulkan 1.3 GUI
 - Vendor deps/zui and Wayland/wlr protocol XMLs in-tree for self-contained offline builds

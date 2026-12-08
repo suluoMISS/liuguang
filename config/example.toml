@@ -24,6 +24,7 @@ backend = "auto"                # auto | wayland | drm：auto = 有 WAYLAND_DISP
 device = "auto"                 # 自动检测，不写死 card0/cardN（仅 backend="drm" 时有意义）
 mode = "preferred"              # preferred 或 宽x高[@刷新率Hz]，如 1920x1080@60（wayland 下只接受合成器当前模式）
 vsync = true                    # 生效：true=对齐垂直同步展示；false 允许不等待直接呈递
+layer = "bottom"                # bottom | background：Wayland 壁纸层级（支持运行时热切换）
 
 [media]
 hardware_decode = "auto"        # auto | required | disabled（生效：映射解码策略）

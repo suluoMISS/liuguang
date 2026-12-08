@@ -249,7 +249,7 @@ const SubClient = struct {
     }
 };
 const help_text_zh =
-    \\liuguang-gui 0.4.0 — 流光控制面板 (ZUI / Vulkan 1.3)
+    \\liuguang-gui 0.4.1 — 流光控制面板 (ZUI / Vulkan 1.3)
     \\
     \\用法:
     \\  liuguang-gui [--persona auto|user|system] [--lang system|zh-Hans|en-US]
@@ -261,7 +261,7 @@ const help_text_zh =
     \\
 ;
 const help_text_en =
-    \\liuguang-gui 0.4.0 — Liuguang Control Panel (ZUI / Vulkan 1.3)
+    \\liuguang-gui 0.4.1 — Liuguang Control Panel (ZUI / Vulkan 1.3)
     \\
     \\Usage:
     \\  liuguang-gui [--persona auto|user|system] [--lang system|zh-Hans|en-US]
@@ -818,6 +818,7 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                     st.search_len = 0;
                     st.rebuildFiltered();
                 }
+                flushSettingsFocus(st, worker);
                 st.clearFocus();
                 return;
             }
@@ -836,6 +837,7 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 } else if (k.ctrl and (k.sym == 'u' or k.sym == 'U')) {
                     clearFocusedText(st);
                 } else if (k.sym == 0xff0d) {
+                    flushSettingsFocus(st, worker);
                     st.clearFocus();
                 } else if (k.text.len > 0 and k.text[0] >= 0x20) appendFocusedText(st, k.text);
                 return;
@@ -897,8 +899,9 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
             }
             st.open_dropdown = 0;
             if (p.id != pages.ID_LIB_SEARCH and p.id != pages.ID_SET_SRC_PATH and p.id != pages.ID_PL_NAME_INPUT and
-                p.id != pages.ID_SET_VAAPI_INPUT and p.id != pages.ID_SET_GAMES_INPUT and p.id != pages.ID_SET_IGNORE_INPUT)
+                p.id != pages.ID_SET_GAMES_INPUT and p.id != pages.ID_SET_IGNORE_INPUT)
             {
+                flushSettingsFocus(st, worker);
                 st.clearFocus();
             }
             if (p.id != pages.ID_HDR_FPS) st.show_telemetry = false;
@@ -1227,38 +1230,44 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 },
                 pages.ID_SET_IV_DEC => {
                     st.config.slideshow_interval_seconds = if (st.config.slideshow_interval_seconds > 30) st.config.slideshow_interval_seconds - 30 else 1;
-                    st.settings_dirty = true;
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_IV_INC => {
                     st.config.slideshow_interval_seconds = @min(86400, st.config.slideshow_interval_seconds + 30);
-                    st.settings_dirty = true;
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_GAMES_INPUT => st.focused = .game_procs,
                 pages.ID_SET_IGNORE_INPUT => st.focused = .game_ignore,
-                pages.ID_SET_VAAPI_INPUT => st.focused = .vaapi_node,
                 pages.ID_SET_VRAM_ABOVE_DEC => {
                     if (st.config.pause_when_gpu_memory_above >= 5) st.config.pause_when_gpu_memory_above -= 5;
-                    st.settings_dirty = true;
+                    if (st.config.pause_when_gpu_memory_above > 0 and st.config.pause_when_gpu_memory_above <= st.config.resume_when_gpu_memory_below) {
+                        st.config.resume_when_gpu_memory_below = st.config.pause_when_gpu_memory_above -| 5;
+                    }
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_VRAM_ABOVE_INC => {
                     st.config.pause_when_gpu_memory_above = @min(100, st.config.pause_when_gpu_memory_above + 5);
-                    st.settings_dirty = true;
+                    if (st.config.pause_when_gpu_memory_above <= st.config.resume_when_gpu_memory_below) {
+                        st.config.resume_when_gpu_memory_below = st.config.pause_when_gpu_memory_above -| 5;
+                    }
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_VRAM_BELOW_DEC => {
                     if (st.config.resume_when_gpu_memory_below >= 5) st.config.resume_when_gpu_memory_below -= 5;
-                    st.settings_dirty = true;
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_VRAM_BELOW_INC => {
-                    st.config.resume_when_gpu_memory_below = @min(95, st.config.resume_when_gpu_memory_below + 5);
-                    st.settings_dirty = true;
+                    const max_b: u32 = if (st.config.pause_when_gpu_memory_above > 0) st.config.pause_when_gpu_memory_above -| 5 else 95;
+                    st.config.resume_when_gpu_memory_below = @min(max_b, st.config.resume_when_gpu_memory_below + 5);
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_PEAK_DEC => {
                     st.config.hdr_peak_nits = @max(100, st.config.hdr_peak_nits -| 100);
-                    st.settings_dirty = true;
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_PEAK_INC => {
                     st.config.hdr_peak_nits = @min(10000, st.config.hdr_peak_nits + 100);
-                    st.settings_dirty = true;
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_AUTOSTART => {
                     st.autostart_enabled = !st.autostart_enabled;
@@ -1273,45 +1282,27 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 },
                 pages.ID_SET_FULLSCREEN => {
                     st.config.pause_on_fullscreen = !st.config.pause_on_fullscreen;
-                    st.settings_dirty = true;
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_MAXIMIZED => {
                     st.config.pause_on_maximized = !st.config.pause_on_maximized;
-                    st.settings_dirty = true;
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_DPMS => {
                     st.config.pause_when_display_off = !st.config.pause_when_display_off;
-                    st.settings_dirty = true;
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_GAMES => {
                     st.config.detect_games = !st.config.detect_games;
-                    st.settings_dirty = true;
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_BATTERY => {
                     st.config.pause_on_battery = !st.config.pause_on_battery;
-                    st.settings_dirty = true;
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_CPU => {
                     st.config.reduce_load_on_cpu_pressure = !st.config.reduce_load_on_cpu_pressure;
-                    st.settings_dirty = true;
-                },
-                pages.ID_SET_APPLY => {
-                    if (st.config.pause_when_gpu_memory_above > 0 and st.config.pause_when_gpu_memory_above <= st.config.resume_when_gpu_memory_below) {
-                        setToast(st, .vram_invalid);
-                        return;
-                    }
-                    applyTextBuffersToConfig(st);
-                    st.settings_dirty = false;
-                    enqueueApplySettings(st, worker);
-                },
-                pages.ID_SET_RELOAD => {
-                    if (core.config.Config.loadFile(st.gpa, st.config_path)) |nc| {
-                        st.config.deinit(st.gpa);
-                        st.config = nc;
-                        st.syncTextBuffersFromConfig();
-                        st.settings_dirty = false;
-                    } else |_| {}
-                    worker.enqueue(.{ .kind = .reload, .urgent = true });
+                    commitSettingsLive(st, worker);
                 },
                 pages.ID_SET_ABOUT, pages.ID_ABOUT_DIALOG => st.show_about_modal = true,
                 pages.ID_ABOUT_SHORTCUTS => st.show_shortcuts = true,
@@ -1340,6 +1331,8 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
 fn isDropdownId(id: u32) bool {
     return switch (id) {
         pages.ID_SET_LOCALE,
+        pages.ID_SET_LAYER,
+        pages.ID_SET_VAAPI_NODE,
         pages.ID_SET_HW_DECODE,
         pages.ID_SET_PREF_DECODER,
         pages.ID_SET_DMABUF_RGB,
@@ -1377,39 +1370,51 @@ fn applyDropdownChoice(
                 .@"en-US" => .locale_en,
             });
         },
+        pages.ID_SET_LAYER => {
+            const opts = [_][]const u8{ "bottom", "background" };
+            if (idx < opts.len) {
+                st.config.display_layer = opts[idx];
+                commitSettingsLive(st, worker);
+            }
+        },
+        pages.ID_SET_VAAPI_NODE => if (idx < st.vaapiOptionCount()) {
+            const v = st.vaapiOptionValue(idx);
+            if (st.config.intern(v)) |iv| st.config.video_vaapi = iv else |_| {}
+            commitSettingsLive(st, worker);
+        },
         pages.ID_SET_HW_DECODE => {
             const opts = [_][]const u8{ "auto", "required", "off" };
             if (idx < opts.len) {
                 st.config.hardware_decode = opts[idx];
-                st.settings_dirty = true;
+                commitSettingsLive(st, worker);
             }
         },
         pages.ID_SET_PREF_DECODER => {
             const opts = [_][]const u8{ "auto", "vulkan", "vaapi", "software" };
             if (idx < opts.len) {
                 st.config.preferred_decoder = opts[idx];
-                st.settings_dirty = true;
+                commitSettingsLive(st, worker);
             }
         },
         pages.ID_SET_DMABUF_RGB => {
             const opts = [_][]const u8{ "auto", "always", "never" };
             if (idx < opts.len) {
                 st.config.video_dmabuf_rgb = opts[idx];
-                st.settings_dirty = true;
+                commitSettingsLive(st, worker);
             }
         },
         pages.ID_SET_TONEMAP => {
             const opts = [_][]const u8{ "auto", "hable", "mobius", "reinhard", "none" };
             if (idx < opts.len) {
                 st.config.hdr_tonemap = opts[idx];
-                st.settings_dirty = true;
+                commitSettingsLive(st, worker);
             }
         },
         pages.ID_SET_ENCODER => {
             const opts = [_][]const u8{ "auto", "gpu", "cpu" };
             if (idx < opts.len) {
                 st.config.transcode_encoder = opts[idx];
-                st.settings_dirty = true;
+                commitSettingsLive(st, worker);
             }
         },
         pages.ID_SET_SRC_KIND => if (idx < 3) {
@@ -1495,7 +1500,6 @@ fn focusedBuf(st: *state_mod.AppState) ?struct { buf: []u8, len: *usize } {
         .search => .{ .buf = &st.search_buf, .len = &st.search_len },
         .src_path => .{ .buf = &st.src_path_buf, .len = &st.src_path_len },
         .pl_name => .{ .buf = &st.pl_name_buf, .len = &st.pl_name_len },
-        .vaapi_node => .{ .buf = &st.vaapi_buf, .len = &st.vaapi_len },
         .game_procs => .{ .buf = &st.games_buf, .len = &st.games_len },
         .game_ignore => .{ .buf = &st.ignore_buf, .len = &st.ignore_len },
         .none => null,
@@ -1509,8 +1513,6 @@ fn appendFocusedText(st: *state_mod.AppState, txt: []const u8) void {
     fb.len.* += if (std.fmt.bufPrint(fb.buf[fb.len.*..][0..n], "{s}", .{txt[0..n]})) |s| s.len else |_| 0;
     if (st.focused == .search) st.rebuildFiltered() else if (st.focused == .pl_name) {
         st.playlist_dirty = true;
-    } else if (st.focused != .src_path) {
-        st.settings_dirty = true;
     }
 }
 fn popFocusedText(st: *state_mod.AppState) void {
@@ -1518,8 +1520,6 @@ fn popFocusedText(st: *state_mod.AppState) void {
     state_mod.popUtf8(fb.buf, fb.len);
     if (st.focused == .search) st.rebuildFiltered() else if (st.focused == .pl_name) {
         st.playlist_dirty = true;
-    } else if (st.focused != .src_path) {
-        st.settings_dirty = true;
     }
 }
 fn clearFocusedText(st: *state_mod.AppState) void {
@@ -1527,20 +1527,15 @@ fn clearFocusedText(st: *state_mod.AppState) void {
     fb.len.* = 0;
     if (st.focused == .search) st.rebuildFiltered() else if (st.focused == .pl_name) {
         st.playlist_dirty = true;
-    } else if (st.focused != .src_path) {
-        st.settings_dirty = true;
     }
 }
-fn applyTextBuffersToConfig(st: *state_mod.AppState) void {
-    const vt = std.mem.trim(u8, st.vaapi_buf[0..st.vaapi_len], " \t\r\n");
-    if (vt.len == 0) {
-        st.config.video_vaapi = "auto";
-        st.vaapi_len = core.pathguard.copyToBuf(&st.vaapi_buf, "auto");
-    } else if (st.config.intern(vt)) |v| {
-        st.config.video_vaapi = v;
-    } else |_| {}
+fn flushSettingsFocus(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker) void {
+    if (st.focused == .game_procs or st.focused == .game_ignore) commitSettingsLive(st, worker);
+}
+fn commitSettingsLive(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker) void {
     splitCsvInto(st.gpa, &st.config, &st.config.game_processes, st.games_buf[0..st.games_len]);
     splitCsvInto(st.gpa, &st.config, &st.config.game_ignore_processes, st.ignore_buf[0..st.ignore_len]);
+    enqueueApplySettings(st, worker);
 }
 fn splitCsvInto(gpa: std.mem.Allocator, conf: *core.config.Config, list: *std.ArrayList([]const u8), raw: []const u8) void {
     list.clearRetainingCapacity();
@@ -1570,6 +1565,8 @@ fn enqueueApplySettings(st: *const state_mod.AppState, worker: *ipc_worker.IpcWo
         core.config.writeJsonStr(w, co.video_dmabuf_rgb) catch break :blk false;
         w.writeAll(",\"video_vaapi\":") catch break :blk false;
         core.config.writeJsonStr(w, co.video_vaapi) catch break :blk false;
+        w.writeAll(",\"wayland_layer\":") catch break :blk false;
+        core.config.writeJsonStr(w, co.display_layer) catch break :blk false;
         w.writeAll(",\"hdr_tonemap\":") catch break :blk false;
         core.config.writeJsonStr(w, co.hdr_tonemap) catch break :blk false;
         w.writeAll(",\"transcode_encoder\":") catch break :blk false;
@@ -2000,7 +1997,6 @@ fn applyReply(gpa: std.mem.Allocator, st: *state_mod.AppState, win: *window_mod.
         },
         .settings_json => |raw| {
             defer gpa.free(raw);
-            if (st.settings_dirty) return;
             var arena = std.heap.ArenaAllocator.init(gpa);
             defer arena.deinit();
             const so = parseResObjArena(arena.allocator(), raw) orelse return;

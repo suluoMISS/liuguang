@@ -1,4 +1,4 @@
-# 命令行使用手册（v0.4.0）
+# 命令行使用手册（v0.4.1）
 
 **流光（Liuguang）** 安装后包含三个纯 Zig 静态构建的核心可执行文件：
 1. `liuguang` — 后台动态壁纸守护进程与配置检查工具
@@ -12,12 +12,14 @@
 ```text
 用法:
   liuguang [--backend auto|wayland|drm|mock] [--persona auto|user|system]
+           [--layer bottom|background] [--namespace NAME]
            [--lang system|zh-Hans|en-US] [--config PATH] [--socket PATH]
            [--state-file PATH] [--device DEV] [--headless]
   liuguang wayland-caps
   liuguang check-config [PATH]
-  liuguang show <IMAGE> [--output NAME] [--fit cover|contain|stretch|center]
-                [--zoom N] [--offset-x N] [--offset-y N]
+  liuguang show <PATH> [--output NAME] [--layer bottom|background] [--namespace NAME]
+                [--fit cover|contain|stretch|center] [--zoom N] [--offset-x N]
+                [--offset-y N] [--rotation 0|90|180|270] [--brightness 0.1..1.5]
 ```
 
 ### 常用运维命令
@@ -29,8 +31,8 @@ liuguang wayland-caps
 # 校验证书与配置文件语法及路径越界守卫
 liuguang check-config ~/.config/liuguang/config.toml
 
-# 一次性直出静态图片到屏幕并常驻（不启用完整轮换库时可用）
-liuguang show ~/Pictures/wallpapers/hero.png --output DP-1 --fit cover
+# 独立 CLI 直出图片或视频到指定输出（不依赖/不冲突后台守护进程，可多实例并存）
+liuguang show ~/Pictures/wallpapers/hero.png --output DP-1 --layer background --namespace hero-bg --fit cover
 
 # 在无物理显示器的 CI 或容器中以 mock 后端启动调试
 liuguang --backend mock --headless --socket /tmp/liuguang.sock
@@ -52,18 +54,19 @@ liuguang --backend mock --headless --socket /tmp/liuguang.sock
 |---|---|---|
 | `status` | `liuguangctl status` / `liuguangctl --json status` | 查询运行态、输出、当前壁纸、帧率、丢帧、解码器及显存/策略暂停原因 |
 | `outputs` | `liuguangctl outputs` | 枚举已连接的显示输出名称、连接状态与当前模式 |
-| `set` | `liuguangctl set <PATH> [--output DP-1] [--fit cover] [--zoom 1.0] [--offset-x 0] [--offset-y 0] [--rotation 0] [--brightness 1.0] [--pin\|--no-pin]` | 将指定图片或视频立即设为壁纸（相对路径默认参考 `[library]` / `--media-dir`） |
+| `set` | `liuguangctl set <PATH> [--output DP-1] [--fit cover] [--zoom 1.0] [--offset-x 0] [--offset-y 0] [--rotation 0] [--brightness 1.0] [--layer bottom\|background] [--pin\|--no-pin]` | 将指定图片或视频立即设为壁纸（相对路径默认参考 `[library]` / `--media-dir`） |
 | `next` | `liuguangctl next [--output DP-1]` | 切换到播放列表或目录中的下一项 |
 | `pin` | `liuguangctl pin [on\|off\|toggle] [--output DP-1]` | 锁定或解锁当前壁纸（锁定后暂停自动定时轮换） |
 | `pause` | `liuguangctl pause [--output DP-1]` | 手动暂停播放（如长时间暂停会自动释放显存并保留全分辨率快照） |
 | `resume` | `liuguangctl resume [--output DP-1]` | 恢复动态壁纸播放 |
+| `layer` | `liuguangctl layer [get\|bottom\|background]` | 查询或热切换 Wayland 壁纸层（`bottom` \| `background`） |
 | `transition` | `liuguangctl transition fade --duration 350 --easing ease-in-out --direction left` | 实时更新转场特效（`fade` \| `slide` \| `wipe` \| `circle` \| `random` \| `none`） |
 | `reload` | `liuguangctl reload` | 热重载 `config.toml` |
 | `rescan` | `liuguangctl rescan` | 通知守护进程立即后台重新扫描全量媒体库目录 |
 | `lang` | `liuguangctl lang [get\|system\|zh-Hans\|en-US]` | 查看或设置 CLI / TUI / GUI / Daemon 全局语言偏好（写入 `prefs.toml`） |
 | `tui` | `liuguangctl tui` / `liuguangctl tui --dump 120x36` | 打开原生 ANSI/SGR 交互控制台 |
 
-### `status` 典型输出示例（v0.4.0 Vulkan Video 零拷贝）
+### `status` 典型输出示例（v0.4.1 Vulkan Video 零拷贝）
 
 ```text
 状态:       Playing (来源: playlist, 后端: wayland, 解码: vulkan:h264(dmabuf-xrgb))

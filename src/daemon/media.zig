@@ -459,13 +459,8 @@ pub fn isVulkanEnvDisabled(val_opt: ?[]const u8) bool {
 pub fn shouldPreferVaapiFirst(pref_dec: []const u8, target_vendor_id: u32, explicit_vaapi_node: bool) bool {
     if (std.ascii.eqlIgnoreCase(pref_dec, "vulkan") or std.ascii.eqlIgnoreCase(pref_dec, "software")) return false;
     if (std.ascii.eqlIgnoreCase(pref_dec, "vaapi-force")) return true;
-    if (std.ascii.eqlIgnoreCase(pref_dec, "vaapi")) {
-        // Legacy Rust v0.3.7 saved preferred_decoder="vaapi" as a no-op default; on NVIDIA (0x10de),
-        // nvidia-vaapi-driver drags in libcuda (+600 MiB VRAM), so prefer Vulkan Video unless an explicit render node was set.
-        if (target_vendor_id == 0x10de and !explicit_vaapi_node) return false;
-        return true;
-    }
-    if (pref_dec.len == 0 or std.ascii.eqlIgnoreCase(pref_dec, "auto")) return target_vendor_id == 0x8086;
+    if (std.ascii.eqlIgnoreCase(pref_dec, "vaapi") or std.ascii.eqlIgnoreCase(pref_dec, "vaapi-force")) return true;
+    if (pref_dec.len == 0 or std.ascii.eqlIgnoreCase(pref_dec, "auto")) return explicit_vaapi_node or target_vendor_id == 0x8086;
     return false;
 }
 pub fn hwBackendOrder(pref_dec: []const u8, target_vendor_id: u32, explicit_vaapi_node: bool) [3]HwMode {
@@ -1072,7 +1067,7 @@ test "hardware backend ordering and vulkan env parsing" {
 
     try std.testing.expect(shouldPreferVaapiFirst("auto", 0x8086, false));
     try std.testing.expect(!shouldPreferVaapiFirst("auto", 0x10de, false));
-    try std.testing.expect(!shouldPreferVaapiFirst("vaapi", 0x10de, false));
+    try std.testing.expect(shouldPreferVaapiFirst("vaapi", 0x10de, false));
     try std.testing.expect(shouldPreferVaapiFirst("vaapi", 0x10de, true));
     try std.testing.expect(shouldPreferVaapiFirst("vaapi-force", 0x10de, false));
     try std.testing.expect(shouldPreferVaapiFirst("vaapi", 0x8086, false));
@@ -1080,7 +1075,7 @@ test "hardware backend ordering and vulkan env parsing" {
 
     try std.testing.expectEqual([3]HwMode{ .vaapi, .vulkan, .cuda }, hwBackendOrder("auto", 0x8086, false));
     try std.testing.expectEqual([3]HwMode{ .vulkan, .vaapi, .cuda }, hwBackendOrder("auto", 0x10de, false));
-    try std.testing.expectEqual([3]HwMode{ .vulkan, .vaapi, .cuda }, hwBackendOrder("vaapi", 0x10de, false));
+    try std.testing.expectEqual([3]HwMode{ .vaapi, .vulkan, .cuda }, hwBackendOrder("vaapi", 0x10de, false));
     try std.testing.expectEqual([3]HwMode{ .vaapi, .vulkan, .cuda }, hwBackendOrder("vaapi", 0x10de, true));
     try std.testing.expectEqual([3]HwMode{ .cuda, .vulkan, .vaapi }, hwBackendOrder("nvdec", 0x8086, false));
 }

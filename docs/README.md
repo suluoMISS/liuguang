@@ -1,6 +1,6 @@
-# 流光（Liuguang）v0.4.0 文档索引
+# 流光（Liuguang）v0.4.1 文档索引
 
-欢迎查阅 **流光（Liuguang）v0.4.0** 技术与使用文档。v0.4.0 已全面迁移至 **纯 Zig 0.17.1** 内核与 **ZUI + Vulkan 1.3** 自研界面，移除 Rust、Cargo、GStreamer 与 GTK4/libadwaita 依赖。
+欢迎查阅 **流光（Liuguang）v0.4.1** 技术与使用文档。自 v0.4.0 起项目已全面迁移至 **纯 Zig 0.17.1** 内核与 **ZUI + Vulkan 1.3** 自研界面，移除 Rust、Cargo、GStreamer 与 GTK4/libadwaita 依赖。
 
 ## 用户指南
 
@@ -16,4 +16,4 @@
 - [IPC 控制协议 (IPC_PROTOCOL)](IPC_PROTOCOL.md) — 基于 Unix Socket 的 NDJSON 协议规范，涵盖全部 32 个 RPC 方法与异步事件订阅。
 - [开发与构建指南 (DEVELOPMENT)](DEVELOPMENT.md) — Zig 0.17.1 工具链配置、Vulkan 头文件设定、组合构建矩阵与 `./dev.sh` 用法。
 - [验收与测试标准 (VERIFICATION)](VERIFICATION.md) — `zig build check` 静态/单元测试、ReleaseFast 产物自检与真机性能基线。
-- [项目演进记录 (PROGRESS)](PROGRESS.md) — v0.4.0 重构里程碑汇总与后续规划。
+- [项目演进记录 (PROGRESS)](PROGRESS.md) — v0.4.x 重构与演进里程碑汇总与后续规划。

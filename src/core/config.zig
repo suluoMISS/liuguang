@@ -132,6 +132,7 @@ pub const Config = struct {
     display_backend: []const u8 = "auto",
     display_device: []const u8 = "auto",
     display_mode: []const u8 = "preferred",
+    display_layer: []const u8 = "bottom",
     vsync: bool = true,
     hardware_decode: []const u8 = "auto",
     preferred_decoder: []const u8 = "auto",
@@ -279,6 +280,7 @@ pub const Config = struct {
         if (!isOneOf(self.display_backend, &.{ "auto", "wayland", "drm", "mock" })) return error.InvalidConfig;
         if (!std.ascii.eqlIgnoreCase(self.display_device, "auto") and !std.mem.startsWith(u8, self.display_device, "/dev/dri/")) return error.InvalidConfig;
         if (!isValidDisplayMode(self.display_mode)) return error.InvalidConfig;
+        if (!isOneOf(self.display_layer, &.{ "bottom", "background" })) return error.InvalidConfig;
         if (!isOneOf(self.hardware_decode, &.{ "auto", "required", "disabled", "off" })) return error.InvalidConfig;
         if (!isOneOf(self.preferred_decoder, &.{ "auto", "vulkan", "vaapi", "vaapi-force", "cuda", "nvdec", "software" })) return error.InvalidConfig;
         if (!isOneOf(self.video_vaapi, &.{ "auto", "on", "force", "off", "disabled" }) and !std.mem.startsWith(u8, self.video_vaapi, "/dev/dri/")) return error.InvalidConfig;
@@ -504,6 +506,7 @@ pub const Config = struct {
         .{ .sec = .display, .key = "backend", .fname = "display_backend" },
         .{ .sec = .display, .key = "device", .fname = "display_device" },
         .{ .sec = .display, .key = "mode", .fname = "display_mode" },
+        .{ .sec = .display, .key = "layer", .fname = "display_layer" },
         .{ .sec = .display, .key = "vsync", .fname = "vsync" },
         .{ .sec = .media, .key = "hardware_decode", .fname = "hardware_decode" },
         .{ .sec = .media, .key = "preferred_decoder", .fname = "preferred_decoder" },
@@ -739,6 +742,7 @@ pub const Config = struct {
         try writeTomlKvStr(w, "backend", self.display_backend);
         try writeTomlKvStr(w, "device", self.display_device);
         try writeTomlKvStr(w, "mode", self.display_mode);
+        try writeTomlKvStr(w, "layer", self.display_layer);
         try w.print("vsync = {}\n\n[media]\n", .{self.vsync});
         try writeTomlKvStr(w, "hardware_decode", self.hardware_decode);
         try writeTomlKvStr(w, "preferred_decoder", self.preferred_decoder);

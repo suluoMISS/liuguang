@@ -119,7 +119,7 @@ if [ ! -f package.json ]; then
   cat > "$STAGE/package.json" <<EOF
 {
   "name": "liuguang",
-  "version": "${ver:-0.4.0}",
+  "version": "${ver:-0.4.1}",
   "description": "Zero-copy Linux live wallpaper daemon (Wayland / DRM-KMS)",
   "license": "MIT",
   "os": ["linux"],

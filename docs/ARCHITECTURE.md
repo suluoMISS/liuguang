@@ -1,13 +1,13 @@
-# 系统架构设计（v0.4.0）
+# 系统架构设计（v0.4.1）
 
-**流光（Liuguang）v0.4.0** 采用 **Pure Zig 0.17.1** 单仓库多模块架构，核心设计目标是：**极简依赖、极低显存/内存占用、硬解帧零拷贝直通、桌面与大屏模式共享一套稳定内核**。
+**流光（Liuguang）v0.4.1** 采用 **Pure Zig 0.17.1** 单仓库多模块架构，核心设计目标是：**极简依赖、极低显存/内存占用、硬解帧零拷贝直通、桌面与大屏模式共享一套稳定内核**。
 
 ---
 
 ## 1. 模块布局（`src/` & `deps/`）
 
 ```text
-AmbientD/
+liuguang/
 ├── build.zig / build.zig.zon    # Zig 0.17.1 构建脚本与产物定义（liuguang / liuguangctl / liuguang-gui）
 ├── deps/zui/                    #  vendored ZUI + Vulkan 1.3 渲染与 Wayland 窗口基座（只读依赖）
 ├── protocols/{wayland,wlr}/     # Wayland 与 wlr-layer-shell / foreign-toplevel / output-power 协议 XML
