@@ -1,91 +1,110 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
   <defs>
-    <linearGradient id="sky" x1="0.15" y1="0" x2="0.85" y2="1">
-      <stop offset="0" stop-color="#0A1024"/>
-      <stop offset="0.45" stop-color="#0E1730"/>
-      <stop offset="1" stop-color="#080C1C"/>
+    <!-- Obsidian base squircle gradient -->
+    <linearGradient id="bgObsidian" x1="0.15" y1="0" x2="0.85" y2="1">
+      <stop offset="0" stop-color="#181920"/>
+      <stop offset="0.52" stop-color="#0D0E12"/>
+      <stop offset="1" stop-color="#08090C"/>
     </linearGradient>
-    <radialGradient id="liuguang" cx="0.68" cy="0.28" r="0.72">
-      <stop offset="0" stop-color="#0EA5E9" stop-opacity="0.30"/>
-      <stop offset="0.55" stop-color="#6366F1" stop-opacity="0.10"/>
-      <stop offset="1" stop-color="#0A1024" stop-opacity="0"/>
+
+    <!-- Warm top-right ambient sheen -->
+    <radialGradient id="warmSheen" cx="0.78" cy="0.22" r="0.68">
+      <stop offset="0" stop-color="#E5C27A" stop-opacity="0.18"/>
+      <stop offset="0.55" stop-color="#D59F3E" stop-opacity="0.05"/>
+      <stop offset="1" stop-color="#090A0D" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="r1" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#22D3EE" stop-opacity="0"/>
-      <stop offset="0.22" stop-color="#22D3EE" stop-opacity="0.85"/>
-      <stop offset="0.62" stop-color="#818CF8" stop-opacity="0.95"/>
-      <stop offset="1" stop-color="#A78BFA" stop-opacity="0"/>
+
+    <!-- Subtle top-lit outer rim stroke -->
+    <linearGradient id="outerRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#F3DA9C" stop-opacity="0.28"/>
+      <stop offset="0.35" stop-color="#FFFFFF" stop-opacity="0.08"/>
+      <stop offset="1" stop-color="#000000" stop-opacity="0.45"/>
     </linearGradient>
-    <linearGradient id="r2" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#5EEAD4" stop-opacity="0"/>
-      <stop offset="0.3" stop-color="#2DD4BF" stop-opacity="0.8"/>
-      <stop offset="0.7" stop-color="#38BDF8" stop-opacity="0.85"/>
-      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
+
+    <!-- Smoked obsidian glass display fill -->
+    <linearGradient id="frameFill" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#1C1E26"/>
+      <stop offset="0.58" stop-color="#111318"/>
+      <stop offset="1" stop-color="#0A0B0F"/>
     </linearGradient>
-    <linearGradient id="r3" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#C084FC" stop-opacity="0"/>
-      <stop offset="0.4" stop-color="#C084FC" stop-opacity="0.55"/>
-      <stop offset="0.8" stop-color="#22D3EE" stop-opacity="0.55"/>
-      <stop offset="1" stop-color="#22D3EE" stop-opacity="0"/>
+
+    <!-- Chamfered metallic frame border: warm gold top-right to dark graphite bottom-left -->
+    <linearGradient id="frameRim" x1="0.88" y1="0.08" x2="0.12" y2="0.92">
+      <stop offset="0" stop-color="#F7E3AF"/>
+      <stop offset="0.35" stop-color="#D5A652"/>
+      <stop offset="0.72" stop-color="#525664"/>
+      <stop offset="1" stop-color="#2D303B"/>
     </linearGradient>
-    <linearGradient id="play" x1="0.15" y1="0" x2="0.9" y2="1">
-      <stop offset="0" stop-color="#FFFFFF"/>
-      <stop offset="0.55" stop-color="#ECFEFF"/>
-      <stop offset="1" stop-color="#B7EEFF"/>
+
+    <!-- Primary champagne-gold to ivory light ribbon -->
+    <linearGradient id="beamMain" x1="0.06" y1="0.86" x2="0.94" y2="0.14">
+      <stop offset="0" stop-color="#BD8228" stop-opacity="0.24"/>
+      <stop offset="0.24" stop-color="#D8A241"/>
+      <stop offset="0.64" stop-color="#F6E2A6"/>
+      <stop offset="0.90" stop-color="#FFFDF5"/>
+      <stop offset="1" stop-color="#FFFDF5" stop-opacity="0.94"/>
     </linearGradient>
-    <radialGradient id="playGlow" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#67E8F9" stop-opacity="0.55"/>
-      <stop offset="1" stop-color="#67E8F9" stop-opacity="0"/>
+
+    <!-- Secondary parallel amber refraction ribbon -->
+    <linearGradient id="beamSub" x1="0.08" y1="0.90" x2="0.92" y2="0.20">
+      <stop offset="0" stop-color="#9E6E24" stop-opacity="0.14"/>
+      <stop offset="0.45" stop-color="#C89139"/>
+      <stop offset="0.85" stop-color="#E5C276"/>
+      <stop offset="1" stop-color="#F3DA9C" stop-opacity="0.18"/>
+    </linearGradient>
+
+    <!-- Inner frame ambient warm glow behind beam -->
+    <radialGradient id="beamGlow" cx="0.66" cy="0.42" r="0.54">
+      <stop offset="0" stop-color="#F5DFA0" stop-opacity="0.22"/>
+      <stop offset="0.55" stop-color="#D59F3E" stop-opacity="0.07"/>
+      <stop offset="1" stop-color="#111318" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="rim" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.40"/>
-      <stop offset="0.5" stop-color="#FFFFFF" stop-opacity="0.06"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0.16"/>
-    </linearGradient>
-    <radialGradient id="vig" cx="0.5" cy="0.45" r="0.75">
-      <stop offset="0.55" stop-color="#000000" stop-opacity="0"/>
-      <stop offset="1" stop-color="#000000" stop-opacity="0.35"/>
-    </radialGradient>
-    <filter id="soft16" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="16"/>
-    </filter>
-    <filter id="playShadow" x="-40%" y="-40%" width="180%" height="180%">
-      <feDropShadow dx="0" dy="10" stdDeviation="14" flood-color="#001018" flood-opacity="0.55"/>
-    </filter>
-    <clipPath id="sq">
-      <path d="M 136 20 H 376 C 440 20 492 72 492 136 V 376 C 492 440 440 492 376 492 H 136 C 72 492 20 440 20 376 V 136 C 20 72 72 20 136 20 Z"/>
+
+    <clipPath id="squircleClip">
+      <path d="M 124 24 H 388 C 443.2 24 488 68.8 488 124 V 388 C 488 443.2 443.2 488 388 488 H 124 C 68.8 488 24 443.2 24 388 V 124 C 24 68.8 68.8 24 124 24 Z"/>
+    </clipPath>
+
+    <clipPath id="frameClip">
+      <rect x="86" y="112" width="340" height="288" rx="30"/>
     </clipPath>
   </defs>
 
-  <g clip-path="url(#sq)">
-    <rect width="512" height="512" fill="url(#sky)"/>
-    <rect width="512" height="512" fill="url(#liuguang)"/>
+  <!-- Base squircle -->
+  <g clip-path="url(#squircleClip)">
+    <rect width="512" height="512" fill="url(#bgObsidian)"/>
+    <rect width="512" height="512" fill="url(#warmSheen)"/>
 
-    <!-- 背景丝带：柔和、两端渐隐，不交叉成怪形状 -->
-    <g filter="url(#soft16)">
-      <path d="M -30 190 C 90 130, 200 250, 300 200 C 380 160, 460 200, 545 170"
-            fill="none" stroke="url(#r3)" stroke-width="54" stroke-linecap="round"/>
-      <path d="M -30 300 C 100 240, 210 350, 320 300 C 400 262, 470 300, 545 285"
-            fill="none" stroke="url(#r1)" stroke-width="70" stroke-linecap="round"/>
-      <path d="M -30 400 C 90 350, 200 440, 310 390 C 400 350, 470 380, 545 370"
-            fill="none" stroke="url(#r2)" stroke-width="60" stroke-linecap="round"/>
-    </g>
-    <g opacity="0.55">
-      <path d="M -30 300 C 100 240, 210 350, 320 300 C 400 262, 470 300, 545 285"
-            fill="none" stroke="url(#r1)" stroke-width="22" stroke-linecap="round"/>
-      <path d="M -30 190 C 90 130, 200 250, 300 200 C 380 160, 460 200, 545 170"
-            fill="none" stroke="url(#r3)" stroke-width="14" stroke-linecap="round"/>
+    <!-- Minimalist display / wallpaper frame interior -->
+    <rect x="82" y="108" width="348" height="296" rx="34" fill="url(#frameFill)"/>
+
+    <g clip-path="url(#frameClip)">
+      <!-- Subtle warm aura -->
+      <rect x="82" y="108" width="348" height="296" fill="url(#beamGlow)"/>
+
+      <!-- Upper-left diagonal glass refraction facet -->
+      <polygon points="86,112 284,112 86,326" fill="#FFFFFF" fill-opacity="0.045"/>
+
+      <!-- Secondary parallel amber refraction ribbon -->
+      <path d="M 70 378 C 154 344, 224 292, 294 266 C 344 248, 392 240, 442 214
+               L 442 232 C 392 258, 342 268, 292 288 C 224 316, 156 368, 70 396 Z"
+            fill="url(#beamSub)" opacity="0.52"/>
+
+      <!-- Primary tapered S-curve flowing-light ribbon ("流光") -->
+      <path d="M 68 334 C 144 300, 204 222, 282 192 C 338 170, 386 168, 440 128
+               L 440 172 C 388 212, 340 216, 286 240 C 208 274, 148 346, 68 368 Z"
+            fill="url(#beamMain)"/>
+
+      <!-- Sharp 4-point geometric glint cleanly seated near upper-right crest -->
+      <path d="M 358 144 Q 358 164 378 164 Q 358 164 358 184 Q 358 164 338 164 Q 358 164 358 144 Z"
+            fill="#FFFDF5"/>
     </g>
 
-    <!-- 播放三角：居中、柔和发光、右下微冷 -->
-    <ellipse cx="272" cy="256" rx="150" ry="130" fill="url(#playGlow)"/>
-    <g filter="url(#playShadow)">
-      <path d="M 214 172 L 214 340 L 356 256 Z"
-            fill="url(#play)" stroke="url(#play)" stroke-width="30" stroke-linejoin="round"/>
-    </g>
-
-    <rect width="512" height="512" fill="url(#vig)"/>
+    <!-- Crisp chamfered metallic frame border -->
+    <rect x="82" y="108" width="348" height="296" rx="34"
+          fill="none" stroke="url(#frameRim)" stroke-width="8.5"/>
   </g>
-  <path d="M 136 20 H 376 C 440 20 492 72 492 136 V 376 C 492 440 440 492 376 492 H 136 C 72 492 20 440 20 376 V 136 C 20 72 72 20 136 20 Z"
-        fill="none" stroke="url(#rim)" stroke-width="5"/>
+
+  <!-- Subtle outer squircle rim -->
+  <path d="M 124 24 H 388 C 443.2 24 488 68.8 488 124 V 388 C 488 443.2 443.2 488 388 488 H 124 C 68.8 488 24 443.2 24 388 V 124 C 24 68.8 68.8 24 124 24 Z"
+        fill="none" stroke="url(#outerRim)" stroke-width="4"/>
 </svg>
