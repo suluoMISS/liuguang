@@ -800,21 +800,20 @@ pub const Target = struct {
     }
 
     pub fn draw(
-        self: *Target,
-        color: *Image,
-        clear: [4]f32,
-        area: vk.VkRect2D,
+        self: *Target, color: *Image, clear: ?[4]f32, area: vk.VkRect2D,
     ) !vk.VkCommandBuffer {
         const device = self.device;
         const buffer = try self.commands();
         try self.move(color, vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+        const op: vk.VkAttachmentLoadOp = if (clear != null)
+            vk.VK_ATTACHMENT_LOAD_OP_CLEAR
+        else
+            vk.VK_ATTACHMENT_LOAD_OP_LOAD;
         const color_info = vk.VkRenderingAttachmentInfo{
             .sType = vk.VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-            .imageView = color.view,
-            .imageLayout = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-            .loadOp = vk.VK_ATTACHMENT_LOAD_OP_CLEAR,
-            .storeOp = vk.VK_ATTACHMENT_STORE_OP_STORE,
-            .clearValue = .{ .color = .{ .float32 = clear } },
+            .imageView = color.view, .imageLayout = vk.VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
+            .loadOp = op, .storeOp = vk.VK_ATTACHMENT_STORE_OP_STORE,
+            .clearValue = .{ .color = .{ .float32 = clear orelse @splat(0) } },
         };
         const info = vk.VkRenderingInfo{
             .sType = vk.VK_STRUCTURE_TYPE_RENDERING_INFO,

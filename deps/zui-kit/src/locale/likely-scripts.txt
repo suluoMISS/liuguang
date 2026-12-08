@@ -1,0 +1,366 @@
+aae    Latn
+aaf    Mlym
+abl    Rjng
+acy    Latn
+adi    Latn
+agj    Ethi
+ahk    Latn
+ain    Kana
+aiw    Latn
+akb    Latn
+amf    Latn
+amw    Syrc
+anu    Ethi
+aot    Beng
+arc    Armi
+atb    Latn
+auj    Arab
+az     Latn
+az  IQ Arab
+az  IR Arab
+az  RU Cyrl
+azb    Arab
+bca    Latn
+bcq    Ethi
+bea    Latn
+bex    Latn
+bfa    Latn
+bfs    Latn
+bfu    Tibt
+bhd    Deva
+bhh    Cyrl
+bht    Takr
+bji    Latn
+blr    Latn
+boz    Latn
+bqf    Latn
+brb    Khmr
+bru    Latn
+bsk    Arab
+bst    Ethi
+bsv    Latn
+bsw    Latn
+bts    Latn
+btx    Latn
+bud    Latn
+bwe    Mymr
+bwo    Latn
+bxm    Cyrl
+bxu    Mong
+caf    Latn
+cbk    Latn
+cdf    Latn
+cdh    Deva
+cdm    Deva
+cdo    Hans
+cfm    Latn
+chn    Latn
+cia    Latn
+ciw    Latn
+cjs    Latn
+cjy    Hans
+ckm    Latn
+clk    Latn
+cmo    Latn
+cnp    Hans
+crj    Cans
+crx    Latn
+csh    Mymr
+csp    Hans
+ctg    Beng
+cu     Cyrl
+cvg    Latn
+czh    Hans
+dag    Latn
+dbj    Latn
+der    Beng
+din    Latn
+dis    Latn
+dng    Cyrl
+dsq    Latn
+dta    Latn
+duh    Deva
+dwr    Latn
+eko    Latn
+ems    Latn
+en     Latn
+ess    Latn
+evn    Cyrl
+ff     Latn
+fuh    Latn
+gac    Latn
+gax    Latn
+gba    Latn
+gbk    Deva
+gbl    Gujr
+gdb    Orya
+gdl    Latn
+gha    Arab
+gjn    Latn
+gmv    Ethi
+gof    Ethi
+gra    Deva
+grc    Cprt
+gru    Ethi
+guk    Latn
+gyl    Latn
+ha     Latn
+ha  CM Arab
+ha  SD Arab
+haj    Latn
+har    Ethi
+hdy    Ethi
+hii    Takr
+hkh    Arab
+hmn    Latn
+hmz    Latn
+hnj    Hmnp
+hnj AU Laoo
+hnj CN Laoo
+hnj FR Laoo
+hnj GF Laoo
+hnj LA Laoo
+hnj MM Laoo
+hnj SR Laoo
+hnj TH Laoo
+hnj VN Laoo
+hrm    Latn
+hut    Deva
+igs    Latn
+ikt    Latn
+ili    Latn
+iru    Taml
+isk    Arab
+ium    Latn
+jct    Cyrl
+jdt    Cyrl
+jeh    Latn
+jge    Geor
+jkm    Mymr
+jnj    Latn
+jns    Deva
+jra    Latn
+jrb    Hebr
+jrb MA Arab
+kbp    Latn
+kbr    Latn
+kdr    Latn
+kex    Deva
+kff    Latn
+kfi    Taml
+kfk    Deva
+kfx    Deva
+khr    Latn
+kjp    Mymr
+kk     Cyrl
+kk  AF Arab
+kk  CN Arab
+kk  IR Arab
+kk  MN Arab
+kke    Latn
+kls    Latn
+kmc    Latn
+knk    Latn
+kns    Latn
+kqy    Ethi
+kr     Latn
+ksw    Mymr
+ktb    Ethi
+ku     Latn
+ku  LB Arab
+kvq    Mymr
+kxc    Latn
+kxd    Latn
+kxf    Mymr
+ky     Cyrl
+ky  CN Arab
+ky  TR Latn
+kyu    Kali
+kyw    Deva
+lae    Deva
+lax    Latn
+lbf    Deva
+lbj    Tibt
+lbn    Latn
+lbo    Laoo
+lfn    Latn
+lgg    Latn
+lif    Deva
+lmk    Latn
+lot    Latn
+loy    Deva
+lpo    Plrd
+lus    Latn
+man    Latn
+man GN Nkoo
+maw    Latn
+mde    Arab
+mdx    Ethi
+mdy    Ethi
+meo    Latn
+mey    Latn
+mfg    Latn
+mfi    Arab
+mfx    Latn
+mgd    Latn
+mjl    Deva
+mjt    Deva
+mjx    Latn
+mki    Arab
+mlf    Thai
+mlq    Latn
+mmd    Latn
+mn     Cyrl
+mn  CN Mong
+moy    Latn
+mpe    Latn
+mqx    Latn
+mrg    Latn
+mrw    Latn
+ms     Latn
+ms  CC Arab
+mur    Latn
+muz    Ethi
+mvf    Mong
+mvz    Ethi
+mwt    Mymr
+mym    Ethi
+nbt    Latn
+ncb    Latn
+ncq    Laoo
+nct    Latn
+niv    Cyrl
+njz    Latn
+nki    Latn
+nmm    Deva
+nmo    Latn
+nng    Latn
+nru    Latn
+nup    Latn
+nwc    Newa
+ojb    Latn
+ojw    Latn
+ola    Deva
+onp    Latn
+osc    Ital
+pa     Guru
+pa  PK Arab
+pal    Phli
+pcc    Latn
+pce    Mymr
+pcg    Mlym
+pci    Deva
+pdu    Latn
+pi     Sinh
+pkh    Latn
+prx    Arab
+pyu    Latn
+qwm    Latn
+rah    Beng
+rei    Orya
+rml    Latn
+rmn    Latn
+rom    Latn
+rom BG Cyrl
+rup    Latn
+rut    Cyrl
+sam    Samr
+sbu    Tibt
+sce    Latn
+scs    Latn
+sd     Arab
+sd  IN Deva
+sek    Latn
+sgh    Cyrl
+shk    Latn
+shu    Arab
+shy    Latn
+sjp    Deva
+sng    Latn
+soa    Tavt
+sqt    Arab
+sr     Cyrl
+sr  ME Latn
+sr  RO Latn
+sr  RU Latn
+sr  TR Latn
+sse    Latn
+sss    Laoo
+stv    Ethi
+suq    Latn
+suv    Latn
+sva    Geor
+sxu    Latn
+taq    Latn
+tay    Latn
+tbk    Tagb
+tda    Tfng
+tdb    Deva
+tg     Cyrl
+tg  PK Arab
+tgt    Latn
+thp    Latn
+thv    Latn
+thz    Latn
+tli    Latn
+tpe    Latn
+trp    Latn
+twh    Latn
+tyt    Latn
+ug     Arab
+ug  KZ Cyrl
+ug  MN Cyrl
+unr    Beng
+unr NP Deva
+usi    Latn
+uum    Grek
+uz     Latn
+uz  AF Arab
+uz  CN Cyrl
+vas    Deva
+vav    Deva
+vkp    Latn
+vwa    Latn
+wbl    Latn
+wmw    Latn
+wof    Latn
+wtw    Latn
+xnz    Latn
+xom    Latn
+xon    Latn
+xub    Taml
+xum    Latn
+yal    Latn
+ybe    Latn
+yea    Mlym
+yka    Latn
+ymk    Latn
+yue    Hant
+yue CN Hans
+ywq    Plrd
+ywu    Plrd
+zau    Tibt
+zay    Latn
+zen    Tfng
+zh     Hans
+zh  AU Hant
+zh  BN Hant
+zh  GB Hant
+zh  GF Hant
+zh  HK Hant
+zh  ID Hant
+zh  MO Hant
+zh  PA Hant
+zh  PF Hant
+zh  PH Hant
+zh  SR Hant
+zh  TH Hant
+zh  TW Hant
+zh  US Hant
+zh  VN Hant
+zhd    Hani
+zhn    Latn
+zlj    Hani
+zne    Latn
+zqe    Hani
+zyj    Latn

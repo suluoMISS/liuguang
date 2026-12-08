@@ -7,6 +7,8 @@ const canvas = @import("canvas.zig");
 const gpu = @import("gpu/device.zig");
 const targets = @import("gpu/target.zig");
 const pipes = @import("gpu/pipelines.zig");
+const surface = @import("surface.zig");
+const importer = @import("gpu/import.zig");
 const Allocator = std.mem.Allocator;
 const Image = targets.Image;
 
@@ -86,6 +88,45 @@ pub const Atlas = struct {
         return a.textures.store(key, pixels, a.device.compressed);
     }
 
+    pub fn pictureFullRes(
+        a: *Atlas,
+        key: []const u8,
+        pixels: zui.Pixels,
+        opts: surface.SurfaceOptions,
+    ) Allocator.Error!void {
+        return a.textures.storeFullRes(key, pixels, opts, a.device.max_image_dim);
+    }
+
+    pub fn updateStream(a: *Atlas, key: []const u8, pixels: zui.Pixels) Allocator.Error!void {
+        return a.textures.storeFullRes(
+            key,
+            pixels,
+            .{ .streaming = true, .double_buffered = true },
+            a.device.max_image_dim,
+        );
+    }
+
+    pub fn importExternal(a: *Atlas, key: []const u8, desc: surface.ExternalTexture) !void {
+        var img = try importer.importImage(a.device, desc);
+        errdefer img.destroy(a.device);
+        const idx = try a.textures.attachExternal(key, desc.width, desc.height) orelse
+            return error.Unavailable;
+        try a.park(idx);
+        a.arrays[idx] = img;
+        a.held[idx] = canvas.external_class;
+        a.version += 1;
+    }
+
+    pub fn dropPicture(a: *Atlas, key: []const u8) void {
+        const idx = if (a.textures.pictures.get(key)) |p| p.texture else null;
+        a.textures.drop(key);
+        if (idx) |i| {
+            if (a.textures.slots[i].class == canvas.empty and a.held[i] != canvas.empty) {
+                a.park(i) catch {};
+            }
+        }
+    }
+
     pub fn pictureSize(a: *const Atlas, key: []const u8) ?[2]u32 {
         const p = a.textures.pictures.get(key) orelse return null;
         return .{ p.width, p.height };
@@ -158,7 +199,28 @@ pub const Atlas = struct {
 
     pub fn sync(a: *Atlas, index: usize) !void {
         const class = a.textures.slots[index].class;
+        if (class == canvas.external_class) return;
         const layers = a.textures.slots[index].layers;
+        if (class == canvas.surface_class) {
+            const info = a.textures.surfaces[index];
+            const same = a.held[index] == class and a.arrays[index].width == info.width and
+                a.arrays[index].height == info.height and a.arrays[index].layers == layers;
+            if (same) return;
+            try a.park(index);
+            const usage = vk.VK_IMAGE_USAGE_SAMPLED_BIT | vk.VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+                vk.VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+            const shape: targets.Shape = .{
+                .width = info.width,
+                .height = info.height,
+                .layers = layers,
+                .levels = 1,
+                .array = true,
+            };
+            a.arrays[index] = try Image.create(a.device, shape, vk.VK_FORMAT_R8G8B8A8_UNORM, usage);
+            a.held[index] = class;
+            a.version += 1;
+            return;
+        }
         const same = class == canvas.empty or a.arrays[index].layers == layers;
         if (class == a.held[index] and same) return;
         try a.park(index);
@@ -179,8 +241,8 @@ pub const Atlas = struct {
 
     pub fn trim(a: *Atlas) void {
         a.textures.sweep();
-        for (a.textures.slots, 0..) |slots, index| {
-            if (slots.class == canvas.empty and a.held[index] != canvas.empty) a.park(index) catch {};
+        for (a.textures.slots, a.held, 0..) |slots, held, index| {
+            if (slots.class == canvas.empty and held != canvas.empty) a.park(index) catch {};
         }
         a.collect();
     }
@@ -203,9 +265,6 @@ pub const Atlas = struct {
         a.parked.shrinkRetainingCapacity(kept);
     }
 
-    /// Moves the image of an array to the parked list and empties the array. Every seated canvas
-    /// can still use the image in recorded or submitted work, so collect frees it only after
-    /// the fence of each of these canvases signals.
     fn park(a: *Atlas, index: usize) !void {
         const image = a.arrays[index];
         if (image.handle != null) {

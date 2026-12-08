@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT
 const std = @import("std");
 const zui = @import("zui");
+const zui_kit = @import("zui_kit");
 const core = @import("core");
 const theme = @import("theme.zig");
 const text_mod = @import("text.zig");
@@ -36,6 +37,10 @@ pub const Ui = struct {
     cull_min_y: f32 = -1e9,
     cull_max_y: f32 = 1e9,
     deferred_picture: bool = false,
+    glass_pool: [24]zui.Glass = undefined,
+    glass_used: usize = 0,
+    blur_pool: [8]zui.ProgressiveBlur = undefined,
+    blur_used: usize = 0,
 
     pub fn begin(self: *Ui) void {
         self.hits.clearRetainingCapacity();
@@ -44,6 +49,8 @@ pub const Ui = struct {
         self.active_scroll_slot = .none;
         self.cull_active = false;
         self.deferred_picture = false;
+        self.glass_used = 0;
+        self.blur_used = 0;
         self.scene.begin();
     }
 
@@ -146,6 +153,41 @@ pub const Ui = struct {
     pub fn box(self: *Ui, rect: zui.Rect, r: f32, fill: zui.Fill, edge: ?zui.Edge) void {
         if (!self.isVisibleY(rect.y, rect.h)) return;
         self.scene.item(0, .{ .box = .{ .rect = rect, .radii = @splat(r), .fill = fill, .edge = edge } });
+    }
+
+    /// Emits a Vulkan Liquid Glass backdrop refraction/blur group using zui-kit's glass optics.
+    pub fn liquidGlass(self: *Ui, rect: zui.Rect, radius: f32, tint: zui.Color, clarity: f32, hover: f32) void {
+        if (rect.w <= 0 or rect.h <= 0) return;
+        if (!self.isVisibleY(rect.y, rect.h)) return;
+        if (self.glass_used >= self.glass_pool.len) return;
+        const idx = self.glass_used;
+        self.glass_used += 1;
+        self.glass_pool[idx] = zui_kit.glass.toZuiGlass(
+            .{
+                .style = .regular,
+                .clarity = clarity,
+                .tint = tint,
+                .radius = radius,
+                .interactive = hover > 0,
+            },
+            .{ rect.w, rect.h },
+            .{ .dark = true },
+            .{ .hover = hover },
+        );
+        self.scene.push(0, .{ .clip = .{ .rect = rect, .radius = radius }, .glass = &self.glass_pool[idx] });
+        self.scene.pop();
+    }
+
+    /// Emits a directional progressive blur + edge fade band (e.g. under a toolbar when scrolled).
+    pub fn scrollEdgeBlur(self: *Ui, rect: zui.Rect, top_edge: bool, bg: zui.Color) void {
+        if (rect.w <= 0 or rect.h <= 0) return;
+        if (self.blur_used >= self.blur_pool.len) return;
+        const idx = self.blur_used;
+        self.blur_used += 1;
+        const edge: zui_kit.glass.ScrollEdge = .{ .style = .hard, .background = bg, .dark = true };
+        self.blur_pool[idx] = zui_kit.glass.toZuiProgressive(edge.toProgressive(top_edge));
+        self.scene.push(0, .{ .clip = .{ .rect = rect, .radius = 0 }, .progressive_blur = &self.blur_pool[idx] });
+        self.scene.pop();
     }
 
     pub fn rectFill(self: *Ui, rect: zui.Rect, r: f32, color: zui.Color) void {

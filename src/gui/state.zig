@@ -168,7 +168,26 @@ pub const ToastKind = enum {
         };
     }
 };
-pub const FocusedField = enum { none, search, src_path, pl_name, game_procs, game_ignore };
+pub const FocusedField = enum { none, search, src_path, pl_name, game_procs, game_ignore, palette };
+pub const PaletteAction = union(enum) {
+    toggle_pause,
+    next_wallpaper,
+    prev_wallpaper,
+    rescan,
+    toggle_view,
+    toggle_frosted,
+    toggle_layer,
+    open_page: Page,
+    show_shortcuts,
+    apply_media: usize,
+};
+pub const PaletteEntry = struct {
+    action: PaletteAction,
+    title: []const u8,
+    subtitle: []const u8,
+    badge: []const u8,
+    score: i32,
+};
 pub const AppState = struct {
     gpa: std.mem.Allocator,
     socket_path: []const u8,
@@ -200,6 +219,9 @@ pub const AppState = struct {
     focused: FocusedField = .none,
     search_buf: [128]u8 = @splat(0),
     search_len: usize = 0,
+    palette_buf: [128]u8 = @splat(0),
+    palette_len: usize = 0,
+    palette_sel: usize = 0,
     src_path_buf: [256]u8 = @splat(0),
     src_path_len: usize = 0,
     src_kind_idx: u8 = 0, // 0=image, 1=video, 2=all
@@ -253,6 +275,7 @@ pub const AppState = struct {
     ctx_menu_x: f32 = 0,
     ctx_menu_y: f32 = 0,
     show_shortcuts: bool = false,
+    show_palette: bool = false,
     show_about_modal: bool = false,
     confirm_delete_playlist: bool = false,
     playlist_dirty: bool = false,
@@ -729,6 +752,167 @@ fn containsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
     return false;
 }
 
+/// UTF-8 substring + ASCII word-boundary fuzzy scorer for the Ctrl+K command palette.
+pub fn paletteScore(query_raw: []const u8, title: []const u8, sub: []const u8) ?i32 {
+    const query = std.mem.trim(u8, query_raw, " \t");
+    if (query.len == 0) return 0;
+    if (containsIgnoreCase(title, query)) {
+        return 2000 - @as(i32, @intCast(@min(title.len, 200)));
+    }
+    if (containsIgnoreCase(sub, query)) {
+        return 1200 - @as(i32, @intCast(@min(sub.len, 200)));
+    }
+    var qi: usize = 0;
+    var last: isize = -2;
+    var score: i32 = 100;
+    var prev: u8 = 0;
+    for (title, 0..) |ch, pos| {
+        if (std.ascii.toLower(ch) == std.ascii.toLower(query[qi])) {
+            const p: isize = @intCast(pos);
+            const word_start = pos == 0 or !std.ascii.isAlphanumeric(prev) or (std.ascii.isLower(prev) and std.ascii.isUpper(ch));
+            if (word_start) score += 24;
+            if (p == last + 1) score += 14;
+            score += 10 - @min(@as(i32, 10), @as(i32, @intCast(pos)));
+            last = p;
+            qi += 1;
+            if (qi == query.len) return score;
+        }
+        prev = ch;
+    }
+    return null;
+}
+
+fn insertPaletteTop(out: *[8]PaletteEntry, count: usize, cand: PaletteEntry) usize {
+    var next_count = count;
+    var pos = count;
+    if (pos == out.len and cand.score <= out[pos - 1].score) return next_count;
+    if (pos < out.len) {
+        next_count = pos + 1;
+    } else {
+        pos = out.len - 1;
+    }
+    while (pos > 0 and cand.score > out[pos - 1].score) : (pos -= 1) {
+        out[pos] = out[pos - 1];
+    }
+    out[pos] = cand;
+    return next_count;
+}
+
+pub fn collectPaletteEntries(self: *const AppState, query: []const u8, out: *[8]PaletteEntry) usize {
+    var count: usize = 0;
+    const is_grid = std.mem.eql(u8, self.prefs.view, "grid");
+    const is_bg_layer = std.ascii.eqlIgnoreCase(self.config.display_layer, "background");
+    const cmds = [_]struct {
+        action: PaletteAction,
+        title: []const u8,
+        sub: []const u8,
+        badge: []const u8,
+    }{
+        .{
+            .action = .toggle_pause,
+            .title = if (self.paused) self.t("继续播放壁纸", "Resume wallpaper") else self.t("暂停播放壁纸", "Pause wallpaper"),
+            .sub = "playback pause resume space",
+            .badge = "Space",
+        },
+        .{
+            .action = .next_wallpaper,
+            .title = self.t("切换到下一张壁纸", "Next wallpaper"),
+            .sub = "next skip forward arrow",
+            .badge = "→",
+        },
+        .{
+            .action = .prev_wallpaper,
+            .title = self.t("返回上一张壁纸", "Previous wallpaper"),
+            .sub = "previous back history",
+            .badge = "←",
+        },
+        .{
+            .action = .rescan,
+            .title = self.t("重新扫描媒体库", "Rescan media library"),
+            .sub = "refresh scan reload library",
+            .badge = "F5",
+        },
+        .{
+            .action = .toggle_view,
+            .title = if (is_grid) self.t("切换为列表视图", "Switch to List view") else self.t("切换为网格视图", "Switch to Grid view"),
+            .sub = "view layout grid list",
+            .badge = self.t("视图", "View"),
+        },
+        .{
+            .action = .toggle_frosted,
+            .title = if (self.prefs.frosted_glass) self.t("关闭窗口毛玻璃效果", "Disable frosted glass") else self.t("开启窗口毛玻璃效果", "Enable frosted glass"),
+            .sub = "frosted glass backdrop blur translucent",
+            .badge = self.t("外观", "Look"),
+        },
+        .{
+            .action = .toggle_layer,
+            .title = if (is_bg_layer) self.t("壁纸层级切换为 bottom（常规）", "Switch layer to bottom") else self.t("壁纸层级切换为 background（兼容兜底）", "Switch layer to background"),
+            .sub = "wayland layer shell bottom background",
+            .badge = self.t("层级", "Layer"),
+        },
+        .{
+            .action = .{ .open_page = .library },
+            .title = self.t("打开媒体库", "Go to Library"),
+            .sub = "page library wallpapers",
+            .badge = self.t("页面", "Page"),
+        },
+        .{
+            .action = .{ .open_page = .playlists },
+            .title = self.t("打开播放列表", "Go to Playlists"),
+            .sub = "page playlists rotation",
+            .badge = self.t("页面", "Page"),
+        },
+        .{
+            .action = .{ .open_page = .displays },
+            .title = self.t("打开显示器状态", "Go to Displays"),
+            .sub = "page displays outputs monitors",
+            .badge = self.t("页面", "Page"),
+        },
+        .{
+            .action = .{ .open_page = .settings },
+            .title = self.t("打开设置", "Go to Settings"),
+            .sub = "page settings preferences vaapi hdr",
+            .badge = self.t("页面", "Page"),
+        },
+        .{
+            .action = .{ .open_page = .about },
+            .title = self.t("打开关于页面", "Go to About"),
+            .sub = "page about version",
+            .badge = self.t("页面", "Page"),
+        },
+        .{
+            .action = .show_shortcuts,
+            .title = self.t("查看快捷键说明", "Keyboard shortcuts"),
+            .sub = "help keys hotkeys f1",
+            .badge = "F1",
+        },
+    };
+    for (cmds, 0..) |cmd, idx| {
+        const sc = paletteScore(query, cmd.title, cmd.sub) orelse continue;
+        count = insertPaletteTop(out, count, .{
+            .action = cmd.action,
+            .title = cmd.title,
+            .subtitle = "",
+            .badge = cmd.badge,
+            .score = if (query.len == 0) 5000 - @as(i32, @intCast(idx)) else sc + 100,
+        });
+    }
+    const trimmed = std.mem.trim(u8, query, " \t");
+    if (trimmed.len > 0) {
+        for (self.media.items, 0..) |*m, idx| {
+            const sc = paletteScore(trimmed, m.name, m.kind) orelse continue;
+            count = insertPaletteTop(out, count, .{
+                .action = .{ .apply_media = idx },
+                .title = m.name,
+                .subtitle = if (m.isVideo()) self.t("应用视频壁纸", "Apply video wallpaper") else self.t("应用静态壁纸", "Apply image wallpaper"),
+                .badge = if (m.isVideo()) self.t("视频", "Video") else self.t("图片", "Image"),
+                .score = sc,
+            });
+        }
+    }
+    return count;
+}
+
 test "popUtf8 deletes whole CJK codepoints and applySettingsObj normalizes fields" {
     var buf: [32]u8 = @splat(0);
     const init_s = "流光a";
@@ -751,4 +935,8 @@ test "popUtf8 deletes whole CJK codepoints and applySettingsObj normalizes field
     try std.testing.expectEqualStrings("required", conf.hardware_decode);
     try std.testing.expectEqualStrings("vulkan", conf.preferred_decoder);
     try std.testing.expect(conf.pause_on_maximized);
+
+    try std.testing.expect(paletteScore("pause", "Pause wallpaper", "space").? > 0);
+    try std.testing.expect(paletteScore("星夜", "星夜流樱_wallpaper.mp4", "video").? >= 1800);
+    try std.testing.expectEqual(@as(?i32, null), paletteScore("xyznotfound", "Pause wallpaper", "space"));
 }

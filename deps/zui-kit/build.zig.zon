@@ -1,0 +1,22 @@
+// Copyright (c) 2026 Bintis@Xiryn
+// SPDX-License-Identifier: MIT
+.{
+    .name = .zui_kit,
+    .version = "0.1.0",
+    .fingerprint = 0x2e0287aba4550eab,
+    .minimum_zig_version = "0.17.1",
+    .dependencies = .{
+        .zui = .{ .path = "../zui", .lazy = true },
+    },
+    .paths = .{
+        "LICENSE",
+        "README.md",
+        "README.ja.md",
+        "README.zh-CN.md",
+        "SPEC.md",
+        "build.zig",
+        "build.zig.zon",
+        "build-support",
+        "src",
+    },
+}

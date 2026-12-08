@@ -17,6 +17,7 @@ const icons = @import("icons.zig");
 const self_test = @import("self_test.zig");
 const grid_mod = @import("grid.zig");
 const virtual = @import("virtual.zig");
+const tray_bridge = @import("tray_bridge.zig");
 const TAG_WAYLAND: u64 = 1;
 const TAG_IPC: u64 = 2;
 const TAG_RETRY: u64 = 3;
@@ -24,6 +25,7 @@ const TAG_SIGNAL: u64 = 4;
 const TAG_LIVE: u64 = 5;
 const TAG_IDLE: u64 = 6;
 const TAG_SUB: u64 = 7;
+const TAG_TRAY: u64 = 8;
 extern "c" fn setenv(name: [*:0]const u8, val: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern "c" fn flock(fd: c_int, op: c_int) c_int;
@@ -404,6 +406,17 @@ pub fn main(init: std.process.Init) !u8 {
     if (st.prefs.window_maximized and dump_layout_path == null) win.setMaximized(true);
     const worker = try ipc_worker.IpcWorker.spawn(gpa, init.io, st.socket_path, st.config_path, st.lang);
     defer worker.deinit();
+    var app_icon = decodeAppIcon(gpa, init.environ_map);
+    defer if (app_icon) |*ic| {
+        gpa.free(ic.rgba);
+        app_icon = null;
+    };
+    if (app_icon) |ic| tray_bridge.setAppIconPremul(gpa, init.io, ic.rgba, ic.width, ic.height);
+    const tray: ?*tray_bridge.TrayBridge = if (dump_layout_path == null)
+        tray_bridge.TrayBridge.spawn(gpa, init.io, st.lang) catch null
+    else
+        null;
+    defer if (tray) |tb| tb.deinit();
     worker.enqueue(.{ .kind = .refresh_all, .urgent = true });
     if (st.persona == .user) worker.enqueue(.{ .kind = .query_service, .urgent = false });
     var lp = try loop.Loop.init();
@@ -418,6 +431,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer _ = linux.close(sig_fd);
     try lp.add(win.fd(), linux.EPOLL.IN, TAG_WAYLAND);
     try lp.add(worker.wake_fd, linux.EPOLL.IN, TAG_IPC);
+    if (tray) |tb| try lp.add(tb.wake_fd, linux.EPOLL.IN, TAG_TRAY);
     try lp.add(retry_tfd, linux.EPOLL.IN, TAG_RETRY);
     try lp.add(live_tfd, linux.EPOLL.IN, TAG_LIVE);
     try lp.add(idle_tfd, linux.EPOLL.IN, TAG_IDLE);
@@ -438,6 +452,9 @@ pub fn main(init: std.process.Init) !u8 {
             applyReply(gpa, &st, win, worker, rep, now_ns);
             win.dirty = true;
         }
+        if (replies.items.len > 0) {
+            if (tray) |tb| tb.updateStatus(st.paused, st.lang, st.currentMediaPath(), st.fps);
+        }
         replies.clearRetainingCapacity();
         if (win.pending_events.items.len > 0) {
             syncWindowScrollDrifts(&st, win, now_ns);
@@ -451,7 +468,14 @@ pub fn main(init: std.process.Init) !u8 {
                 const frame_ns = loop.monoNs();
                 const at = win.atlas.?;
                 if (!icon_uploaded) {
-                    uploadAppIcon(gpa, at, init.environ_map);
+                    if (app_icon) |ic| {
+                        uploadDecodedIcon(at, ic);
+                        gpa.free(ic.rgba);
+                        app_icon = null;
+                    } else if (decodeAppIcon(gpa, init.environ_map)) |ic| {
+                        uploadDecodedIcon(at, ic);
+                        gpa.free(ic.rgba);
+                    }
                     icon_uploaded = true;
                 }
                 const scene = cv.scene(0);
@@ -627,6 +651,34 @@ pub fn main(init: std.process.Init) !u8 {
                         }
                     }
                 },
+                TAG_TRAY => {
+                    if (tray) |tb| {
+                        var t_acts: [16]tray_bridge.TrayAction = undefined;
+                        const tn = tb.drainActions(&t_acts);
+                        for (t_acts[0..tn]) |act| switch (act) {
+                            .toggle_pause => worker.enqueue(.{ .kind = if (st.paused) .resume_play else .pause, .urgent = true }),
+                            .next_wallpaper => worker.enqueue(.{ .kind = .next, .urgent = true }),
+                            .prev_wallpaper => {
+                                if (st.history.items.len > 0) {
+                                    worker.enqueue(.{ .kind = .apply_wallpaper, .arg1 = st.history.pop().?, .urgent = true });
+                                } else {
+                                    setToast(&st, .no_history);
+                                    win.dirty = true;
+                                }
+                            },
+                            .rescan => {
+                                st.invalidateThumbs();
+                                worker.enqueue(.{ .kind = .rescan, .urgent = true });
+                            },
+                            .open_settings => {
+                                st.page = .settings;
+                                win.dirty = true;
+                            },
+                            .show_window => win.dirty = true,
+                            .quit => win.open = false,
+                        };
+                    }
+                },
                 else => {},
             }
         }
@@ -643,7 +695,7 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
-fn uploadAppIcon(gpa: std.mem.Allocator, at: *zui.Atlas, env: *const std.process.Environ.Map) void {
+fn decodeAppIcon(gpa: std.mem.Allocator, env: *const std.process.Environ.Map) ?icons.DecodedPng {
     var exe_buf: [512]u8 = undefined;
     var rel_buf: [600]u8 = undefined;
     var xdg_buf: [600]u8 = undefined;
@@ -672,17 +724,19 @@ fn uploadAppIcon(gpa: std.mem.Allocator, at: *zui.Atlas, env: *const std.process
         const p = opt_p orelse continue;
         const bytes = core.pathguard.readFileAlloc(gpa, p, 512 * 1024) catch continue;
         defer gpa.free(bytes);
-        const img = icons.decodePngPremul(gpa, bytes) catch continue;
-        defer gpa.free(img.rgba);
-        at.picture("app:liuguang-icon", .{
-            .format = .rgba8,
-            .width = img.width,
-            .height = img.height,
-            .bytes = img.rgba,
-            .mips = false,
-        }) catch {};
-        return;
+        return icons.decodePngPremul(gpa, bytes) catch continue;
     }
+    return null;
+}
+
+fn uploadDecodedIcon(at: *zui.Atlas, img: icons.DecodedPng) void {
+    at.picture("app:liuguang-icon", .{
+        .format = .rgba8,
+        .width = img.width,
+        .height = img.height,
+        .bytes = img.rgba,
+        .mips = false,
+    }) catch {};
 }
 
 fn syncWindowScrollDrifts(st: *const state_mod.AppState, win: *window_mod.Window, now_ns: u64) void {
@@ -807,20 +861,57 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
         },
         .key => |k| {
             win.dirty = true;
+            if (k.ctrl and (k.sym == 'k' or k.sym == 'K')) {
+                st.show_palette = !st.show_palette;
+                if (st.show_palette) {
+                    st.palette_len = 0;
+                    st.palette_sel = 0;
+                    st.focused = .palette;
+                    st.open_dropdown = 0;
+                    st.ctx_menu_idx = null;
+                    st.show_telemetry = false;
+                } else if (st.focused == .palette) {
+                    st.clearFocus();
+                }
+                return;
+            }
             if (k.ctrl and (k.sym == 'f' or k.sym == 'F')) {
+                st.show_palette = false;
                 st.page = .library;
                 st.focused = .search;
                 st.search_focused = true;
                 return;
             }
             if (k.sym == 0xff1b) {
-                if (st.confirm_delete_playlist) st.confirm_delete_playlist = false else if (st.show_shortcuts) st.show_shortcuts = false else if (st.show_about_modal) st.show_about_modal = false else if (st.open_dropdown != 0) st.open_dropdown = 0 else if (st.ctx_menu_idx != null) st.ctx_menu_idx = null else if (st.show_telemetry) st.show_telemetry = false else if (st.search_len > 0) {
+                if (st.show_palette) {
+                    st.show_palette = false;
+                } else if (st.confirm_delete_playlist) st.confirm_delete_playlist = false else if (st.show_shortcuts) st.show_shortcuts = false else if (st.show_about_modal) st.show_about_modal = false else if (st.open_dropdown != 0) st.open_dropdown = 0 else if (st.ctx_menu_idx != null) st.ctx_menu_idx = null else if (st.show_telemetry) st.show_telemetry = false else if (st.search_len > 0) {
                     st.search_len = 0;
                     st.rebuildFiltered();
                 }
                 flushSettingsFocus(st, worker);
                 st.clearFocus();
                 return;
+            }
+            if (st.show_palette) {
+                var entries: [8]state_mod.PaletteEntry = undefined;
+                var q_buf: [256]u8 = undefined;
+                const q = st.formatInputWithPreedit(.palette, st.palette_buf[0..st.palette_len], &q_buf);
+                const cnt = state_mod.collectPaletteEntries(st, q, &entries);
+                if (k.sym == 0xff52) {
+                    if (st.palette_sel > 0) st.palette_sel -= 1;
+                    return;
+                } else if (k.sym == 0xff54) {
+                    if (cnt > 0 and st.palette_sel + 1 < cnt) st.palette_sel += 1;
+                    return;
+                } else if (k.sym == 0xff0d) {
+                    if (cnt > 0 and st.palette_sel < cnt) {
+                        executePaletteAction(st, win, worker, entries[st.palette_sel].action);
+                    }
+                    st.show_palette = false;
+                    st.clearFocus();
+                    return;
+                }
             }
             if (k.sym == 0xffbe) {
                 st.show_shortcuts = !st.show_shortcuts;
@@ -899,10 +990,25 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
             }
             st.open_dropdown = 0;
             if (p.id != pages.ID_LIB_SEARCH and p.id != pages.ID_SET_SRC_PATH and p.id != pages.ID_PL_NAME_INPUT and
-                p.id != pages.ID_SET_GAMES_INPUT and p.id != pages.ID_SET_IGNORE_INPUT)
+                p.id != pages.ID_SET_GAMES_INPUT and p.id != pages.ID_SET_IGNORE_INPUT and p.id != pages.ID_PAL_INPUT)
             {
                 flushSettingsFocus(st, worker);
                 st.clearFocus();
+            }
+            if (p.id == pages.ID_PAL_INPUT) {
+                st.focused = .palette;
+                return;
+            }
+            if (p.id >= pages.ID_PAL_ITEM_BASE and p.id < pages.ID_PAL_ITEM_BASE + 8) {
+                const pick = p.id - pages.ID_PAL_ITEM_BASE;
+                var entries: [8]state_mod.PaletteEntry = undefined;
+                var q_buf: [256]u8 = undefined;
+                const q = st.formatInputWithPreedit(.palette, st.palette_buf[0..st.palette_len], &q_buf);
+                const cnt = state_mod.collectPaletteEntries(st, q, &entries);
+                if (pick < cnt) executePaletteAction(st, win, worker, entries[pick].action);
+                st.show_palette = false;
+                st.clearFocus();
+                return;
             }
             if (p.id != pages.ID_HDR_FPS) st.show_telemetry = false;
             if (p.id >= pages.ID_PL_ENT_DEL_BASE) {
@@ -1307,6 +1413,7 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 pages.ID_SET_ABOUT, pages.ID_ABOUT_DIALOG => st.show_about_modal = true,
                 pages.ID_ABOUT_SHORTCUTS => st.show_shortcuts = true,
                 pages.ID_MODAL_CLOSE => {
+                    st.show_palette = false;
                     st.show_shortcuts = false;
                     st.show_about_modal = false;
                     st.confirm_delete_playlist = false;
@@ -1502,6 +1609,7 @@ fn focusedBuf(st: *state_mod.AppState) ?struct { buf: []u8, len: *usize } {
         .pl_name => .{ .buf = &st.pl_name_buf, .len = &st.pl_name_len },
         .game_procs => .{ .buf = &st.games_buf, .len = &st.games_len },
         .game_ignore => .{ .buf = &st.ignore_buf, .len = &st.ignore_len },
+        .palette => .{ .buf = &st.palette_buf, .len = &st.palette_len },
         .none => null,
     };
 }
@@ -1513,6 +1621,8 @@ fn appendFocusedText(st: *state_mod.AppState, txt: []const u8) void {
     fb.len.* += if (std.fmt.bufPrint(fb.buf[fb.len.*..][0..n], "{s}", .{txt[0..n]})) |s| s.len else |_| 0;
     if (st.focused == .search) st.rebuildFiltered() else if (st.focused == .pl_name) {
         st.playlist_dirty = true;
+    } else if (st.focused == .palette) {
+        st.palette_sel = 0;
     }
 }
 fn popFocusedText(st: *state_mod.AppState) void {
@@ -1520,6 +1630,8 @@ fn popFocusedText(st: *state_mod.AppState) void {
     state_mod.popUtf8(fb.buf, fb.len);
     if (st.focused == .search) st.rebuildFiltered() else if (st.focused == .pl_name) {
         st.playlist_dirty = true;
+    } else if (st.focused == .palette) {
+        st.palette_sel = 0;
     }
 }
 fn clearFocusedText(st: *state_mod.AppState) void {
@@ -1527,6 +1639,51 @@ fn clearFocusedText(st: *state_mod.AppState) void {
     fb.len.* = 0;
     if (st.focused == .search) st.rebuildFiltered() else if (st.focused == .pl_name) {
         st.playlist_dirty = true;
+    } else if (st.focused == .palette) {
+        st.palette_sel = 0;
+    }
+}
+fn executePaletteAction(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_worker.IpcWorker, action: state_mod.PaletteAction) void {
+    switch (action) {
+        .toggle_pause => worker.enqueue(.{ .kind = if (st.paused) .resume_play else .pause, .urgent = true }),
+        .next_wallpaper => worker.enqueue(.{ .kind = .next, .urgent = true }),
+        .prev_wallpaper => {
+            if (st.history.items.len > 0) {
+                worker.enqueue(.{ .kind = .apply_wallpaper, .arg1 = st.history.pop().?, .urgent = true });
+            } else setToast(st, .no_history);
+        },
+        .rescan => {
+            st.invalidateThumbs();
+            worker.enqueue(.{ .kind = .rescan, .urgent = true });
+        },
+        .toggle_view => {
+            st.prefs.view = if (std.mem.eql(u8, st.prefs.view, "grid")) "list" else "grid";
+            st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
+        },
+        .toggle_frosted => {
+            st.prefs.frosted_glass = !st.prefs.frosted_glass;
+            st.pal.frosted = st.prefs.frosted_glass;
+            win.setFrostedGlass(st.prefs.frosted_glass);
+            st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
+        },
+        .toggle_layer => {
+            st.config.display_layer = if (std.ascii.eqlIgnoreCase(st.config.display_layer, "background")) "bottom" else "background";
+            commitSettingsLive(st, worker);
+        },
+        .open_page => |p| st.page = p,
+        .show_shortcuts => st.show_shortcuts = true,
+        .apply_media => |idx| {
+            if (idx < st.media.items.len) {
+                const item = &st.media.items[idx];
+                st.setSelected(item.id);
+                if (std.mem.eql(u8, item.compat, "unsupported")) {
+                    setToast(st, .media_unsupported);
+                    return;
+                }
+                if (st.currentMediaPath()) |cp| st.pushHistory(cp);
+                worker.enqueueArgs(.apply_wallpaper, item.path, st.targetOutput(), .{ .urgent = true });
+            }
+        },
     }
 }
 fn flushSettingsFocus(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker) void {
@@ -2065,5 +2222,6 @@ test {
     _ = grid_mod;
     _ = virtual;
     _ = state_mod;
+    _ = tray_bridge;
     _ = @import("theme.zig");
 }

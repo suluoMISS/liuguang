@@ -33,7 +33,16 @@ echo "完成：$out_dir/liuguang-gui"
 if [[ "$do_install" == 1 ]]; then
     bin_dir="$HOME/.local/bin"
     app_dir="$HOME/.local/share/applications"
-    mkdir -p "$bin_dir" "$app_dir"
+    icon_dir="$HOME/.local/share/icons/hicolor"
+    mkdir -p "$bin_dir" "$app_dir" "$icon_dir/scalable/apps"
     install -m0755 "$out_dir/liuguang-gui" "$bin_dir/liuguang-gui"
     [[ -f "$repo/packaging/liuguang-gui.desktop" ]] && install -m0644 "$repo/packaging/liuguang-gui.desktop" "$app_dir/liuguang-gui.desktop"
+    [[ -f "$repo/packaging/icons/liuguang.svg" ]] && install -m0644 "$repo/packaging/icons/liuguang.svg" "$icon_dir/scalable/apps/liuguang.svg"
+    for size in 16 24 32 48 64 128 256 512; do
+        src_png="$repo/packaging/icons/liuguang-$size.png"
+        if [[ -f "$src_png" ]]; then
+            mkdir -p "$icon_dir/${size}x${size}/apps"
+            install -m0644 "$src_png" "$icon_dir/${size}x${size}/apps/liuguang.png"
+        fi
+    done
 fi

@@ -1,5 +1,6 @@
 // Copyright (c) 2026 Bintis@Xiryn
 // SPDX-License-Identifier: MIT
+const builtin = @import("builtin");
 const std = @import("std");
 const vk = @import("vulkan");
 const system = @import("window_system.zig");
@@ -135,6 +136,10 @@ pub const Device = struct {
     memory: vk.VkPhysicalDeviceMemoryProperties,
     present_regions: bool,
     compressed: bool,
+    import_dmabuf: bool = false,
+    import_win32: bool = false,
+    import_metal: bool = false,
+    max_image_dim: u32 = 4096,
     tick: f64,
     capabilities: ?Pfn("GetPhysicalDeviceSurfaceCapabilities2KHR") = null,
     exporting: ?ExportCalls = null,
@@ -249,7 +254,14 @@ pub const Device = struct {
         const exportable = for (exports) |name| {
             if (!has(known, name)) break false;
         } else true;
-        var extensions: [8][*c]const u8 = @splat("VK_KHR_swapchain");
+        const can_dmabuf = builtin.os.tag == .linux and
+            has(known, "VK_EXT_external_memory_dma_buf") and
+            has(known, "VK_KHR_external_memory_fd");
+        const can_win32 = builtin.os.tag == .windows and
+            has(known, "VK_KHR_external_memory_win32");
+        const can_metal = builtin.os.tag == .macos and
+            has(known, "VK_EXT_metal_objects");
+        var extensions: [16][*c]const u8 = @splat("VK_KHR_swapchain");
         var extension_count: u32 = 1;
         const optional = [_][:0]const u8{
             "VK_KHR_incremental_present",
@@ -262,10 +274,32 @@ pub const Device = struct {
             extensions[extension_count] = name;
             extension_count += 1;
         }
-        if (exportable) for (exports) |name| {
-            extensions[extension_count] = name;
+        if (exportable) {
+            for (exports) |name| {
+                extensions[extension_count] = name;
+                extension_count += 1;
+            }
+        } else if (can_dmabuf) {
+            for ([_][:0]const u8{
+                "VK_EXT_external_memory_dma_buf",
+                "VK_KHR_external_memory_fd",
+            }) |name| {
+                extensions[extension_count] = name;
+                extension_count += 1;
+            }
+            if (has(known, "VK_EXT_image_drm_format_modifier")) {
+                extensions[extension_count] = "VK_EXT_image_drm_format_modifier";
+                extension_count += 1;
+            }
+        }
+        if (can_win32) {
+            extensions[extension_count] = "VK_KHR_external_memory_win32";
             extension_count += 1;
-        };
+        }
+        if (can_metal) {
+            extensions[extension_count] = "VK_EXT_metal_objects";
+            extension_count += 1;
+        }
         var offered: vk.VkPhysicalDeviceFeatures = undefined;
         i.vkGetPhysicalDeviceFeatures(physical, &offered);
         const features = vk.VkPhysicalDeviceFeatures{
@@ -313,6 +347,10 @@ pub const Device = struct {
             .memory = undefined,
             .present_regions = regions,
             .compressed = offered.textureCompressionBC != 0,
+            .import_dmabuf = can_dmabuf,
+            .import_win32 = can_win32,
+            .import_metal = can_metal,
+            .max_image_dim = properties.limits.maxImageDimension2D,
             .tick = properties.limits.timestampPeriod,
             .capabilities = if (swapchain_maintained) @ptrCast(capabilities_call) else null,
             .exporting = if (exportable) export_calls else null,

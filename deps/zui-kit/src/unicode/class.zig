@@ -1,0 +1,45 @@
+// Copyright (c) 2026 Bintis@Xiryn
+// SPDX-License-Identifier: MIT
+
+pub const Class = enum {
+    other,
+    control,
+    cr,
+    lf,
+    prepend,
+    spacing_mark,
+    l,
+    v,
+    t,
+    lv,
+    lvt,
+    regional_indicator,
+    extend,
+    extend_incb,
+    linker,
+    zwj,
+    consonant,
+    pictographic,
+};
+
+pub const Word = enum {
+    other,
+    cr,
+    lf,
+    newline,
+    extend,
+    zwj,
+    regional_indicator,
+    format,
+    katakana,
+    hebrew_letter,
+    aletter,
+    single_quote,
+    double_quote,
+    mid_num_let,
+    mid_letter,
+    mid_num,
+    numeric,
+    extend_num_let,
+    wseg_space,
+};

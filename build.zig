@@ -162,6 +162,71 @@ fn buildZuiModule(
     return zui_mod;
 }
 
+fn buildZuiKitModule(
+    b: *Build,
+    target: Build.ResolvedTarget,
+    optimize: std.builtin.Optimize,
+    zui_mod: *Build.Module,
+) *Build.Module {
+    const kit_opts = b.addOptions();
+    kit_opts.addOption(bool, "lean", false);
+    kit_opts.addOption(bool, "glass", true);
+    kit_opts.addOption(bool, "surfaces", false);
+    kit_opts.addOption(bool, "rich_text", false);
+    kit_opts.addOption(bool, "markdown", false);
+    kit_opts.addOption(bool, "code_view", false);
+    kit_opts.addOption(bool, "diff_view", false);
+    kit_opts.addOption(bool, "terminal", false);
+    kit_opts.addOption(bool, "charts", false);
+    kit_opts.addOption(bool, "overlays_extra", true);
+    kit_opts.addOption(bool, "widgets_extra", false);
+    kit_opts.addOption(bool, "image_formats", false);
+    kit_opts.addOption(bool, "webview_multi", false);
+    const kit_options_mod = kit_opts.createModule();
+
+    const loop_mod = b.createModule(.{
+        .root_source_file = b.path("deps/zui-kit/src/loop/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const unicode_mod = b.createModule(.{
+        .root_source_file = b.path("deps/zui-kit/src/unicode/unicode.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const values_mod = b.createModule(.{
+        .root_source_file = b.path("deps/zui-kit/src/values/root.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const environ_mod = b.createModule(.{
+        .root_source_file = b.path("deps/zui-kit/src/platform/environ.zig"),
+        .target = target,
+        .optimize = optimize,
+    });
+    const dbus_mod = b.createModule(.{
+        .root_source_file = b.path("deps/zui-kit/src/dbus/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .imports = &.{.{ .name = "loop", .module = loop_mod }},
+    });
+    return b.createModule(.{
+        .root_source_file = b.path("deps/zui-kit/src/root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = true,
+        .imports = &.{
+            .{ .name = "zui", .module = zui_mod },
+            .{ .name = "kit_options", .module = kit_options_mod },
+            .{ .name = "loop", .module = loop_mod },
+            .{ .name = "dbus", .module = dbus_mod },
+            .{ .name = "unicode", .module = unicode_mod },
+            .{ .name = "environ", .module = environ_mod },
+            .{ .name = "values", .module = values_mod },
+        },
+    });
+}
+
 fn makeProtoTranslate(
     b: *Build,
     header_path: []const u8,
@@ -239,6 +304,7 @@ pub fn build(b: *Build) void {
     }
     if (build_gui) {
         const zui_mod = buildZuiModule(b, target, optimize);
+        const kit_mod = buildZuiKitModule(b, target, optimize, zui_mod);
         const c_gui = makeProtoTranslate(b, "src/c_gui.h", &gui_protocols, &gui_libs, target, optimize);
         const gui_mod = b.createModule(.{
             .root_source_file = b.path("src/gui/main.zig"),
@@ -246,7 +312,12 @@ pub fn build(b: *Build) void {
             .optimize = if (optimize == .fast) .small else optimize,
             .strip = optimize != .debug,
             .link_libc = true,
-            .imports = &.{ .{ .name = "core", .module = core_mod }, .{ .name = "zui", .module = zui_mod }, .{ .name = "c", .module = c_gui.mod } },
+            .imports = &.{
+                .{ .name = "core", .module = core_mod },
+                .{ .name = "zui", .module = zui_mod },
+                .{ .name = "zui_kit", .module = kit_mod },
+                .{ .name = "c", .module = c_gui.mod },
+            },
         });
         addPkgConfig(b, null, gui_mod, &gui_libs);
         for (c_gui.sources) |s| gui_mod.addCSourceFile(.{ .file = s, .flags = &.{"-std=c11"} });

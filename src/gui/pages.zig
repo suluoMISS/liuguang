@@ -120,10 +120,12 @@ pub const ID_SET_PREF_DECODER: u32 = 139;
 pub const ID_PL_CONFIRM_DELETE: u32 = 140;
 pub const ID_LIB_EMPTY_ACTION: u32 = 141;
 pub const ID_SET_MAXIMIZED: u32 = 142;
+pub const ID_PAL_INPUT: u32 = 144;
 pub const ID_PL_ROW_BASE: u32 = 500;
 pub const ID_SET_SRC_REFRESH_BASE: u32 = 1300;
 pub const ID_SET_SRC_DELETE_BASE: u32 = 1400;
 pub const ID_DD_ITEM_BASE: u32 = 1600;
+pub const ID_PAL_ITEM_BASE: u32 = 1800;
 pub const ID_SCROLLBAR_BASE: u32 = virtual.ID_SCROLLBAR_BASE;
 pub const ID_CARD_BASE: u32 = 10000;
 pub const ID_CARD_FAV_BASE: u32 = 20000;
@@ -175,6 +177,7 @@ pub fn buildAll(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, now_ns: u
     if (st.confirm_delete_playlist) buildConfirmDeletePlaylistModal(ui, st, w, h);
     if (st.show_shortcuts) buildShortcutsModal(ui, st, w, h);
     if (st.show_about_modal) buildAboutModal(ui, st, w, h);
+    if (st.show_palette) buildCommandPalette(ui, st, w, h);
 }
 
 fn buildSidebar(ui: *Ui, st: *const AppState, sw: f32, h: f32) void {
@@ -355,6 +358,9 @@ fn buildLibraryPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: f
         buildMondrianGrid(ui, st, worker, wall, now_ns);
     } else {
         buildListWall(ui, st, worker, wall, now_ns);
+    }
+    if (st.filtered.items.len > 0 and st.scrollPtr(.lib).currentAt(now_ns) > 2.0) {
+        ui.scrollEdgeBlur(.{ .x = wall.x, .y = wall.y, .w = wall.w, .h = 18.0 }, true, st.pal.windowBg());
     }
     if (st.prefs.show_details) {
         buildDetailsPane(ui, st, worker, cx + left_w, det_w, h, now_ns);
@@ -1256,7 +1262,7 @@ fn buildAboutPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u64)
     const card_y: f32 = 262.0;
     ui.rectBorder(.{ .x = card_x, .y = card_y, .w = card_w, .h = 343 }, 10.0, st.pal.adwCardBg(), theme.rgba(0xffffff, 0.07), 1.0);
     const rows = [_][2][]const u8{
-        .{ st.t("界面版本", "UI Version"), core.version ++ " (ZUI / Vulkan 1.3)" },
+        .{ st.t("界面版本", "UI Version"), core.version ++ " (ZUI 0.1.2 + zui-kit 0.1.0 / Vulkan 1.3)" },
         .{ st.t("构建", "Build"), st.t("Zig 0.17.1 ReleaseFast · 零拷贝架构", "Zig 0.17.1 ReleaseFast · Zero-copy architecture") },
         .{ st.t("仓库", "Repository"), "https://github.com/suluoMISS/liuguang" },
         .{ st.t("运行时", "Runtime"), if (st.persona == .user) st.t("用户桌面会话（user）", "User desktop session (user)") else st.t("系统服务（system）", "System service (system)") },
@@ -1287,7 +1293,8 @@ fn buildTelemetryPopover(ui: *Ui, st: *const AppState, cx: f32) void {
     const r: zui.Rect = .{ .x = cx + 130, .y = 48, .w = 310, .h = 158 };
     ui.registerHit(ID_MODAL_BACKDROP, "popover", "telemetry", r);
     ui.scene.item(0, .{ .shadow = .{ .rect = r, .radii = @splat(10), .shadow = .{ .color = theme.rgba(0x000000, 0.5), .offset = .{ 0, 8 }, .blur = 20, .spread = 0 } } });
-    ui.rectBorder(r, 10, theme.rgba(0x161923, 0.96), theme.rgba(0xffffff, 0.12), 1.0);
+    ui.liquidGlass(r, 10, theme.rgba(0x141724, 0.62), 0.35, 0.0);
+    ui.rectBorder(r, 10, theme.rgba(0x161923, 0.78), theme.rgba(0xffffff, 0.16), 1.0);
     ui.label(.{ .x = r.x + 14, .y = r.y + 10, .w = r.w - 28, .h = 20 }, st.t("播放状态与性能", "Playback & Performance"), 13.0, .bold, .start, theme.Palette.textPrimary());
     ui.divider(r.x + 12, r.y + 36, r.w - 24, 1, theme.Palette.divider());
     var b1: [96]u8 = undefined;
@@ -1481,7 +1488,8 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
         above_y;
     const r: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.scene.item(0, .{ .shadow = .{ .rect = r, .radii = @splat(10), .shadow = .{ .color = theme.rgba(0x000000, 0.55), .offset = .{ 0, 8 }, .blur = 22, .spread = 0 } } });
-    ui.rectBorder(r, 10, theme.rgba(0x161a26, 0.98), theme.rgba(0xffffff, 0.14), 1.0);
+    ui.liquidGlass(r, 10, theme.rgba(0x141726, 0.64), 0.30, 0.0);
+    ui.rectBorder(r, 10, theme.rgba(0x161a26, 0.80), theme.rgba(0xffffff, 0.16), 1.0);
     for (0..count) |i| {
         const item_id = ID_DD_ITEM_BASE + @as(u32, @intCast(i));
         const er: zui.Rect = .{ .x = mx + 6.0, .y = my + 6.0 + @as(f32, @floatFromInt(i)) * row_h, .w = mw - 12.0, .h = row_h - 2.0 };
@@ -1511,7 +1519,8 @@ fn buildContextMenu(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     const my = std.math.clamp(st.ctx_menu_y, 8, h - mh - 8);
     const r: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.scene.item(0, .{ .shadow = .{ .rect = r, .radii = @splat(10), .shadow = .{ .color = theme.rgba(0x000000, 0.55), .offset = .{ 0, 8 }, .blur = 22, .spread = 0 } } });
-    ui.rectBorder(r, 10, theme.rgba(0x161a26, 0.98), theme.rgba(0xffffff, 0.14), 1.0);
+    ui.liquidGlass(r, 10, theme.rgba(0x141726, 0.64), 0.30, 0.0);
+    ui.rectBorder(r, 10, theme.rgba(0x161a26, 0.80), theme.rgba(0xffffff, 0.16), 1.0);
     const entries = [_]struct { id: u32, txt: []const u8 }{
         .{ .id = ID_CTX_APPLY, .txt = st.t("应用壁纸", "Apply wallpaper") },
         .{ .id = ID_CTX_PIN, .txt = st.t("只放这一项（锁定）", "Pin this wallpaper") },
@@ -1556,7 +1565,8 @@ fn buildConfirmDeletePlaylistModal(ui: *Ui, st: *const AppState, w: f32, h: f32)
     const modal: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.registerHit(ID_MODAL_BACKDROP, "modal", st.t("删除确认", "Confirm delete"), modal);
     ui.scene.item(0, .{ .shadow = .{ .rect = modal, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.6), .offset = .{ 0, 14 }, .blur = 32, .spread = 0 } } });
-    ui.rectBorder(modal, 14, theme.rgba(0x161924, 0.98), theme.rgba(0xe05561, 0.38), 1.0);
+    ui.liquidGlass(modal, 14, theme.rgba(0x161924, 0.68), 0.35, 0.0);
+    ui.rectBorder(modal, 14, theme.rgba(0x161924, 0.82), theme.rgba(0xe05561, 0.42), 1.0);
     ui.label(.{ .x = mx + 22, .y = my + 20, .w = mw - 44, .h = 24 }, st.t("删除播放列表？", "Delete playlist?"), 16.5, .bold, .start, theme.Palette.textPrimary());
     const pl_name = if (st.selected_playlist_idx) |pi| (if (pi < st.playlists.items.len) st.playlists.items[pi].name else "") else "";
     var mbuf: [192]u8 = undefined;
@@ -1582,10 +1592,11 @@ fn buildAboutModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     const modal: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.registerHit(ID_MODAL_BACKDROP, "modal", st.t("关于窗口", "About"), modal);
     ui.scene.item(0, .{ .shadow = .{ .rect = modal, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.6), .offset = .{ 0, 14 }, .blur = 32, .spread = 0 } } });
-    ui.rectBorder(modal, 14, theme.rgba(0x161924, 0.98), theme.rgba(0xffffff, 0.12), 1.0);
+    ui.liquidGlass(modal, 14, theme.rgba(0x161924, 0.68), 0.35, 0.0);
+    ui.rectBorder(modal, 14, theme.rgba(0x161924, 0.82), theme.rgba(0xffffff, 0.16), 1.0);
     _ = ui.picture("app:liuguang-icon", .{ .x = mx + mw * 0.5 - 36, .y = my + 28, .w = 72, .h = 72 }, .contain, 16);
     ui.label(.{ .x = mx, .y = my + 112, .w = mw, .h = 28 }, st.t("流光 Liuguang", "Liuguang"), 20.0, .bold, .center, theme.Palette.textPrimary());
-    ui.label(.{ .x = mx, .y = my + 144, .w = mw, .h = 20 }, st.t("版本 " ++ core.version ++ " · ZUI / Vulkan 1.3 · Zig 0.17.1", "Version " ++ core.version ++ " · ZUI / Vulkan 1.3 · Zig 0.17.1"), 12.0, .regular, .center, theme.Palette.textMuted());
+    ui.label(.{ .x = mx, .y = my + 144, .w = mw, .h = 20 }, st.t("版本 " ++ core.version ++ " · ZUI 0.1.2 + zui-kit 0.1.0 · Vulkan 1.3", "Version " ++ core.version ++ " · ZUI 0.1.2 + zui-kit 0.1.0 · Vulkan 1.3"), 11.5, .regular, .center, theme.Palette.textMuted());
     ui.label(.{ .x = mx + 24, .y = my + 182, .w = mw - 48, .h = 20 }, st.t("零拷贝 Wayland 动态壁纸引擎与控制面板", "Zero-copy Wayland live wallpaper engine & control panel"), 12.5, .regular, .center, theme.Palette.textPrimary());
     ui.label(.{ .x = mx + 24, .y = my + 210, .w = mw - 48, .h = 18 }, "MIT License · https://github.com/suluoMISS/liuguang", 11.5, .regular, .center, st.pal.accent(1.0));
     ui.button(ID_MODAL_CLOSE, .{ .x = mx + mw * 0.5 - 52, .y = my + mh - 54, .w = 104, .h = 34 }, st.t("关闭", "Close"), 8, false);
@@ -1608,7 +1619,8 @@ fn drawSettingsTextRow(ui: *Ui, st: *AppState, field: state_mod.FocusedField, ti
 fn buildToast(ui: *Ui, cx: f32, cw: f32, h: f32, msg: []const u8) void {
     const tw: f32 = 380;
     const r: zui.Rect = .{ .x = cx + (cw - tw) * 0.5, .y = h - 64, .w = tw, .h = 38 };
-    ui.rectBorder(r, 19, theme.rgba(0x1b2030, 0.94), theme.rgba(0xffffff, 0.14), 1.0);
+    ui.liquidGlass(r, 19, theme.rgba(0x1b2030, 0.68), 0.35, 0.0);
+    ui.rectBorder(r, 19, theme.rgba(0x1b2030, 0.78), theme.rgba(0xffffff, 0.18), 1.0);
     ui.label(r, msg, 12.5, .medium, .center, theme.Palette.textPrimary());
 }
 
@@ -1616,13 +1628,14 @@ fn buildShortcutsModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     ui.rectFill(.{ .x = 0, .y = 0, .w = w, .h = h }, 0, theme.rgba(0x05070c, 0.58));
     ui.registerHit(ID_MODAL_CLOSE, "scrim", st.t("关闭快捷键", "Close shortcuts"), .{ .x = 0, .y = 0, .w = w, .h = h });
     const mw: f32 = 520;
-    const mh: f32 = 480;
+    const mh: f32 = 520;
     const mx = (w - mw) * 0.5;
     const my = (h - mh) * 0.5;
     const modal: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.registerHit(ID_MODAL_BACKDROP, "modal", st.t("快捷键", "Keyboard Shortcuts"), modal);
     ui.scene.item(0, .{ .shadow = .{ .rect = modal, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.6), .offset = .{ 0, 14 }, .blur = 32, .spread = 0 } } });
-    ui.rectBorder(modal, 14, theme.rgba(0x161924, if (st.pal.frosted) 0.88 else 0.98), theme.rgba(0xffffff, 0.12), 1.0);
+    ui.liquidGlass(modal, 14, theme.rgba(0x161924, 0.66), 0.35, 0.0);
+    ui.rectBorder(modal, 14, theme.rgba(0x161924, if (st.pal.frosted) 0.76 else 0.84), theme.rgba(0xffffff, 0.16), 1.0);
     ui.label(.{ .x = mx + 24, .y = my + 20, .w = 240, .h = 26 }, st.t("快捷键", "Keyboard Shortcuts"), 18.0, .bold, .start, theme.Palette.textPrimary());
     ui.label(.{ .x = mx + 24, .y = my + 48, .w = mw - 80, .h = 18 }, st.t("在这些按键之外，卡片上单击即应用", "Beyond these keys, clicking any card applies it immediately"), 12.0, .regular, .start, theme.Palette.textMuted());
     const cr: zui.Rect = .{ .x = mx + mw - 44, .y = my + 18, .w = 26, .h = 26 };
@@ -1632,7 +1645,7 @@ fn buildShortcutsModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     const groups = [_]struct { title: []const u8, items: []const [2][]const u8 }{
         .{ .title = st.t("媒体库", "Library"), .items = if (st.lang == .zh) &.{ .{ "Ctrl + F", "聚焦搜索框" }, .{ "Esc", "清空搜索 / 关闭弹窗" }, .{ "F5", "重新扫描媒体库" } } else &.{ .{ "Ctrl + F", "Focus search box" }, .{ "Esc", "Clear search / close dialog" }, .{ "F5", "Rescan media library" } } },
         .{ .title = st.t("播放", "Playback"), .items = if (st.lang == .zh) &.{ .{ "Space", "暂停 / 继续播放" }, .{ "→", "切换到下一张壁纸" }, .{ "←", "返回上一张壁纸" } } else &.{ .{ "Space", "Pause / resume playback" }, .{ "→", "Next wallpaper" }, .{ "←", "Previous wallpaper" } } },
-        .{ .title = st.t("通用", "General"), .items = if (st.lang == .zh) &.{.{ "F1", "打开快捷键说明" }} else &.{.{ "F1", "Toggle shortcuts dialog" }} },
+        .{ .title = st.t("通用", "General"), .items = if (st.lang == .zh) &.{ .{ "Ctrl + K", "打开命令面板" }, .{ "F1", "打开快捷键说明" } } else &.{ .{ "Ctrl + K", "Open command palette" }, .{ "F1", "Toggle shortcuts dialog" } } },
     };
     var gy = my + 82;
     for (groups) |g| {
@@ -1646,6 +1659,72 @@ fn buildShortcutsModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
             gy += 40;
         }
         gy += 8;
+    }
+}
+
+fn buildCommandPalette(ui: *Ui, st: *AppState, w: f32, h: f32) void {
+    ui.rectFill(.{ .x = 0, .y = 0, .w = w, .h = h }, 0, theme.rgba(0x05070c, 0.48));
+    ui.registerHit(ID_MODAL_CLOSE, "scrim", st.t("关闭命令面板", "Close command palette"), .{ .x = 0, .y = 0, .w = w, .h = h });
+
+    var entries: [8]state_mod.PaletteEntry = undefined;
+    var q_buf: [256]u8 = undefined;
+    const q = st.formatInputWithPreedit(.palette, st.palette_buf[0..st.palette_len], &q_buf);
+    const cnt = state_mod.collectPaletteEntries(st, q, &entries);
+    if (cnt > 0 and st.palette_sel >= cnt) st.palette_sel = cnt - 1 else if (cnt == 0) st.palette_sel = 0;
+
+    const mw: f32 = @min(560.0, w - 40.0);
+    const row_h: f32 = 46.0;
+    const body_h: f32 = if (cnt > 0) @as(f32, @floatFromInt(cnt)) * row_h + 12.0 else 58.0;
+    const mh: f32 = 58.0 + body_h;
+    const mx = (w - mw) * 0.5;
+    const my = std.math.clamp(h * 0.14, 32.0, @max(32.0, h - mh - 24.0));
+    const modal: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
+    ui.registerHit(ID_MODAL_BACKDROP, "modal", st.t("命令面板", "Command Palette"), modal);
+    ui.scene.item(0, .{ .shadow = .{ .rect = modal, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.62), .offset = .{ 0, 16 }, .blur = 36, .spread = 0 } } });
+    ui.liquidGlass(modal, 14, theme.rgba(0x161926, 0.66), 0.32, 0.0);
+    ui.rectBorder(modal, 14, theme.rgba(0x161926, 0.80), theme.rgba(0xffffff, 0.18), 1.0);
+
+    const r_inp: zui.Rect = .{ .x = mx + 12.0, .y = my + 10.0, .w = mw - 24.0, .h = 38.0 };
+    if (st.focused == .palette) st.ime_rect = .{ .x = r_inp.x, .y = r_inp.y + ui.offset_y, .w = r_inp.w, .h = r_inp.h };
+    ui.rectBorder(r_inp, 9, theme.rgba(0x10131e, 0.72), st.pal.accent(0.55), 1.0);
+    ui.icon(.search, .{ .x = r_inp.x + 12.0, .y = r_inp.y + 11.0, .w = 15.0, .h = 15.0 }, theme.Palette.textMuted());
+    if (q.len > 0) {
+        ui.label(.{ .x = r_inp.x + 36.0, .y = r_inp.y, .w = r_inp.w - 110.0, .h = 38.0 }, q, 13.0, .regular, .start, theme.Palette.textPrimary());
+    } else {
+        ui.label(.{ .x = r_inp.x + 36.0, .y = r_inp.y, .w = r_inp.w - 110.0, .h = 38.0 }, st.t("输入命令或搜索壁纸名称…", "Type a command or wallpaper name…"), 13.0, .regular, .start, theme.Palette.textDim());
+    }
+    ui.rectBorder(.{ .x = r_inp.x + r_inp.w - 68.0, .y = r_inp.y + 8.0, .w = 58.0, .h = 22.0 }, 5, theme.rgba(0x252a3a, 0.9), theme.rgba(0xffffff, 0.12), 1.0);
+    ui.label(.{ .x = r_inp.x + r_inp.w - 68.0, .y = r_inp.y + 8.0, .w = 58.0, .h = 22.0 }, "Ctrl+K", 10.5, .bold, .center, theme.Palette.textMuted());
+    ui.registerHit(ID_PAL_INPUT, "palette_input", st.t("命令搜索框", "Palette input"), r_inp);
+
+    ui.divider(mx + 12.0, my + 56.0, mw - 24.0, 1.0, theme.Palette.divider());
+
+    if (cnt == 0) {
+        ui.label(.{ .x = mx + 20.0, .y = my + 62.0, .w = mw - 40.0, .h = 44.0 }, st.t("没有匹配的命令或壁纸", "No matching commands or wallpapers"), 12.5, .regular, .center, theme.Palette.textMuted());
+        return;
+    }
+
+    for (0..cnt) |i| {
+        const entry = &entries[i];
+        const row_id = ID_PAL_ITEM_BASE + @as(u32, @intCast(i));
+        const rr: zui.Rect = .{ .x = mx + 10.0, .y = my + 62.0 + @as(f32, @floatFromInt(i)) * row_h, .w = mw - 20.0, .h = row_h - 4.0 };
+        const sel = i == st.palette_sel;
+        const hov = ui.isHovered(row_id);
+        if (sel) {
+            ui.rectBorder(rr, 8, st.pal.accentBg(0.32), st.pal.accent(0.55), 1.0);
+        } else if (hov) {
+            ui.rectFill(rr, 8, theme.rgba(0xffffff, 0.08));
+        }
+        if (entry.subtitle.len > 0) {
+            ui.label(.{ .x = rr.x + 12.0, .y = rr.y + 4.0, .w = rr.w - 108.0, .h = 20.0 }, entry.title, 13.0, if (sel) .bold else .medium, .start, theme.Palette.textPrimary());
+            ui.label(.{ .x = rr.x + 12.0, .y = rr.y + 22.0, .w = rr.w - 108.0, .h = 16.0 }, entry.subtitle, 11.0, .regular, .start, theme.Palette.textMuted());
+        } else {
+            ui.label(.{ .x = rr.x + 12.0, .y = rr.y, .w = rr.w - 108.0, .h = rr.h }, entry.title, 13.0, if (sel) .bold else .medium, .start, theme.Palette.textPrimary());
+        }
+        const br: zui.Rect = .{ .x = rr.x + rr.w - 86.0, .y = rr.y + 9.0, .w = 74.0, .h = 24.0 };
+        ui.rectBorder(br, 6, theme.rgba(0x262b3b, 0.88), theme.rgba(0xffffff, 0.12), 1.0);
+        ui.label(br, entry.badge, 11.0, .medium, .center, if (sel) st.pal.accent(1.0) else theme.Palette.textMuted());
+        ui.registerHit(row_id, "palette_item", entry.title, rr);
     }
 }
 

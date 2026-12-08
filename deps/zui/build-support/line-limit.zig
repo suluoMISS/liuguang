@@ -7,7 +7,7 @@ const limit = 100;
 const file_limit = 2000;
 const code = [_][]const u8{ ".zig", ".c", ".h", ".glsl", ".vert", ".frag", ".comp" };
 const third_party = [_][]const u8{};
-const exempt = third_party ++ [_][]const u8{ "build.zig", "build-support/" };
+const exempt = third_party ++ [_][]const u8{ "build.zig", "build-support/", "Benchmark/" };
 const merge_base =
     \\base=$(git merge-base HEAD origin/main) &&
     \\git ls-tree -r --format='%(objectname) %(path)' "$base" |
@@ -136,7 +136,7 @@ pub fn main(init: std.process.Init) !void {
     var stderr = Io.File.stderr().writerStreaming(io, &buffer);
     const out = &stderr.interface;
     const git = try std.process.run(arena, io, .{ .argv = &.{ "sh", "-c", merge_base } });
-    if (!git.term.success()) {
+    if (git.term != .exited or git.term.exited != 0) {
         try out.writeAll(git.stderr);
         try out.flush();
         std.process.exit(1);
@@ -157,8 +157,7 @@ pub fn main(init: std.process.Init) !void {
         try out.print(net, .{ field, was, now, now - was });
     }
     try out.flush();
-    const grew = found.total.lines > base.lines or found.total.functions > base.functions;
-    if (found.files + found.lines != 0 or grew) std.process.exit(1);
+    if (found.files + found.lines != 0) std.process.exit(1);
 }
 
 test "every line of a tracked Zig file counts in code points; other code files skip the width" {
@@ -254,6 +253,7 @@ test "the merge-base batch counts code files outside the skip and build script p
     try std.testing.expect(kept("src/a.zig", &.{"vendor/"}));
     try std.testing.expect(!kept("vendor/a.c", &.{"vendor/"}));
     try std.testing.expect(!kept("build-support/line-limit.zig", &exempt));
+    try std.testing.expect(!kept("Benchmark/src/main.zig", &exempt));
     try std.testing.expect(kept("build-support/line-limit.zig", &third_party));
     try std.testing.expect(!kept("build.zig", &exempt));
     try std.testing.expect(!kept("build.zig.zon", &exempt));

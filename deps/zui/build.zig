@@ -8,7 +8,13 @@ pub fn build(b: *std.Build) void {
     const zui = b.addModule("zui", .{ .root_source_file = b.path("src/root.zig") });
     link(b, zui, target, optimize);
     const tests = b.addRunArtifact(b.addTest(.{ .root_module = zui }));
-    b.step("test", "Run the unit tests").dependOn(&tests.step);
+    const minimal = b.createModule(.{ .root_source_file = b.path("src/minimal_check.zig") });
+    link(b, minimal, target, optimize);
+    const min_exe = b.addExecutable(.{ .name = "zui-minimal-check", .root_module = minimal });
+    const min_run = b.addRunArtifact(min_exe);
+    const test_step = b.step("test", "Run the unit tests");
+    test_step.dependOn(&tests.step);
+    test_step.dependOn(&min_run.step);
     const windows = b.createModule(.{ .root_source_file = b.path("src/root.zig") });
     const gnu = b.resolveTargetQuery(.{ .cpu_arch = .x86_64, .os_tag = .windows, .abi = .gnu });
     link(b, windows, gnu, optimize);
@@ -39,10 +45,10 @@ fn link(
         .link_libc = true,
     });
     const env = &b.graph.environ_map;
-    if (env.get("RYN_VULKAN_INCLUDE")) |path| vulkan.addIncludePath(.{ .cwd_relative = path });
+    if (env.get("ZUI_VULKAN_INCLUDE")) |path| vulkan.addIncludePath(.{ .cwd_relative = path });
     zui.addImport("vulkan", vulkan.createModule());
     if (target.result.os.tag == .linux) return zui.linkSystemLibrary("freetype", .{});
-    const root = env.get("RYN_FREETYPE") orelse return;
+    const root = env.get("ZUI_FREETYPE") orelse return;
     for ([_][]const u8{ "freetype", "brotlidec", "brotlicommon" }) |name| {
         zui.addObjectFile(.{ .cwd_relative = b.fmt("{s}/lib/lib{s}.a", .{ root, name }) });
     }

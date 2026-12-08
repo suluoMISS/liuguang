@@ -22,9 +22,9 @@ Linux 零拷贝动态壁纸引擎——支持 Wayland 壁纸层与无头 DRM/KMS
 
 - **原生 Vulkan Video 零拷贝**：手写 H.264 解析器 + MP4 解复用器 + `VK_KHR_video_decode_h264`（兼容 NVIDIA/Intel `COINCIDE` 与 AMD `DISTINCT` DPB），经 SPIR-V 计算着色器 `nv12_bgra.spv` 与 2→3 槽 DMA-BUF 导出池直交合成器；`VA-API`（含 VPP RGB 提升）与 `FFmpeg`（HEVC/AV1/VP9/HDR）按需 `dlopen` 兜底。
 - **桌面与无头双模式**：Wayland 下走 `zwlr_layer_shell_v1`（支持 `bottom` / `background` 层级热切换、分数缩放与转场），无桌面环境直占 DRM/KMS 输出；同时提供独立无状态 CLI `liuguang show` 多实例直出。
-- **ZUI + Vulkan 1.3 控制面板与原生 TUI**：`liuguang-gui` 直接基于 Vulkan 1.3 绘制，设置项实时生效并原子写入 `config.toml`；远程/SSH 环境可用内置原生 ANSI/SGR 终端台 `liuguangctl tui`。
+- **ZUI 0.1.2 + zui-kit + Vulkan 1.3 控制面板与系统托盘**：`liuguang-gui` 基于 240Hz 按页场景引擎绘制，支持 **Vulkan Liquid Glass** 浮层与滚动边缘渐进模糊、**`Ctrl + K` 快捷命令面板**、纯 Zig `StatusNotifierItem` 系统托盘（无 `libdbus` 依赖）及设置实时原子持久化；远程/SSH 环境可用内置原生 ANSI/SGR 终端台 `liuguangctl tui`。
 - **7 维让路与零黑屏快照**：检测全屏应用、最大化窗口、熄屏、游戏进程、电池供电、CPU 压力或显存阈值时自动暂停，保留 0-VRAM 静帧快照后卸载全部解码与显卡上下文。
-- **极微静态体积**：`ReleaseFast` 裁剪后三端累计 `~2.3 MiB`（`liuguang` `1.15 MiB`、`liuguang-gui` `817 KiB`、`liuguangctl` `360 KiB`），不依赖 Rust、GStreamer、GTK4 或 Ratatui。
+- **极微静态体积**：`ReleaseFast` 裁剪后三端累计 `~2.44 MB`（`liuguang` `1.15 MB`、`liuguang-gui` `0.94 MB`、`liuguangctl` `0.35 MB`），不依赖 Rust、GStreamer、GTK4、`libdbus` 或 Ratatui。
 
 ## 零拷贝管线
 
@@ -41,9 +41,9 @@ Linux 零拷贝动态壁纸引擎——支持 Wayland 壁纸层与无头 DRM/KMS
 
 | 进程 / 状态 | 解码输出路径 | VRAM | RSS | PSS | CPU | 二进制体积 |
 |---|---|---:|---:|---:|---:|---:|
-| `liuguang`（4K60 播放中） | `vulkan:h264(dmabuf-xrgb)` 60.0 fps / 0 丢帧 | **167 MiB** | **167.6 MiB** | **114.1 MiB** | **~5.2%** | `1.15 MiB` |
-| `liuguang`（暂停卸载快照） | `idle`（0-VRAM 静帧保活） | **0 MiB** | **35.9 MiB** | **29.1 MiB** | **~1.0%** | `1.15 MiB` |
-| `liuguang-gui`（常驻面板） | ZUI + Vulkan 1.3 | **88 MiB** | **115.8–119.6 MiB** | **57.3–65.1 MiB** | **~0.4%–0.7%** | `817 KiB` |
+| `liuguang`（4K60 播放中） | `vulkan:h264(dmabuf-xrgb)` 60.0 fps / 0 丢帧 | **167 MiB** | **167.6 MiB** | **114.1 MiB** | **~5.2%** | `1.15 MB` |
+| `liuguang`（暂停卸载快照） | `idle`（0-VRAM 静帧保活） | **0 MiB** | **35.9 MiB** | **29.1 MiB** | **~1.0%** | `1.15 MB` |
+| `liuguang-gui`（常驻面板） | ZUI 0.1.2 + zui-kit + Vulkan 1.3 | **88 MiB** | **115.8–119.6 MiB** | **57.3–65.1 MiB** | **~0.4%–0.7%** | `0.94 MB` |
 | `v0.3.x` 旧版参考（Rust） | `vaapi` + EGL 上传 | ~581 MiB | ~170+ MiB | — | ~7%+ | >15 MB |
 
 <details>

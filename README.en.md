@@ -22,9 +22,9 @@ Zero-copy live wallpaper engine for Linux — Wayland layer-shell & headless DRM
 
 - **Native Vulkan Video Zero-Copy**: In-tree H.264 parser, MP4 demuxer, and `VK_KHR_video_decode_h264` decoder (supporting both `COINCIDE` and `DISTINCT` DPB layouts) feed a SPIR-V compute shader (`nv12_bgra.spv`) and a 2→3 slot DMA-BUF export pool directly to the compositor. Lazy-loaded `VA-API` (with VPP RGB promotion) and `FFmpeg` (HEVC/AV1/VP9/HDR) serve as fallbacks.
 - **Wayland & Headless DRM/KMS**: Renders via `zwlr_layer_shell_v1` (with live `bottom` / `background` layer switching, fractional scaling, and GPU transitions) or directly to DRM/KMS without a compositor. Includes a stateless `liuguang show` CLI that runs concurrently without socket conflicts.
-- **ZUI + Vulkan 1.3 GUI & Native TUI**: `liuguang-gui` renders directly on Vulkan 1.3 with live-applied, comment-preserving atomic `config.toml` updates; `liuguangctl tui` offers a 5-page ANSI/SGR interface over SSH or headless hosts.
+- **ZUI 0.1.2 + zui-kit + Vulkan 1.3 GUI & System Tray**: `liuguang-gui` renders on the 240Hz demand-paged scene engine with **Vulkan Liquid Glass** floating surfaces, progressive scroll-edge blur, a **`Ctrl+K` command & wallpaper palette**, a pure-Zig `StatusNotifierItem` tray icon (no `libdbus`), and live atomic `config.toml` updates; `liuguangctl tui` offers a 5-page ANSI/SGR interface over SSH or headless hosts.
 - **7-Way Yield Policy with 0-VRAM Snapshots**: Automatically pauses on fullscreen apps, maximized windows, display off, running games, battery power, CPU pressure, or high VRAM usage — freezing a 0-VRAM static snapshot before unloading GPU decoders.
-- **Compact Static Binaries**: Stripped `ReleaseFast` builds total `~2.3 MiB` (`liuguang` `1.15 MiB`, `liuguang-gui` `817 KiB`, `liuguangctl` `360 KiB`) with zero Rust, GStreamer, GTK4, or Ratatui dependencies.
+- **Compact Static Binaries**: Stripped `ReleaseFast` builds total `~2.44 MB` (`liuguang` `1.15 MB`, `liuguang-gui` `0.94 MB`, `liuguangctl` `0.35 MB`) with zero Rust, GStreamer, GTK4, `libdbus`, or Ratatui dependencies.
 
 ## Zero-Copy Pipeline
 
@@ -41,9 +41,9 @@ Measured on NVIDIA RTX 4060 Laptop + Intel RPL-S under `niri` (2560×1600@165Hz)
 
 | Process / State | Decode Path | VRAM | RSS | PSS | CPU | Binary Size |
 |---|---|---:|---:|---:|---:|---:|
-| `liuguang` (4K60 playing) | `vulkan:h264(dmabuf-xrgb)` 60.0 fps / 0 drops | **167 MiB** | **167.6 MiB** | **114.1 MiB** | **~5.2%** | `1.15 MiB` |
-| `liuguang` (paused & unloaded) | `idle` (0-VRAM snapshot) | **0 MiB** | **35.9 MiB** | **29.1 MiB** | **~1.0%** | `1.15 MiB` |
-| `liuguang-gui` (resident) | ZUI + Vulkan 1.3 | **88 MiB** | **115.8–119.6 MiB** | **57.3–65.1 MiB** | **~0.4%–0.7%** | `817 KiB` |
+| `liuguang` (4K60 playing) | `vulkan:h264(dmabuf-xrgb)` 60.0 fps / 0 drops | **167 MiB** | **167.6 MiB** | **114.1 MiB** | **~5.2%** | `1.15 MB` |
+| `liuguang` (paused & unloaded) | `idle` (0-VRAM snapshot) | **0 MiB** | **35.9 MiB** | **29.1 MiB** | **~1.0%** | `1.15 MB` |
+| `liuguang-gui` (resident) | ZUI 0.1.2 + zui-kit + Vulkan 1.3 | **88 MiB** | **115.8–119.6 MiB** | **57.3–65.1 MiB** | **~0.4%–0.7%** | `0.94 MB` |
 | `v0.3.x` reference (Rust) | `vaapi` + EGL upload | ~581 MiB | ~170+ MiB | — | ~7%+ | >15 MB |
 
 <details>

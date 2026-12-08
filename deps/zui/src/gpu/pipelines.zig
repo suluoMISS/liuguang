@@ -3,6 +3,8 @@
 const std = @import("std");
 const vk = @import("vulkan");
 const gpu = @import("device.zig");
+const features = @import("../features.zig");
+const glass_mod = @import("../glass.zig");
 const Device = gpu.Device;
 const check = gpu.check;
 const allocator = std.heap.c_allocator;
@@ -43,10 +45,13 @@ pub const Pipelines = struct {
     device: *Device,
     main_layout: vk.VkDescriptorSetLayout = null,
     texture_layout: vk.VkDescriptorSetLayout = null,
+    glass_set_layout: vk.VkDescriptorSetLayout = null,
     program_layout: vk.VkPipelineLayout = null,
     filter_layout: vk.VkPipelineLayout = null,
+    glass_layout: vk.VkPipelineLayout = null,
     program_pipeline: vk.VkPipeline = null,
     filter_pipeline: vk.VkPipeline = null,
+    glass_pipeline: vk.VkPipeline = null,
     sampler: vk.VkSampler = null,
     pool: vk.VkDescriptorPool = null,
 
@@ -75,17 +80,40 @@ pub const Pipelines = struct {
             .binding = 0, .descriptorType = sampled, .descriptorCount = 1, .stageFlags = fragment,
         };
         self.texture_layout = try self.layout((&texture)[0..1]);
+        if (comptime features.needs_glass_pipeline) {
+            const glass_bindings = [_]Binding{
+                .{
+                    .binding = 0, .descriptorType = sampled,
+                    .descriptorCount = 1, .stageFlags = fragment,
+                },
+                .{
+                    .binding = 1, .descriptorType = sampled,
+                    .descriptorCount = 1, .stageFlags = fragment,
+                },
+                .{
+                    .binding = 2, .descriptorType = storage,
+                    .descriptorCount = 1, .stageFlags = fragment,
+                },
+            };
+            self.glass_set_layout = try self.layout(&glass_bindings);
+            self.glass_layout = try self.pipelineLayout(
+                self.glass_set_layout,
+                @sizeOf(glass_mod.Push),
+            );
+        }
         self.program_layout = try self.pipelineLayout(self.main_layout, @sizeOf(Push));
         self.filter_layout = try self.pipelineLayout(self.texture_layout, @sizeOf(Filter));
         const sets: u32 = if (lean) main_sets else set_limit;
+        const extra_glass: u32 = if (comptime features.needs_glass_pipeline) 64 else 0;
         const sizes = [_]vk.VkDescriptorPoolSize{
-            .{ .type = storage, .descriptorCount = stores * sets },
-            .{ .type = sampled, .descriptorCount = arrays * sets + set_limit },
+            .{ .type = storage, .descriptorCount = stores * sets + extra_glass },
+            .{ .type = sampled, .descriptorCount = arrays * sets + set_limit + extra_glass * 2 },
         };
+        const base_sets: u32 = if (lean) main_sets + set_limit else set_limit;
         const pool_info = vk.VkDescriptorPoolCreateInfo{
             .sType = vk.VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
             .flags = vk.VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT,
-            .maxSets = if (lean) main_sets + set_limit else set_limit,
+            .maxSets = base_sets + extra_glass,
             .poolSizeCount = sizes.len,
             .pPoolSizes = &sizes,
         };
@@ -112,11 +140,16 @@ pub const Pipelines = struct {
         const h = device.handle;
         if (self.program_pipeline != null) d.vkDestroyPipeline(h, self.program_pipeline, null);
         if (self.filter_pipeline != null) d.vkDestroyPipeline(h, self.filter_pipeline, null);
+        if (self.glass_pipeline != null) d.vkDestroyPipeline(h, self.glass_pipeline, null);
         if (self.sampler != null) d.vkDestroySampler(h, self.sampler, null);
         if (self.pool != null) d.vkDestroyDescriptorPool(h, self.pool, null);
+        if (self.glass_layout != null) d.vkDestroyPipelineLayout(h, self.glass_layout, null);
         if (self.filter_layout != null) d.vkDestroyPipelineLayout(h, self.filter_layout, null);
         if (self.program_layout != null) d.vkDestroyPipelineLayout(h, self.program_layout, null);
-        for ([_]vk.VkDescriptorSetLayout{ self.texture_layout, self.main_layout }) |set| {
+        const set_layouts = [_]vk.VkDescriptorSetLayout{
+            self.glass_set_layout, self.texture_layout, self.main_layout,
+        };
+        for (set_layouts) |set| {
             if (set != null) d.vkDestroyDescriptorSetLayout(h, set, null);
         }
         allocator.destroy(self);
@@ -176,17 +209,36 @@ pub const Pipelines = struct {
         return self.filter_pipeline;
     }
 
+    pub fn glass(self: *Pipelines) !vk.VkPipeline {
+        if (comptime !features.needs_glass_pipeline) return error.VulkanFailed;
+        if (self.glass_pipeline == null) {
+            const strip = vk.VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+            self.glass_pipeline = try self.buildPair("filter", "glass", self.glass_layout, strip);
+        }
+        return self.glass_pipeline;
+    }
+
     fn build(
         self: *Pipelines,
         comptime name: []const u8,
         pipeline_layout: vk.VkPipelineLayout,
         topology: vk.VkPrimitiveTopology,
     ) !vk.VkPipeline {
+        return self.buildPair(name, name, pipeline_layout, topology);
+    }
+
+    fn buildPair(
+        self: *Pipelines,
+        comptime vert: []const u8,
+        comptime frag: []const u8,
+        pipeline_layout: vk.VkPipelineLayout,
+        topology: vk.VkPrimitiveTopology,
+    ) !vk.VkPipeline {
         const device = self.device;
         const d = &device.d;
-        const vertex = try self.module(name ++ ".vert.spv");
+        const vertex = try self.module(vert ++ ".vert.spv");
         defer d.vkDestroyShaderModule(device.handle, vertex, null);
-        const shading = try self.module(name ++ ".frag.spv");
+        const shading = try self.module(frag ++ ".frag.spv");
         defer d.vkDestroyShaderModule(device.handle, shading, null);
         const stage_type = vk.VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
         const shaders = [_]vk.VkPipelineShaderStageCreateInfo{
@@ -327,6 +379,50 @@ pub const Pipelines = struct {
             .pImageInfo = &info,
         };
         self.device.d.vkUpdateDescriptorSets(self.device.handle, 1, &write, 0, null);
+        return set;
+    }
+
+    pub fn glassSet(
+        self: *Pipelines,
+        sharp_view: vk.VkImageView,
+        blur_view: vk.VkImageView,
+        params_buffer: vk.VkBuffer,
+    ) !vk.VkDescriptorSet {
+        const set = try self.allocate(self.glass_set_layout);
+        const sharp = self.imageInfo(sharp_view);
+        const blur = self.imageInfo(blur_view);
+        const buf = vk.VkDescriptorBufferInfo{
+            .buffer = params_buffer,
+            .offset = 0,
+            .range = vk.VK_WHOLE_SIZE,
+        };
+        const writes = [_]vk.VkWriteDescriptorSet{
+            .{
+                .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = set,
+                .dstBinding = 0,
+                .descriptorCount = 1,
+                .descriptorType = sampled,
+                .pImageInfo = &sharp,
+            },
+            .{
+                .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = set,
+                .dstBinding = 1,
+                .descriptorCount = 1,
+                .descriptorType = sampled,
+                .pImageInfo = &blur,
+            },
+            .{
+                .sType = vk.VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = set,
+                .dstBinding = 2,
+                .descriptorCount = 1,
+                .descriptorType = storage,
+                .pBufferInfo = &buf,
+            },
+        };
+        self.device.d.vkUpdateDescriptorSets(self.device.handle, writes.len, &writes, 0, null);
         return set;
     }
 
