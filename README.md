@@ -10,13 +10,13 @@
 
 ![流光 Liuguang 英雄横幅](docs/assets/hero-banner.png)
 
-**流光（Liuguang）** 使用 **纯 Zig 0.17.1** 编写，专为 Linux 桌面与无桌面显示终端打造：内置 **Vulkan Video 零拷贝硬解**、**ZUI + Vulkan 1.3** 自研控制面板与 **原生 ANSI/SGR** 终端控制台。在 RTX 4060 Laptop + 2560×1600@165Hz（Wayland `niri`）上播放 4K60 H.264 视频壁纸仅占用 **167 MiB VRAM / ~168 MiB RSS**，守护进程 ReleaseFast 二进制体积仅 **1.2 MB**。
+**流光（Liuguang）** 使用 **纯 Zig 0.17.1** 编写，专为 Linux 桌面与无桌面显示终端打造：内置 **Vulkan Video 零拷贝硬解**、**ZUI + Vulkan 1.3** 自研控制面板与 **原生 ANSI/SGR** 终端控制台。在 RTX 4060 Laptop + 2560×1600@165Hz（Wayland `niri`）上播放 4K60 H.264 视频壁纸仅占用 **167 MiB VRAM / 167.6 MiB RSS / 114.1 MiB PSS**（暂停卸载快照模式下降至 **0 MiB VRAM / 35.9 MiB RSS / 29.1 MiB PSS**），守护进程 ReleaseFast 二进制体积仅 **1.15 MiB**。
 
 ---
 
 ## 核心特性（v0.4.1）
 
-- **纯 Zig 0.17.1 + 极微静态体积**：彻底告别 Rust / GStreamer / GTK4 / libadwaita / Ratatui 重量级运行时；ReleaseFast + strip 后三端产物总计不足 **2.4 MB**（`liuguang` `1.2 MB`、`liuguang-gui` `814 KB`、`liuguangctl` `359 KB`）。
+- **纯 Zig 0.17.1 + 极微静态体积**：彻底告别 Rust / GStreamer / GTK4 / libadwaita / Ratatui 重量级运行时；ReleaseFast + strip 后三端产物总计不足 **2.4 MiB**（`liuguang` `1.15 MiB`、`liuguang-gui` `817 KiB`、`liuguangctl` `360 KiB`）。
 - **Vulkan Video 零拷贝与多后端硬解**：
   - 原生实现 `VK_KHR_video_decode_h264`（同时支持 NVIDIA / Intel 的 **COINCIDE** 与 **DISTINCT** DPB 模式），配合 SPIR-V 计算着色器 `nv12_bgra.spv` 与 2→3 槽 **DMA-BUF 导出池**，零拷贝直推 Wayland 合成器（`vulkan:h264(dmabuf-xrgb)`）；
   - 按需 `dlopen` 加载 **VA-API**（`libva` / `libva-drm`，含 VPP RGB 提升）与 **FFmpeg**（HEVC / AV1 / VP9 / MKV / WebM 与 `AVVkFrame` 零拷贝桥接），软解作为可控兜底。
@@ -40,11 +40,12 @@
 |---|---|---|
 | 解码输出路径 | `vaapi` + EGL 上传 | `vulkan:h264(dmabuf-xrgb)` 直通合成器 |
 | 实测帧率 / 丢帧 | 60 fps | **60.0 fps**（`dropped_late = 0`，`present_fail = 0`） |
-| 守护进程显存（VRAM） | ~581 MiB | **167 MiB**（↓ ~71%） |
-| 守护进程内存（RSS） | ~170+ MiB（Rust+GStreamer） | **~168 MiB** |
-| 守护进程 CPU 占用 | ~7%+ | **~6.9%**（全屏暂停后接近 0%） |
-| 守护进程二进制体积 | >15 MB | **1.2 MB** |
-| GUI 图形面板 | GTK4 + libadwaita | **ZUI + Vulkan 1.3**（`814 KB`，~103 MiB VRAM，空闲 0% CPU） |
+| 守护进程显存（VRAM） | ~581 MiB | **167 MiB**（↓ ~71%；暂停卸载快照后 **0 MiB**） |
+| 守护进程内存（RSS） | ~170+ MiB（Rust+GStreamer） | **167.6 MiB**（暂停卸载后 **35.9 MiB**，`Swap = 0`） |
+| 守护进程内存（PSS） | — | **114.1 MiB**（暂停卸载后 **29.1 MiB**，`Swap = 0`） |
+| 守护进程 CPU 占用 | ~7%+ | **~5.2%**（暂停卸载后 **~1.0%**） |
+| 守护进程二进制体积 | >15 MB | **1.15 MiB**（`1,210,048 B`） |
+| GUI 图形面板 | GTK4 + libadwaita | **ZUI + Vulkan 1.3**（`817 KiB`，**88 MiB VRAM**，**115.8–119.6 MiB RSS**，**57.3–65.1 MiB PSS**，空闲 ~0.4%–0.7% CPU） |
 
 ---
 

@@ -30,23 +30,26 @@
 
 ---
 
-## 2. 真机性能与可靠性实测基线（v0.4.0）
+## 2. 真机性能与可靠性实测基线（v0.4.1）
 
 **实测硬件与桌面环境**：NVIDIA GeForce RTX 4060 Laptop + Intel Raptor Lake-S，`niri` Wayland 合成器（2560×1600@165Hz，开启分数缩放与 `zwlr_layer_shell_v1`）。
 
+> 采集口径：`VmRSS` 取自 `/proc/<pid>/status`，`Pss` 取自 `/proc/<pid>/smaps_rollup`（已确认 `Swap = 0.0 MiB`），单进程 `VRAM` 取自 `nvidia-smi`。
+
 ### 实测运行数据（4K60 H.264 素材 `3840×2160@60fps`）
 
-| 验收项 | 目标标准 | v0.4.0 实测值 |
+| 验收项 | 目标标准 | v0.4.1 实测值 |
 |---|---|---|
 | 硬解直通路径 | 零拷贝 DMA-BUF | `vulkan:h264(dmabuf-xrgb)` |
 | 实测输出帧率 | 稳定贴近源帧率 | **`60.0 fps`** |
 | 渲染丢帧与呈递失败 | `dropped_late == 0`, `present_failures == 0` | **`0` / `0`** |
-| 守护进程显存（VRAM） | 远低于旧版（581 MiB） | **`167 MiB`** |
-| 守护进程物理内存（RSS） | `< 200 MiB` | **`~168 MiB`** |
-| 守护进程 CPU 占用 | 4K60 播放期间 `< 10%` | **`~6.9%`** |
-| 守护进程产物体积 | ReleaseFast stripped | **`1.2 MB`** |
-| GUI 面板资源占用 | 正常 60+ 缩略图加载后 | `liuguang-gui` **`814 KB`**、**~103 MiB VRAM**、空闲 0% CPU |
-| 控制端 CLI/TUI 体积 | ReleaseFast stripped | `liuguangctl` **`359 KB`** |
+| 守护进程显存（VRAM，播放中 / 暂停卸载后） | 远低于旧版（581 MiB），暂停释放显存 | **`167 MiB` / `0 MiB`** |
+| 守护进程内存（RSS，播放中 / 暂停卸载后） | `< 200 MiB` | **`167.6 MiB` / `35.9 MiB`** |
+| 守护进程按比例内存（PSS，播放中 / 暂停卸载后） | 控制多进程共享开销 | **`114.1 MiB` / `29.1 MiB`** |
+| 守护进程 CPU 占用（播放中 / 暂停卸载后） | 4K60 播放期间 `< 10%` | **`~5.2%` / `~1.0%`** |
+| 守护进程产物体积 | ReleaseFast stripped | **`1.15 MiB`**（`1,210,048 B`） |
+| GUI 面板资源占用 | 常驻媒体库页面 | `liuguang-gui` **`817 KiB`**、**`88 MiB` VRAM**、**`115.8–119.6 MiB` RSS**、**`57.3–65.1 MiB` PSS**、空闲 `~0.4%–0.7%` CPU |
+| 控制端 CLI/TUI 体积 | ReleaseFast stripped | `liuguangctl` **`360 KiB`**（`368,320 B`） |
 | 生命周期清理（SIGTERM） | 无 UAF / SEGFAULT / coredump | `systemd` 停止与重启 **0 coredump** |
 
 ---

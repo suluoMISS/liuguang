@@ -1,12 +1,12 @@
 # 图形控制面板指南（`liuguang-gui`，v0.4.1）
 
-**`liuguang-gui`** 是自 v0.4.0 起采用纯 Zig 自研图形基座 **ZUI + Vulkan 1.3** 构建的桌面控制中心（二进制仅 **814 KB**，取代旧版 GTK4/libadwaita），采用暗色 **Obsidian Crystal** 玻璃拟态视觉语言。
+**`liuguang-gui`** 是自 v0.4.0 起采用纯 Zig 自研图形基座 **ZUI + Vulkan 1.3** 构建的桌面控制中心（二进制仅 **817 KiB**，取代旧版 GTK4/libadwaita），采用暗色 **Obsidian Crystal** 玻璃拟态视觉语言。
 
 ---
 
 ## 1. 核心特性
 
-- **ZUI + Vulkan 1.3 原生渲染**：绕开桌面工具包重资产，空闲状态下通过 `epoll + eventfd` 零 CPU 唤醒等待事件，实测显存占用约 `103 MiB`。
+- **ZUI + Vulkan 1.3 原生渲染**：绕开桌面工具包重资产，空闲状态下通过 `epoll + eventfd` 零 CPU 唤醒等待事件（后台仅微弱状态同步 ~`0.4%–0.7%` CPU），v0.4.1 真机实测显存占用 **88 MiB VRAM**、**115.8–119.6 MiB RSS**、**57.3–65.1 MiB PSS**。
 - **可见优先缩略图引擎**：滚动媒体库时优先加载视口可见卡片（左上优先逆序压入异步请求队列，队列容量 96），失败自动标记 `.thumb_failed` 并在约 `1.2 秒` 后退避重试，连接重连时自动清理失败缓存。
 - **GPU 平滑惯性滚动与 Mondrian 网格**：支持 4 列 / 6 列响应式瀑布排布、列表视图及实时 FPS/VRAM/解码路径遥测栏。
 - **可选毛玻璃合成背景**：支持 Wayland `ext-background-effect-v1` 毛玻璃（默认由合成器能力自动开启，可通过 `--no-frosted-glass` 开关）。
