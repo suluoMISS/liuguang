@@ -47,9 +47,21 @@ Measured on NVIDIA RTX 4060 Laptop + Intel RPL-S under `niri` (2560×1600@165Hz)
 | `v0.3.x` reference (Rust) | `vaapi` + EGL upload | ~581 MiB | ~170+ MiB | — | ~7%+ | >15 MB |
 
 <details>
-<summary>Multi-display & output monitor view (<code>liuguang-gui</code> Displays page)</summary>
+<summary>More screenshots (Displays monitor, Decode &amp; HDR, 7-way Yield Policy, UI integration)</summary>
 
 ![Liuguang Control Panel — Displays](docs/assets/gui-displays.jpg)
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/assets/gui-settings-decode.jpg" alt="Decode &amp; HDR"><br>
+<img src="docs/assets/gui-settings-ui.jpg" alt="UI &amp; Desktop Integration">
+</td>
+<td width="50%" valign="top">
+<img src="docs/assets/gui-settings-perf.jpg" alt="Performance &amp; 7-way Yield Policy">
+</td>
+</tr>
+</table>
 
 </details>
 

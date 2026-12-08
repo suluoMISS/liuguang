@@ -47,9 +47,21 @@ Linux 零拷贝动态壁纸引擎——支持 Wayland 壁纸层与无头 DRM/KMS
 | `v0.3.x` 旧版参考（Rust） | `vaapi` + EGL 上传 | ~581 MiB | ~170+ MiB | — | ~7%+ | >15 MB |
 
 <details>
-<summary>多显示器与输出监控页截图（<code>liuguang-gui</code> 显示器页）</summary>
+<summary>更多界面截图（显示器监控、解码与 HDR、7 维性能让路与桌面集成）</summary>
 
 ![流光控制面板 — 显示器](docs/assets/gui-displays.jpg)
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="docs/assets/gui-settings-decode.jpg" alt="解码与 HDR"><br>
+<img src="docs/assets/gui-settings-ui.jpg" alt="界面与桌面集成">
+</td>
+<td width="50%" valign="top">
+<img src="docs/assets/gui-settings-perf.jpg" alt="性能与 7 维让路">
+</td>
+</tr>
+</table>
 
 </details>
 

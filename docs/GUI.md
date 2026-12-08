@@ -60,3 +60,23 @@ liuguang-gui [--persona auto|user|system] [--lang system|zh-Hans|en-US]
 | `Space` | 播放控制 | 暂停 / 恢复动态壁纸播放 |
 | `→` / `←` | 播放控制 | 切换到下一张 / 返回上一张壁纸 |
 | `F1` | 全局 | 打开或关闭内置快捷键弹窗 |
+
+---
+
+## 5. 界面实机截图
+
+![媒体库](assets/gui-library.jpg)
+
+![显示器状态](assets/gui-displays.jpg)
+
+<table>
+<tr>
+<td width="50%" valign="top">
+<img src="assets/gui-settings-decode.jpg" alt="解码与 HDR"><br>
+<img src="assets/gui-settings-ui.jpg" alt="界面与桌面集成">
+</td>
+<td width="50%" valign="top">
+<img src="assets/gui-settings-perf.jpg" alt="性能与 7 维让路">
+</td>
+</tr>
+</table>
