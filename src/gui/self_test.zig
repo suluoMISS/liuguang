@@ -154,12 +154,13 @@ pub fn run(gpa: std.mem.Allocator, socket_path: []const u8, config_path: []const
     var prefs = try cfg.Prefs.initDefault(gpa);
     defer prefs.deinit(gpa);
     prefs.frosted_glass = true;
+    prefs.liquid_glass = false;
     prefs.locale = "en-US";
     try prefs.saveAtomic(gpa, tmp_z);
     var prefs2 = try cfg.Prefs.loadFile(gpa, tmp_z);
     defer prefs2.deinit(gpa);
-    if (!prefs2.frosted_glass or !std.mem.eql(u8, prefs2.locale, "en-US")) return 1;
-    log("[PASS] prefs roundtrip (isolated /tmp, incl. frosted_glass + locale)\n");
+    if (!prefs2.frosted_glass or prefs2.liquid_glass or !std.mem.eql(u8, prefs2.locale, "en-US")) return 1;
+    log("[PASS] prefs roundtrip (isolated /tmp, incl. frosted_glass + liquid_glass + locale)\n");
 
     var conf = try cfg.Config.loadFile(gpa, config_path);
     defer conf.deinit(gpa);

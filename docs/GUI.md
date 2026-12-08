@@ -1,15 +1,14 @@
 # 图形控制面板指南（`liuguang-gui`，v0.4.1）
 
-**`liuguang-gui`** 是采用纯 Zig 图形基座 **ZUI 0.1.2 + zui-kit 0.1.0 + Vulkan 1.3** 构建的桌面控制中心（二进制仅 **0.94 MB**，取代旧版 GTK4/libadwaita），采用暗色 **Obsidian Crystal + Liquid Glass** 视觉语言。
+**`liuguang-gui`** 是采用纯 Zig 图形基座 **ZUI 0.1.2 + zui-kit 0.1.0 + Vulkan 1.3** 构建的桌面控制中心（二进制仅 **0.86 MB**，取代旧版 GTK4/libadwaita），采用暗色 **Obsidian Crystal + Liquid Glass** 视觉语言。
 
 ---
 
 ## 1. 核心特性
 
 - **ZUI 0.1.2 + Vulkan 1.3 原生渲染**：引入 240Hz 按页上传的场景图/画布引擎，空闲状态下通过 `epoll + eventfd` 零 CPU 唤醒等待事件（后台仅微弱状态同步 ~`0.4%–0.7%` CPU），v0.4.1 真机实测显存占用 **88 MiB VRAM**、**115.8–119.6 MiB RSS**、**57.3–65.1 MiB PSS**。
-- **Vulkan Liquid Glass 与滚动边缘渐进模糊**：弹窗、上下文菜单、下拉列表、遥测浮层与 Toast 均叠加实时折射模糊（Liquid Glass），媒体库滚动时在工具栏下方呈现渐进模糊遮罩（Progressive Scroll-Edge Blur）。
-- **纯 Zig SNI + DBusMenu 系统托盘**：基于 `zui-kit` 无 `libdbus` 原生 D-Bus 客户端注册 `StatusNotifierItem` 托盘图标（使用星夜流樱图标），支持左/中键暂停/继续、滚轮切换上/下一张与右键双语菜单（重扫媒体库、打开设置、退出面板）。
-- **`Ctrl + K` 快捷命令面板**：内置 Liquid Glass 浮动命令面板，支持中文子串与英文模糊匹配，一键执行播放控制、视图/毛玻璃/层级切换、页面跳转及直搜应用壁纸。
+- **Vulkan Liquid Glass 与滚动边缘渐进模糊**：接入 `zui-kit` 实时光学玻璃着色器，覆盖侧边栏激活导航胶囊、顶栏交互式帧率药丸、双控件无缝融合玻璃组（视图切换 + 属性面板）、媒体库顶部悬浮控制胶囊与滚动边缘渐进模糊（Progressive Scroll-Edge Blur），以及高透光学折射弹层/弹窗/菜单/Toast（可在「设置 → 界面与桌面集成」或通过 `--no-liquid-glass` 一键回退为纯色平面）。
+- **`Ctrl + K` 快捷命令面板**：内置 Liquid Glass 浮动命令面板，支持中文子串与英文模糊匹配，一键执行播放控制、视图/毛玻璃/液态玻璃/层级切换、页面跳转及直搜应用壁纸。
 - **可见优先缩略图引擎**：滚动媒体库时优先加载视口可见卡片（左上优先逆序压入异步请求队列，队列容量 96），失败自动标记 `.thumb_failed` 并在约 `1.2 秒` 后退避重试，连接重连时自动清理失败缓存。
 - **GPU 平滑惯性滚动与 Mondrian 网格**：支持 4 列 / 6 列响应式瀑布排布、列表视图及实时 FPS/VRAM/解码路径遥测栏。
 - **可选毛玻璃合成背景**：支持 Wayland `ext-background-effect-v1` 毛玻璃（默认由合成器能力自动开启，可通过 `--no-frosted-glass` 开关）。
@@ -37,6 +36,7 @@ liuguang-gui [--persona auto|user|system] [--lang system|zh-Hans|en-US]
              [--socket PATH] [--config PATH]
              [--open-page library|playlists|displays|settings|about]
              [--show-shortcuts] [--frosted-glass|--no-frosted-glass]
+             [--liquid-glass|--no-liquid-glass]
              [--scroll-y PX] [--dump-layout PATH] [--demo-prepare ITEM]
              [--demo-apply ITEM] [--self-test]
 ```
@@ -46,6 +46,7 @@ liuguang-gui [--persona auto|user|system] [--lang system|zh-Hans|en-US]
 | `--open-page <page>` | 启动后直接跳转到指定页面 |
 | `--show-shortcuts` | 启动后自动弹出快捷键说明弹窗 |
 | `--frosted-glass` / `--no-frosted-glass` | 强制开启或关闭背景毛玻璃效果 |
+| `--liquid-glass` / `--no-liquid-glass` | 临时开启或关闭控制面板液态玻璃光学折射材质（默认开启） |
 | `--lang <pref>` | 临时覆盖界面语言（`system` / `zh-Hans` / `en-US`） |
 | `--scroll-y <px>` | 调试或截图时指定初始滚动位置 |
 | `--dump-layout <path>` | 导出当前 UI 控件布局坐标（用于自动化视觉/布局验证） |

@@ -17,7 +17,6 @@ const icons = @import("icons.zig");
 const self_test = @import("self_test.zig");
 const grid_mod = @import("grid.zig");
 const virtual = @import("virtual.zig");
-const tray_bridge = @import("tray_bridge.zig");
 const TAG_WAYLAND: u64 = 1;
 const TAG_IPC: u64 = 2;
 const TAG_RETRY: u64 = 3;
@@ -25,7 +24,6 @@ const TAG_SIGNAL: u64 = 4;
 const TAG_LIVE: u64 = 5;
 const TAG_IDLE: u64 = 6;
 const TAG_SUB: u64 = 7;
-const TAG_TRAY: u64 = 8;
 extern "c" fn setenv(name: [*:0]const u8, val: [*:0]const u8, overwrite: c_int) c_int;
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 extern "c" fn flock(fd: c_int, op: c_int) c_int;
@@ -258,6 +256,7 @@ const help_text_zh =
     \\               [--socket PATH] [--config PATH]
     \\               [--open-page library|playlists|displays|settings|about]
     \\               [--show-shortcuts] [--frosted-glass|--no-frosted-glass]
+    \\               [--liquid-glass|--no-liquid-glass]
     \\               [--scroll-y PX] [--dump-layout PATH] [--demo-prepare ITEM]
     \\               [--demo-apply ITEM] [--self-test]
     \\
@@ -270,6 +269,7 @@ const help_text_en =
     \\               [--socket PATH] [--config PATH]
     \\               [--open-page library|playlists|displays|settings|about]
     \\               [--show-shortcuts] [--frosted-glass|--no-frosted-glass]
+    \\               [--liquid-glass|--no-liquid-glass]
     \\               [--scroll-y PX] [--dump-layout PATH] [--demo-prepare ITEM]
     \\               [--demo-apply ITEM] [--self-test]
     \\
@@ -286,6 +286,7 @@ pub fn main(init: std.process.Init) !u8 {
     var show_shortcuts = false;
     var run_self_test = false;
     var frosted_ov: ?bool = null;
+    var liquid_glass_ov: ?bool = null;
     var scroll_y_ov: ?f32 = null;
     var dump_layout_path: ?[]const u8 = null;
     var demo_prepare: ?[]const u8 = null;
@@ -313,6 +314,10 @@ pub fn main(init: std.process.Init) !u8 {
             frosted_ov = true;
         } else if (std.mem.eql(u8, a, "--no-frosted-glass")) {
             frosted_ov = false;
+        } else if (std.mem.eql(u8, a, "--liquid-glass")) {
+            liquid_glass_ov = true;
+        } else if (std.mem.eql(u8, a, "--no-liquid-glass")) {
+            liquid_glass_ov = false;
         } else if (core.config.takeOpt(argv, &i, "--scroll-y")) |v| {
             scroll_y_ov = std.fmt.parseFloat(f32, v orelse return 2) catch return 2;
         } else if (core.config.takeOpt(argv, &i, "--dump-layout")) |v| {
@@ -376,6 +381,9 @@ pub fn main(init: std.process.Init) !u8 {
         st.prefs.frosted_glass = fg;
         st.pal.frosted = fg;
     }
+    if (liquid_glass_ov) |lg| {
+        st.prefs.liquid_glass = lg;
+    }
     if (scroll_y_ov) |sy| {
         st.scrollPtr(.settings).setImmediate(sy);
         st.scrollPtr(.lib).setImmediate(sy);
@@ -406,17 +414,6 @@ pub fn main(init: std.process.Init) !u8 {
     if (st.prefs.window_maximized and dump_layout_path == null) win.setMaximized(true);
     const worker = try ipc_worker.IpcWorker.spawn(gpa, init.io, st.socket_path, st.config_path, st.lang);
     defer worker.deinit();
-    var app_icon = decodeAppIcon(gpa, init.environ_map);
-    defer if (app_icon) |*ic| {
-        gpa.free(ic.rgba);
-        app_icon = null;
-    };
-    if (app_icon) |ic| tray_bridge.setAppIconPremul(gpa, init.io, ic.rgba, ic.width, ic.height);
-    const tray: ?*tray_bridge.TrayBridge = if (dump_layout_path == null)
-        tray_bridge.TrayBridge.spawn(gpa, init.io, st.lang) catch null
-    else
-        null;
-    defer if (tray) |tb| tb.deinit();
     worker.enqueue(.{ .kind = .refresh_all, .urgent = true });
     if (st.persona == .user) worker.enqueue(.{ .kind = .query_service, .urgent = false });
     var lp = try loop.Loop.init();
@@ -431,7 +428,6 @@ pub fn main(init: std.process.Init) !u8 {
     defer _ = linux.close(sig_fd);
     try lp.add(win.fd(), linux.EPOLL.IN, TAG_WAYLAND);
     try lp.add(worker.wake_fd, linux.EPOLL.IN, TAG_IPC);
-    if (tray) |tb| try lp.add(tb.wake_fd, linux.EPOLL.IN, TAG_TRAY);
     try lp.add(retry_tfd, linux.EPOLL.IN, TAG_RETRY);
     try lp.add(live_tfd, linux.EPOLL.IN, TAG_LIVE);
     try lp.add(idle_tfd, linux.EPOLL.IN, TAG_IDLE);
@@ -452,9 +448,6 @@ pub fn main(init: std.process.Init) !u8 {
             applyReply(gpa, &st, win, worker, rep, now_ns);
             win.dirty = true;
         }
-        if (replies.items.len > 0) {
-            if (tray) |tb| tb.updateStatus(st.paused, st.lang, st.currentMediaPath(), st.fps);
-        }
         replies.clearRetainingCapacity();
         if (win.pending_events.items.len > 0) {
             syncWindowScrollDrifts(&st, win, now_ns);
@@ -468,11 +461,7 @@ pub fn main(init: std.process.Init) !u8 {
                 const frame_ns = loop.monoNs();
                 const at = win.atlas.?;
                 if (!icon_uploaded) {
-                    if (app_icon) |ic| {
-                        uploadDecodedIcon(at, ic);
-                        gpa.free(ic.rgba);
-                        app_icon = null;
-                    } else if (decodeAppIcon(gpa, init.environ_map)) |ic| {
+                    if (decodeAppIcon(gpa, init.environ_map)) |ic| {
                         uploadDecodedIcon(at, ic);
                         gpa.free(ic.rgba);
                     }
@@ -494,6 +483,7 @@ pub fn main(init: std.process.Init) !u8 {
                         .hover_id = win.hover_id,
                         .width = @floatFromInt(win.width),
                         .height = @floatFromInt(win.height),
+                        .liquid_glass = st.prefs.liquid_glass,
                     };
                     ui.begin();
                     pages.buildAll(&ui, &st, worker, frame_ns);
@@ -649,34 +639,6 @@ pub fn main(init: std.process.Init) !u8 {
                         if (sig == @backingInt(linux.SIG.TERM) or sig == @backingInt(linux.SIG.INT)) {
                             win.open = false;
                         }
-                    }
-                },
-                TAG_TRAY => {
-                    if (tray) |tb| {
-                        var t_acts: [16]tray_bridge.TrayAction = undefined;
-                        const tn = tb.drainActions(&t_acts);
-                        for (t_acts[0..tn]) |act| switch (act) {
-                            .toggle_pause => worker.enqueue(.{ .kind = if (st.paused) .resume_play else .pause, .urgent = true }),
-                            .next_wallpaper => worker.enqueue(.{ .kind = .next, .urgent = true }),
-                            .prev_wallpaper => {
-                                if (st.history.items.len > 0) {
-                                    worker.enqueue(.{ .kind = .apply_wallpaper, .arg1 = st.history.pop().?, .urgent = true });
-                                } else {
-                                    setToast(&st, .no_history);
-                                    win.dirty = true;
-                                }
-                            },
-                            .rescan => {
-                                st.invalidateThumbs();
-                                worker.enqueue(.{ .kind = .rescan, .urgent = true });
-                            },
-                            .open_settings => {
-                                st.page = .settings;
-                                win.dirty = true;
-                            },
-                            .show_window => win.dirty = true,
-                            .quit => win.open = false,
-                        };
                     }
                 },
                 else => {},
@@ -1386,6 +1348,10 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                     win.setFrostedGlass(st.prefs.frosted_glass);
                     st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
                 },
+                pages.ID_SET_LIQUID_GLASS => {
+                    st.prefs.liquid_glass = !st.prefs.liquid_glass;
+                    st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
+                },
                 pages.ID_SET_FULLSCREEN => {
                     st.config.pause_on_fullscreen = !st.config.pause_on_fullscreen;
                     commitSettingsLive(st, worker);
@@ -1664,6 +1630,10 @@ fn executePaletteAction(st: *state_mod.AppState, win: *window_mod.Window, worker
             st.prefs.frosted_glass = !st.prefs.frosted_glass;
             st.pal.frosted = st.prefs.frosted_glass;
             win.setFrostedGlass(st.prefs.frosted_glass);
+            st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
+        },
+        .toggle_liquid_glass => {
+            st.prefs.liquid_glass = !st.prefs.liquid_glass;
             st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
         },
         .toggle_layer => {
@@ -2222,6 +2192,5 @@ test {
     _ = grid_mod;
     _ = virtual;
     _ = state_mod;
-    _ = tray_bridge;
     _ = @import("theme.zig");
 }

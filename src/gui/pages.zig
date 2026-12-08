@@ -121,6 +121,8 @@ pub const ID_PL_CONFIRM_DELETE: u32 = 140;
 pub const ID_LIB_EMPTY_ACTION: u32 = 141;
 pub const ID_SET_MAXIMIZED: u32 = 142;
 pub const ID_PAL_INPUT: u32 = 144;
+pub const ID_SET_LIQUID_GLASS: u32 = 145;
+pub const ID_LIB_TRAY: u32 = 146;
 pub const ID_PL_ROW_BASE: u32 = 500;
 pub const ID_SET_SRC_REFRESH_BASE: u32 = 1300;
 pub const ID_SET_SRC_DELETE_BASE: u32 = 1400;
@@ -206,7 +208,7 @@ fn drawNavRow(ui: *Ui, st: *const AppState, id: u32, active: bool, ic: icons.Ico
     const rect: zui.Rect = .{ .x = 8, .y = y, .w = sw - 18, .h = 40 };
     const hov = ui.isHovered(id);
     if (active) {
-        ui.rectBorder(rect, 10.0, st.pal.accentBg(if (st.pal.frosted) 0.28 else 0.24), st.pal.accent(0.36), 1.0);
+        ui.liquidGlass(rect, 10.0, st.pal.accentBg(if (st.pal.frosted) 0.30 else 0.24), 0.22, if (hov) 0.5 else 0.15, st.pal.accent(0.42));
     } else if (hov) {
         ui.rectFill(rect, 10.0, theme.rgba(0xffffff, 0.06));
     }
@@ -233,7 +235,15 @@ fn buildHeaderbar(ui: *Ui, st: *const AppState, cx: f32, cw: f32) void {
     ui.icon(.next, .{ .x = cx + 95, .y = 17, .w = 16, .h = 14 }, theme.Palette.textPrimary());
     ui.registerHit(ID_HDR_NEXT, "header_btn", st.t("下一张", "Next"), r_next);
     const r_fps: zui.Rect = .{ .x = cx + 130, .y = 6, .w = 89, .h = 36 };
-    ui.rectBorder(r_fps, 7, theme.rgba(0x1f2229, if (st.pal.frosted) 0.72 else 0.96), theme.rgba(0x2a2e38, 1.0), 1.0);
+    const fps_hov = ui.isHovered(ID_HDR_FPS);
+    ui.liquidGlass(
+        r_fps,
+        7.0,
+        theme.rgba(0x1f2229, if (st.pal.frosted) 0.54 else 0.68),
+        0.24,
+        if (fps_hov) 0.8 else 0.0,
+        theme.rgba(0xffffff, if (fps_hov) 0.22 else 0.12),
+    );
     var fps_buf: [24]u8 = undefined;
     const fps_txt = if (st.fps > 0.5)
         std.fmt.bufPrint(&fps_buf, "{d:.1} fps", .{st.fps}) catch "— fps"
@@ -256,21 +266,31 @@ fn buildHeaderbar(ui: *Ui, st: *const AppState, cx: f32, cw: f32) void {
     if (st.page == .library) {
         const is_grid = std.mem.eql(u8, st.prefs.view, "grid");
         const seg_x = right_edge - 227;
-        ui.rectBorder(.{ .x = seg_x, .y = 6, .w = 67, .h = 36 }, 6, theme.rgba(0x212327, 0.95), theme.rgba(0x363940, 1.0), 1.0);
+        const r_seg: zui.Rect = .{ .x = seg_x, .y = 6, .w = 67, .h = 36 };
         const r_g: zui.Rect = .{ .x = seg_x, .y = 6, .w = 33, .h = 36 };
         const r_l: zui.Rect = .{ .x = seg_x + 34, .y = 6, .w = 33, .h = 36 };
-        if (is_grid) ui.rectFill(r_g, 6, theme.rgba(0x37393d, 1.0)) else ui.rectFill(r_l, 6, theme.rgba(0x37393d, 1.0));
-        ui.divider(seg_x + 33, 7, 1, 34, theme.rgba(0x3f4145, 1.0));
+        const r_insp: zui.Rect = .{ .x = right_edge - 154, .y = 6, .w = 34, .h = 36 };
+        const grp_hov: f32 = if (ui.isHovered(ID_HDR_GRID) or ui.isHovered(ID_HDR_LIST) or ui.isHovered(ID_HDR_INSPECTOR)) 0.6 else 0.0;
+        ui.liquidGlassGroup(
+            &.{ .{ .rect = r_seg, .radii = @splat(8.0) }, .{ .rect = r_insp, .radii = @splat(8.0) } },
+            theme.rgba(0x212329, 0.68),
+            0.26,
+            20.0,
+            grp_hov,
+        );
+        ui.rectBorder(r_seg, 8, .{ 0, 0, 0, 0 }, theme.rgba(0xffffff, 0.14), 1.0);
+        const seg_hi = theme.rgba(0xffffff, if (ui.liquid_glass) 0.14 else 0.18);
+        if (is_grid) ui.rectFill(r_g, 6, seg_hi) else ui.rectFill(r_l, 6, seg_hi);
+        ui.divider(seg_x + 33, 7, 1, 34, theme.rgba(0xffffff, 0.12));
         ui.icon(.grid, .{ .x = seg_x + 9.5, .y = 17, .w = 14, .h = 14 }, theme.Palette.textPrimary());
         ui.icon(.list, .{ .x = seg_x + 43.5, .y = 17, .w = 14, .h = 14 }, theme.Palette.textPrimary());
         ui.registerHit(ID_HDR_GRID, "view_btn", st.t("网格视图", "Grid view"), r_g);
         ui.registerHit(ID_HDR_LIST, "view_btn", st.t("列表视图", "List view"), r_l);
-        const r_insp: zui.Rect = .{ .x = right_edge - 154, .y = 6, .w = 34, .h = 36 };
         ui.rectBorder(
             r_insp,
             8,
-            if (st.prefs.show_details) st.pal.accentBg(0.30) else theme.rgba(0x161a27, 0.86),
-            if (st.prefs.show_details) st.pal.accent(0.45) else theme.rgba(0xffffff, 0.10),
+            if (st.prefs.show_details) st.pal.accentBg(0.28) else .{ 0, 0, 0, 0 },
+            if (st.prefs.show_details) st.pal.accent(0.48) else theme.rgba(0xffffff, 0.14),
             1.0,
         );
         ui.icon(.sidebar_right, .{ .x = r_insp.x + 9, .y = 16.5, .w = 16, .h = 15 }, theme.Palette.textPrimary());
@@ -293,26 +313,56 @@ fn buildHeaderbar(ui: *Ui, st: *const AppState, cx: f32, cw: f32) void {
 fn buildLibraryPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: f32, cw: f32, h: f32, now_ns: u64) void {
     const det_w: f32 = if (st.prefs.show_details) 332.0 else 0.0;
     const left_w = cw - det_w;
-    ui.rectFill(.{ .x = cx, .y = 49, .w = left_w, .h = 68 }, 0, st.pal.subToolbarBg());
-    ui.divider(cx, 117, left_w, 1, theme.rgba(0x353839, 0.95));
-    ui.rectFill(.{ .x = cx + 16, .y = 59, .w = left_w - 32, .h = 48 }, 6, st.pal.subToolbarTray());
+    const is_grid = std.mem.eql(u8, st.prefs.view, "grid");
+    const top_pad: f32 = if (ui.liquid_glass) 70.0 else 0.0;
+    const wall: zui.Rect = if (ui.liquid_glass)
+        .{ .x = cx, .y = 49, .w = left_w, .h = h - 49 }
+    else
+        .{ .x = cx, .y = 118, .w = left_w, .h = h - 118 };
+
+    if (ui.liquid_glass) {
+        ui.rectFill(wall, 0, st.pal.tileWallBg());
+        if (st.filtered.items.len == 0) {
+            const has_any = st.media.items.len > 0;
+            const ey = wall.y + top_pad + (wall.h - top_pad) * 0.40;
+            ui.label(.{ .x = wall.x, .y = ey, .w = wall.w, .h = 28 }, if (has_any) st.t("没有匹配的壁纸", "No matching wallpapers") else st.t("媒体库是空的", "Library is empty"), 18, .bold, .center, theme.Palette.textPrimary());
+            ui.label(.{ .x = wall.x, .y = ey + 34, .w = wall.w, .h = 20 }, if (has_any) st.t("尝试调整搜索词或筛选条件。", "Try clearing your search query or filters.") else st.t("把图片或视频放进壁纸目录，然后点“重新扫描”。", "Add images or videos to your wallpaper folder, then click Rescan."), 12.5, .regular, .center, theme.Palette.textMuted());
+            const act_lbl = if (has_any) st.t("清空搜索与筛选", "Clear Search & Filters") else st.t("前往设置添加目录", "Add Folder in Settings");
+            ui.primaryButton(ID_LIB_EMPTY_ACTION, .{ .x = wall.x + wall.w * 0.5 - 92, .y = ey + 68, .w = 184, .h = 36 }, act_lbl, 8.0);
+        } else if (is_grid) {
+            buildMondrianGrid(ui, st, worker, wall, top_pad, now_ns);
+        } else {
+            buildListWall(ui, st, worker, wall, top_pad, now_ns);
+        }
+        if (st.filtered.items.len > 0 and st.scrollPtr(.lib).currentAt(now_ns) > 2.0) {
+            ui.scrollEdgeBlur(.{ .x = wall.x, .y = 49, .w = wall.w, .h = 28.0 }, true, st.pal.windowBg());
+        }
+        const r_tray: zui.Rect = .{ .x = cx + 16, .y = 57, .w = left_w - 32, .h = 50 };
+        ui.scene.item(0, .{ .shadow = .{ .rect = r_tray, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.36), .offset = .{ 0, 6 }, .blur = 18, .spread = 0 } } });
+        ui.liquidGlass(r_tray, 14.0, theme.rgba(0x141724, if (st.pal.frosted) 0.42 else 0.52), 0.30, 0.0, theme.rgba(0xffffff, 0.15));
+        ui.registerHit(ID_LIB_TRAY, "toolbar_capsule", "", r_tray);
+    } else {
+        ui.rectFill(.{ .x = cx, .y = 49, .w = left_w, .h = 68 }, 0, st.pal.subToolbarBg());
+        ui.divider(cx, 117, left_w, 1, theme.rgba(0x353839, 0.95));
+        ui.rectFill(.{ .x = cx + 16, .y = 59, .w = left_w - 32, .h = 48 }, 6, st.pal.subToolbarTray());
+    }
+
     const sort_lbl = core.locale.sortLabel(st.lang, st.prefs.sort);
     const flt_lbl = core.locale.filterLabel(st.lang, st.prefs.filter);
     const r_sort: zui.Rect = .{ .x = cx + 22, .y = 65, .w = 104, .h = 36 };
     const sort_open = st.open_dropdown == ID_LIB_SORT;
-    ui.rectBorder(r_sort, 7, theme.rgba(0x161925, 0.92), if (sort_open) st.pal.accent(0.85) else theme.rgba(0x2d303b, 1.0), 1.0);
+    ui.rectBorder(r_sort, 8, theme.rgba(0x161925, if (ui.liquid_glass) 0.46 else 0.92), if (sort_open) st.pal.accent(0.85) else theme.rgba(0xffffff, 0.12), 1.0);
     ui.icon(.sort, .{ .x = r_sort.x + 10, .y = r_sort.y + 11, .w = 14, .h = 14 }, theme.Palette.textPrimary());
     ui.label(.{ .x = r_sort.x + 28, .y = r_sort.y, .w = 72, .h = 36 }, sort_lbl, 12.0, .medium, .start, theme.Palette.textPrimary());
     ui.registerHit(ID_LIB_SORT, "toolbar_pill", sort_lbl, r_sort);
     if (sort_open) syncDropdownAnchor(ui, st, r_sort);
     const r_flt: zui.Rect = .{ .x = cx + 134, .y = 65, .w = 100, .h = 36 };
     const flt_open = st.open_dropdown == ID_LIB_FILTER;
-    ui.rectBorder(r_flt, 7, theme.rgba(0x151925, 0.92), if (flt_open) st.pal.accent(0.85) else theme.rgba(0x2c303b, 1.0), 1.0);
+    ui.rectBorder(r_flt, 8, theme.rgba(0x151925, if (ui.liquid_glass) 0.46 else 0.92), if (flt_open) st.pal.accent(0.85) else theme.rgba(0xffffff, 0.12), 1.0);
     ui.icon(.filter, .{ .x = r_flt.x + 10, .y = r_flt.y + 11, .w = 14, .h = 14 }, theme.Palette.textPrimary());
     ui.label(.{ .x = r_flt.x + 28, .y = r_flt.y, .w = 68, .h = 36 }, flt_lbl, 12.0, .medium, .start, theme.Palette.textPrimary());
     ui.registerHit(ID_LIB_FILTER, "toolbar_pill", flt_lbl, r_flt);
     if (flt_open) syncDropdownAnchor(ui, st, r_flt);
-    const is_grid = std.mem.eql(u8, st.prefs.view, "grid");
     if (is_grid) {
         ui.icon(.zoom_in, .{ .x = cx + 244, .y = 75, .w = 16, .h = 16 }, theme.Palette.textMuted());
         const t = (@as(f32, @floatFromInt(st.prefs.card_size)) - 160.0) / 200.0;
@@ -323,7 +373,7 @@ fn buildLibraryPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: f
     const sx = cx + 388;
     const sw = @min(278.0, @max(140.0, left_w - 460.0));
     const r_search: zui.Rect = .{ .x = sx, .y = 65, .w = sw, .h = 36 };
-    ui.rectBorder(r_search, 7, theme.rgba(0x141720, 0.94), if (st.focused == .search) st.pal.accent(0.75) else theme.rgba(0x26282f, 1.0), 1.0);
+    ui.rectBorder(r_search, 8, theme.rgba(0x141720, if (ui.liquid_glass) 0.50 else 0.94), if (st.focused == .search) st.pal.accent(0.75) else theme.rgba(0xffffff, 0.12), 1.0);
     ui.icon(.search, .{ .x = sx + 12, .y = 76, .w = 14, .h = 14 }, theme.Palette.textMuted());
     if (st.focused == .search) st.ime_rect = .{ .x = r_search.x, .y = r_search.y + ui.offset_y, .w = r_search.w, .h = r_search.h };
     var sq_buf: [256]u8 = undefined;
@@ -346,21 +396,20 @@ fn buildLibraryPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: f
         else
             std.fmt.bufPrint(&cnt_buf, "{d} / {d}", .{ st.filtered.items.len, st.media.items.len }) catch "0");
     ui.label(.{ .x = cx + left_w - 110, .y = 65, .w = 88, .h = 36 }, cnt_txt, 11.5, .regular, .end, theme.Palette.textMuted());
-    const wall: zui.Rect = .{ .x = cx, .y = 118, .w = left_w, .h = h - 118 };
-    ui.rectFill(wall, 0, st.pal.tileWallBg());
-    if (st.filtered.items.len == 0) {
-        const has_any = st.media.items.len > 0;
-        ui.label(.{ .x = wall.x, .y = wall.y + wall.h * 0.40, .w = wall.w, .h = 28 }, if (has_any) st.t("没有匹配的壁纸", "No matching wallpapers") else st.t("媒体库是空的", "Library is empty"), 18, .bold, .center, theme.Palette.textPrimary());
-        ui.label(.{ .x = wall.x, .y = wall.y + wall.h * 0.40 + 34, .w = wall.w, .h = 20 }, if (has_any) st.t("尝试调整搜索词或筛选条件。", "Try clearing your search query or filters.") else st.t("把图片或视频放进壁纸目录，然后点“重新扫描”。", "Add images or videos to your wallpaper folder, then click Rescan."), 12.5, .regular, .center, theme.Palette.textMuted());
-        const act_lbl = if (has_any) st.t("清空搜索与筛选", "Clear Search & Filters") else st.t("前往设置添加目录", "Add Folder in Settings");
-        ui.primaryButton(ID_LIB_EMPTY_ACTION, .{ .x = wall.x + wall.w * 0.5 - 92, .y = wall.y + wall.h * 0.40 + 68, .w = 184, .h = 36 }, act_lbl, 8.0);
-    } else if (is_grid) {
-        buildMondrianGrid(ui, st, worker, wall, now_ns);
-    } else {
-        buildListWall(ui, st, worker, wall, now_ns);
-    }
-    if (st.filtered.items.len > 0 and st.scrollPtr(.lib).currentAt(now_ns) > 2.0) {
-        ui.scrollEdgeBlur(.{ .x = wall.x, .y = wall.y, .w = wall.w, .h = 18.0 }, true, st.pal.windowBg());
+
+    if (!ui.liquid_glass) {
+        ui.rectFill(wall, 0, st.pal.tileWallBg());
+        if (st.filtered.items.len == 0) {
+            const has_any = st.media.items.len > 0;
+            ui.label(.{ .x = wall.x, .y = wall.y + wall.h * 0.40, .w = wall.w, .h = 28 }, if (has_any) st.t("没有匹配的壁纸", "No matching wallpapers") else st.t("媒体库是空的", "Library is empty"), 18, .bold, .center, theme.Palette.textPrimary());
+            ui.label(.{ .x = wall.x, .y = wall.y + wall.h * 0.40 + 34, .w = wall.w, .h = 20 }, if (has_any) st.t("尝试调整搜索词或筛选条件。", "Try clearing your search query or filters.") else st.t("把图片或视频放进壁纸目录，然后点“重新扫描”。", "Add images or videos to your wallpaper folder, then click Rescan."), 12.5, .regular, .center, theme.Palette.textMuted());
+            const act_lbl = if (has_any) st.t("清空搜索与筛选", "Clear Search & Filters") else st.t("前往设置添加目录", "Add Folder in Settings");
+            ui.primaryButton(ID_LIB_EMPTY_ACTION, .{ .x = wall.x + wall.w * 0.5 - 92, .y = wall.y + wall.h * 0.40 + 68, .w = 184, .h = 36 }, act_lbl, 8.0);
+        } else if (is_grid) {
+            buildMondrianGrid(ui, st, worker, wall, 0.0, now_ns);
+        } else {
+            buildListWall(ui, st, worker, wall, 0.0, now_ns);
+        }
     }
     if (st.prefs.show_details) {
         buildDetailsPane(ui, st, worker, cx + left_w, det_w, h, now_ns);
@@ -378,22 +427,24 @@ fn ensureThumbRequested(st: *AppState, worker: *ipc_worker.IpcWorker, tkey: []co
     }
 }
 
-fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zui.Rect, now_ns: u64) void {
+fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zui.Rect, top_pad: f32, now_ns: u64) void {
     const avail_w: i32 = @intFromFloat(@max(64.0, wall.w - 15.0));
     const lay = st.ensureEditorialLayout(avail_w) orelse return;
     const sc = st.scrollPtr(.lib);
-    const spec = sc.prepareBuild(wall, lay.total_height + 12.0, now_ns);
+    const spec = sc.prepareBuild(wall, top_pad + lay.total_height + 12.0, now_ns);
     const cur_scroll = sc.currentAt(now_ns);
     const pref_lo = @max(0.0, cur_scroll - 220.0);
     const pref_hi = cur_scroll + wall.h + 220.0;
     ui.pushScroll(.lib, wall, 0, spec);
     const active_path = st.currentMediaPath();
     const sel = st.selectedItem();
-    const range = lay.visibleRange(@max(0.0, spec.vis_from - 4.0), spec.vis_to);
+    const lay_from = @max(0.0, spec.vis_from - top_pad - 4.0);
+    const lay_to = @max(0.0, spec.vis_to - top_pad);
+    const range = lay.visibleRange(lay_from, lay_to);
     const visible_tiles = lay.tiles.items[range[0]..range[1]];
     for (visible_tiles) |t| {
-        if (t.y + t.height < spec.vis_from - 4.0) continue;
-        const ty = wall.y + 4.0 + t.y;
+        if (top_pad + 4.0 + t.y + t.height < spec.vis_from - 4.0) continue;
+        const ty = wall.y + top_pad + 4.0 + t.y;
         const item_idx = st.filtered.items[t.index];
         const item = &st.media.items[item_idx];
         const rect: zui.Rect = .{ .x = wall.x + 4.0 + t.x, .y = ty, .w = t.width, .h = t.height };
@@ -488,9 +539,10 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
         while (ri > 0) {
             ri -= 1;
             const t = visible_tiles[ri];
-            if (t.y + t.height < spec.vis_from - 4.0) continue;
-            const is_vis = t.y + t.height >= cur_scroll and t.y <= cur_scroll + wall.h;
-            const in_pref = t.y + t.height >= pref_lo and t.y <= pref_hi;
+            const tile_top = top_pad + 4.0 + t.y;
+            if (tile_top + t.height < spec.vis_from - 4.0) continue;
+            const is_vis = tile_top + t.height >= cur_scroll and tile_top <= cur_scroll + wall.h;
+            const in_pref = tile_top + t.height >= pref_lo and tile_top <= pref_hi;
             if (overscan_pass and (is_vis or !in_pref)) continue;
             if (!overscan_pass and !is_vis) continue;
             const item_idx = st.filtered.items[t.index];
@@ -508,9 +560,9 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
     ui.drawScrollbar(.lib, sc, st.scrollbar_drag_slot == .lib);
 }
 
-fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zui.Rect, now_ns: u64) void {
+fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zui.Rect, top_pad: f32, now_ns: u64) void {
     const row_h: f32 = 78.0;
-    const total_h: f32 = @as(f32, @floatFromInt(st.filtered.items.len)) * row_h + 12.0;
+    const total_h: f32 = top_pad + @as(f32, @floatFromInt(st.filtered.items.len)) * row_h + 12.0;
     const sc = st.scrollPtr(.lib);
     const spec = sc.prepareBuild(wall, total_h, now_ns);
     const cur_scroll = sc.currentAt(now_ns);
@@ -518,11 +570,17 @@ fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zu
     const pref_hi = cur_scroll + wall.h + 220.0;
     ui.pushScroll(.lib, wall, 0, spec);
     const active_path = st.currentMediaPath();
-    const range = virtual.uniformRange(st.filtered.items.len, row_h, 1, @max(0.0, spec.vis_from - 6.0), spec.vis_to);
+    const range = virtual.uniformRange(
+        st.filtered.items.len,
+        row_h,
+        1,
+        @max(0.0, spec.vis_from - top_pad - 6.0),
+        @max(0.0, spec.vis_to - top_pad - 6.0),
+    );
     const vis_items = st.filtered.items[range.first..range.end];
     for (vis_items, range.first..) |midx, i| {
         const item = &st.media.items[midx];
-        const row_y = 6.0 + @as(f32, @floatFromInt(i)) * row_h;
+        const row_y = top_pad + 6.0 + @as(f32, @floatFromInt(i)) * row_h;
         const ry = wall.y + row_y;
         const rect: zui.Rect = .{ .x = wall.x + 12, .y = ry, .w = wall.w - 24, .h = row_h - 6 };
         const cid = ID_CARD_BASE + @as(u32, @intCast(midx));
@@ -578,7 +636,7 @@ fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zu
         while (ri > 0) {
             ri -= 1;
             const midx = vis_items[ri];
-            const row_y = 6.0 + @as(f32, @floatFromInt(range.first + ri)) * row_h;
+            const row_y = top_pad + 6.0 + @as(f32, @floatFromInt(range.first + ri)) * row_h;
             const is_vis = row_y + row_h >= cur_scroll and row_y <= cur_scroll + wall.h;
             const in_pref = row_y + row_h >= pref_lo and row_y <= pref_hi;
             if (overscan_pass and (is_vis or !in_pref)) continue;
@@ -1049,7 +1107,7 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
     const play_h: f32 = 115.0;
     const perf_h: f32 = 10.0 * 56.0;
     const decode_h: f32 = 7.0 * 56.0;
-    const desktop_h: f32 = if (is_user) 174.0 else 116.0;
+    const desktop_h: f32 = if (is_user) 232.0 else 174.0;
     const total_h: f32 = 75.0 + g1_h + (59.0 + g2_h + 32.0) + (play_h + 62.0) + (perf_h + 60.0) + (decode_h + 58.0) + (desktop_h + 58.0) + 120.0;
     const sc = st.scrollPtr(.settings);
     const spec = sc.prepareBuild(vp, total_h, now_ns);
@@ -1232,6 +1290,11 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         ui.label(.{ .x = col_x + 14, .y = dy6 + 10, .w = 340, .h = 20 }, st.t("毛玻璃效果", "Frosted glass"), 13.0, .medium, .start, theme.Palette.textPrimary());
         ui.label(.{ .x = col_x + 14, .y = dy6 + 32, .w = 440, .h = 16 }, st.t("启用半透明窗口背景与 Wayland 合成器毛玻璃模糊", "Enable translucent window backdrop with Wayland compositor blur"), 11.0, .regular, .start, theme.Palette.textMuted());
         ui.toggleSwitch(ID_SET_FROSTED_GLASS, col_x + 516, dy6 + 16, st.prefs.frosted_glass, st.t("毛玻璃效果", "Frosted glass"));
+        dy6 += 58.0;
+        ui.divider(col_x, dy6, col_w, 1, theme.Palette.cardDivider());
+        ui.label(.{ .x = col_x + 14, .y = dy6 + 10, .w = 340, .h = 20 }, st.t("液态玻璃材质", "Liquid Glass material"), 13.0, .medium, .start, theme.Palette.textPrimary());
+        ui.label(.{ .x = col_x + 14, .y = dy6 + 32, .w = 440, .h = 16 }, st.t("浮动胶囊、分组药丸与弹出层的实时 Vulkan 光学折射玻璃", "Real-time Vulkan refractive optical glass on floating bars & overlays"), 11.0, .regular, .start, theme.Palette.textMuted());
+        ui.toggleSwitch(ID_SET_LIQUID_GLASS, col_x + 516, dy6 + 16, st.prefs.liquid_glass, st.t("液态玻璃材质", "Liquid Glass material"));
     }
     const g7_y = g6_y + desktop_h + 58.0;
     if (ui.isVisibleY(g7_y, 96.0)) {
@@ -1290,11 +1353,10 @@ fn buildAboutPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u64)
 }
 
 fn buildTelemetryPopover(ui: *Ui, st: *const AppState, cx: f32) void {
-    const r: zui.Rect = .{ .x = cx + 130, .y = 48, .w = 310, .h = 158 };
+    const r: zui.Rect = .{ .x = cx + 130, .y = 48, .w = 310, .h = 166 };
     ui.registerHit(ID_MODAL_BACKDROP, "popover", "telemetry", r);
     ui.scene.item(0, .{ .shadow = .{ .rect = r, .radii = @splat(10), .shadow = .{ .color = theme.rgba(0x000000, 0.5), .offset = .{ 0, 8 }, .blur = 20, .spread = 0 } } });
-    ui.liquidGlass(r, 10, theme.rgba(0x141724, 0.62), 0.35, 0.0);
-    ui.rectBorder(r, 10, theme.rgba(0x161923, 0.78), theme.rgba(0xffffff, 0.16), 1.0);
+    ui.liquidGlass(r, 10, theme.rgba(0x141724, 0.34), 0.34, 0.0, theme.rgba(0xffffff, 0.16));
     ui.label(.{ .x = r.x + 14, .y = r.y + 10, .w = r.w - 28, .h = 20 }, st.t("播放状态与性能", "Playback & Performance"), 13.0, .bold, .start, theme.Palette.textPrimary());
     ui.divider(r.x + 12, r.y + 36, r.w - 24, 1, theme.Palette.divider());
     var b1: [96]u8 = undefined;
@@ -1320,6 +1382,7 @@ fn buildTelemetryPopover(ui: *Ui, st: *const AppState, cx: f32) void {
         }) catch "";
     ui.label(.{ .x = r.x + 14, .y = r.y + 92, .w = r.w - 28, .h = 20 }, t3, 11.5, .regular, .start, theme.Palette.textMuted());
     ui.label(.{ .x = r.x + 14, .y = r.y + 118, .w = r.w - 28, .h = 20 }, if (st.pal.frosted) st.t("外观：Wayland 毛玻璃（已开启）", "Look: Wayland frosted glass (On)") else st.t("外观：曜晶深色（不透明）", "Look: Obsidian dark (Opaque)"), 11.5, .regular, .start, st.pal.accent(1.0));
+    ui.label(.{ .x = r.x + 14, .y = r.y + 138, .w = r.w - 28, .h = 18 }, if (st.prefs.liquid_glass) st.t("材质：zui-kit 液态玻璃折射（已开启）", "Material: zui-kit Liquid Glass (On)") else st.t("材质：纯色平面回退", "Material: Solid fallback (Off)"), 11.0, .regular, .start, theme.Palette.textMuted());
 }
 
 fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
@@ -1488,8 +1551,7 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
         above_y;
     const r: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.scene.item(0, .{ .shadow = .{ .rect = r, .radii = @splat(10), .shadow = .{ .color = theme.rgba(0x000000, 0.55), .offset = .{ 0, 8 }, .blur = 22, .spread = 0 } } });
-    ui.liquidGlass(r, 10, theme.rgba(0x141726, 0.64), 0.30, 0.0);
-    ui.rectBorder(r, 10, theme.rgba(0x161a26, 0.80), theme.rgba(0xffffff, 0.16), 1.0);
+    ui.liquidGlass(r, 10, theme.rgba(0x141726, 0.36), 0.32, 0.0, theme.rgba(0xffffff, 0.16));
     for (0..count) |i| {
         const item_id = ID_DD_ITEM_BASE + @as(u32, @intCast(i));
         const er: zui.Rect = .{ .x = mx + 6.0, .y = my + 6.0 + @as(f32, @floatFromInt(i)) * row_h, .w = mw - 12.0, .h = row_h - 2.0 };
@@ -1519,8 +1581,7 @@ fn buildContextMenu(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     const my = std.math.clamp(st.ctx_menu_y, 8, h - mh - 8);
     const r: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.scene.item(0, .{ .shadow = .{ .rect = r, .radii = @splat(10), .shadow = .{ .color = theme.rgba(0x000000, 0.55), .offset = .{ 0, 8 }, .blur = 22, .spread = 0 } } });
-    ui.liquidGlass(r, 10, theme.rgba(0x141726, 0.64), 0.30, 0.0);
-    ui.rectBorder(r, 10, theme.rgba(0x161a26, 0.80), theme.rgba(0xffffff, 0.16), 1.0);
+    ui.liquidGlass(r, 10, theme.rgba(0x141726, 0.36), 0.32, 0.0, theme.rgba(0xffffff, 0.16));
     const entries = [_]struct { id: u32, txt: []const u8 }{
         .{ .id = ID_CTX_APPLY, .txt = st.t("应用壁纸", "Apply wallpaper") },
         .{ .id = ID_CTX_PIN, .txt = st.t("只放这一项（锁定）", "Pin this wallpaper") },
@@ -1565,8 +1626,7 @@ fn buildConfirmDeletePlaylistModal(ui: *Ui, st: *const AppState, w: f32, h: f32)
     const modal: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.registerHit(ID_MODAL_BACKDROP, "modal", st.t("删除确认", "Confirm delete"), modal);
     ui.scene.item(0, .{ .shadow = .{ .rect = modal, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.6), .offset = .{ 0, 14 }, .blur = 32, .spread = 0 } } });
-    ui.liquidGlass(modal, 14, theme.rgba(0x161924, 0.68), 0.35, 0.0);
-    ui.rectBorder(modal, 14, theme.rgba(0x161924, 0.82), theme.rgba(0xe05561, 0.42), 1.0);
+    ui.liquidGlass(modal, 14, theme.rgba(0x161924, 0.40), 0.35, 0.0, theme.rgba(0xe05561, 0.42));
     ui.label(.{ .x = mx + 22, .y = my + 20, .w = mw - 44, .h = 24 }, st.t("删除播放列表？", "Delete playlist?"), 16.5, .bold, .start, theme.Palette.textPrimary());
     const pl_name = if (st.selected_playlist_idx) |pi| (if (pi < st.playlists.items.len) st.playlists.items[pi].name else "") else "";
     var mbuf: [192]u8 = undefined;
@@ -1592,8 +1652,7 @@ fn buildAboutModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     const modal: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.registerHit(ID_MODAL_BACKDROP, "modal", st.t("关于窗口", "About"), modal);
     ui.scene.item(0, .{ .shadow = .{ .rect = modal, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.6), .offset = .{ 0, 14 }, .blur = 32, .spread = 0 } } });
-    ui.liquidGlass(modal, 14, theme.rgba(0x161924, 0.68), 0.35, 0.0);
-    ui.rectBorder(modal, 14, theme.rgba(0x161924, 0.82), theme.rgba(0xffffff, 0.16), 1.0);
+    ui.liquidGlass(modal, 14, theme.rgba(0x161924, 0.40), 0.35, 0.0, theme.rgba(0xffffff, 0.16));
     _ = ui.picture("app:liuguang-icon", .{ .x = mx + mw * 0.5 - 36, .y = my + 28, .w = 72, .h = 72 }, .contain, 16);
     ui.label(.{ .x = mx, .y = my + 112, .w = mw, .h = 28 }, st.t("流光 Liuguang", "Liuguang"), 20.0, .bold, .center, theme.Palette.textPrimary());
     ui.label(.{ .x = mx, .y = my + 144, .w = mw, .h = 20 }, st.t("版本 " ++ core.version ++ " · ZUI 0.1.2 + zui-kit 0.1.0 · Vulkan 1.3", "Version " ++ core.version ++ " · ZUI 0.1.2 + zui-kit 0.1.0 · Vulkan 1.3"), 11.5, .regular, .center, theme.Palette.textMuted());
@@ -1619,8 +1678,7 @@ fn drawSettingsTextRow(ui: *Ui, st: *AppState, field: state_mod.FocusedField, ti
 fn buildToast(ui: *Ui, cx: f32, cw: f32, h: f32, msg: []const u8) void {
     const tw: f32 = 380;
     const r: zui.Rect = .{ .x = cx + (cw - tw) * 0.5, .y = h - 64, .w = tw, .h = 38 };
-    ui.liquidGlass(r, 19, theme.rgba(0x1b2030, 0.68), 0.35, 0.0);
-    ui.rectBorder(r, 19, theme.rgba(0x1b2030, 0.78), theme.rgba(0xffffff, 0.18), 1.0);
+    ui.liquidGlass(r, 19, theme.rgba(0x1b2030, 0.38), 0.35, 0.0, theme.rgba(0xffffff, 0.18));
     ui.label(r, msg, 12.5, .medium, .center, theme.Palette.textPrimary());
 }
 
@@ -1634,8 +1692,7 @@ fn buildShortcutsModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     const modal: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.registerHit(ID_MODAL_BACKDROP, "modal", st.t("快捷键", "Keyboard Shortcuts"), modal);
     ui.scene.item(0, .{ .shadow = .{ .rect = modal, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.6), .offset = .{ 0, 14 }, .blur = 32, .spread = 0 } } });
-    ui.liquidGlass(modal, 14, theme.rgba(0x161924, 0.66), 0.35, 0.0);
-    ui.rectBorder(modal, 14, theme.rgba(0x161924, if (st.pal.frosted) 0.76 else 0.84), theme.rgba(0xffffff, 0.16), 1.0);
+    ui.liquidGlass(modal, 14, theme.rgba(0x161924, if (st.pal.frosted) 0.34 else 0.42), 0.35, 0.0, theme.rgba(0xffffff, 0.16));
     ui.label(.{ .x = mx + 24, .y = my + 20, .w = 240, .h = 26 }, st.t("快捷键", "Keyboard Shortcuts"), 18.0, .bold, .start, theme.Palette.textPrimary());
     ui.label(.{ .x = mx + 24, .y = my + 48, .w = mw - 80, .h = 18 }, st.t("在这些按键之外，卡片上单击即应用", "Beyond these keys, clicking any card applies it immediately"), 12.0, .regular, .start, theme.Palette.textMuted());
     const cr: zui.Rect = .{ .x = mx + mw - 44, .y = my + 18, .w = 26, .h = 26 };
@@ -1681,12 +1738,11 @@ fn buildCommandPalette(ui: *Ui, st: *AppState, w: f32, h: f32) void {
     const modal: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
     ui.registerHit(ID_MODAL_BACKDROP, "modal", st.t("命令面板", "Command Palette"), modal);
     ui.scene.item(0, .{ .shadow = .{ .rect = modal, .radii = @splat(14), .shadow = .{ .color = theme.rgba(0x000000, 0.62), .offset = .{ 0, 16 }, .blur = 36, .spread = 0 } } });
-    ui.liquidGlass(modal, 14, theme.rgba(0x161926, 0.66), 0.32, 0.0);
-    ui.rectBorder(modal, 14, theme.rgba(0x161926, 0.80), theme.rgba(0xffffff, 0.18), 1.0);
+    ui.liquidGlass(modal, 14, theme.rgba(0x161926, 0.36), 0.34, 0.0, theme.rgba(0xffffff, 0.18));
 
     const r_inp: zui.Rect = .{ .x = mx + 12.0, .y = my + 10.0, .w = mw - 24.0, .h = 38.0 };
     if (st.focused == .palette) st.ime_rect = .{ .x = r_inp.x, .y = r_inp.y + ui.offset_y, .w = r_inp.w, .h = r_inp.h };
-    ui.rectBorder(r_inp, 9, theme.rgba(0x10131e, 0.72), st.pal.accent(0.55), 1.0);
+    ui.rectBorder(r_inp, 9, theme.rgba(0x10131e, if (ui.liquid_glass) 0.44 else 0.72), st.pal.accent(0.55), 1.0);
     ui.icon(.search, .{ .x = r_inp.x + 12.0, .y = r_inp.y + 11.0, .w = 15.0, .h = 15.0 }, theme.Palette.textMuted());
     if (q.len > 0) {
         ui.label(.{ .x = r_inp.x + 36.0, .y = r_inp.y, .w = r_inp.w - 110.0, .h = 38.0 }, q, 13.0, .regular, .start, theme.Palette.textPrimary());

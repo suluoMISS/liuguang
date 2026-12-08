@@ -176,6 +176,7 @@ pub const PaletteAction = union(enum) {
     rescan,
     toggle_view,
     toggle_frosted,
+    toggle_liquid_glass,
     toggle_layer,
     open_page: Page,
     show_shortcuts,
@@ -843,6 +844,12 @@ pub fn collectPaletteEntries(self: *const AppState, query: []const u8, out: *[8]
             .title = if (self.prefs.frosted_glass) self.t("关闭窗口毛玻璃效果", "Disable frosted glass") else self.t("开启窗口毛玻璃效果", "Enable frosted glass"),
             .sub = "frosted glass backdrop blur translucent",
             .badge = self.t("外观", "Look"),
+        },
+        .{
+            .action = .toggle_liquid_glass,
+            .title = if (self.prefs.liquid_glass) self.t("关闭液态玻璃材质", "Disable Liquid Glass") else self.t("开启液态玻璃材质", "Enable Liquid Glass"),
+            .sub = "liquid glass refraction shader optical",
+            .badge = self.t("材质", "Glass"),
         },
         .{
             .action = .toggle_layer,

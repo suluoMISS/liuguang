@@ -37,8 +37,11 @@ pub const Ui = struct {
     cull_min_y: f32 = -1e9,
     cull_max_y: f32 = 1e9,
     deferred_picture: bool = false,
+    liquid_glass: bool = true,
     glass_pool: [24]zui.Glass = undefined,
     glass_used: usize = 0,
+    glass_pane_pool: [4][zui.glass_mod.max_panes]zui.GlassPane = undefined,
+    glass_pane_groups_used: usize = 0,
     blur_pool: [8]zui.ProgressiveBlur = undefined,
     blur_used: usize = 0,
 
@@ -50,6 +53,7 @@ pub const Ui = struct {
         self.cull_active = false;
         self.deferred_picture = false;
         self.glass_used = 0;
+        self.glass_pane_groups_used = 0;
         self.blur_used = 0;
         self.scene.begin();
     }
@@ -156,10 +160,19 @@ pub const Ui = struct {
     }
 
     /// Emits a Vulkan Liquid Glass backdrop refraction/blur group using zui-kit's glass optics.
-    pub fn liquidGlass(self: *Ui, rect: zui.Rect, radius: f32, tint: zui.Color, clarity: f32, hover: f32) void {
+    /// Emits a zui-kit Liquid Glass material panel (with opaque fallback when disabled), plus optional hairline edge.
+    pub fn liquidGlass(self: *Ui, rect: zui.Rect, radius: f32, tint: zui.Color, clarity: f32, hover: f32, edge: ?zui.Color) void {
         if (rect.w <= 0 or rect.h <= 0) return;
         if (!self.isVisibleY(rect.y, rect.h)) return;
-        if (self.glass_used >= self.glass_pool.len) return;
+        if (!self.liquid_glass or self.glass_used >= self.glass_pool.len) {
+            const fb = zui_kit.glass.fallbackSurface(.{ .dark = true }, tint, self.pal.accent(0.18));
+            if (edge) |ec| {
+                self.rectBorder(rect, radius, fb, ec, 1.0);
+            } else {
+                self.rectFill(rect, radius, fb);
+            }
+            return;
+        }
         const idx = self.glass_used;
         self.glass_used += 1;
         self.glass_pool[idx] = zui_kit.glass.toZuiGlass(
@@ -176,10 +189,57 @@ pub const Ui = struct {
         );
         self.scene.push(0, .{ .clip = .{ .rect = rect, .radius = radius }, .glass = &self.glass_pool[idx] });
         self.scene.pop();
+        if (edge) |ec| {
+            self.rectBorder(rect, radius, .{ 0, 0, 0, 0 }, ec, 1.0);
+        }
+    }
+
+    /// Emits a merged multi-pane zui-kit Liquid Glass group across sibling pills/controls (or per-pane fallbacks when disabled).
+    pub fn liquidGlassGroup(self: *Ui, panes: []const zui.GlassPane, tint: zui.Color, clarity: f32, merge: f32, hover: f32) void {
+        if (panes.len == 0) return;
+        if (!self.liquid_glass or panes.len > zui.glass_mod.max_panes or
+            self.glass_used >= self.glass_pool.len or self.glass_pane_groups_used >= self.glass_pane_pool.len)
+        {
+            const fb = zui_kit.glass.fallbackSurface(.{ .dark = true }, tint, self.pal.accent(0.16));
+            for (panes) |p| {
+                self.rectBorder(p.rect, p.radii[0], fb, theme.rgba(0xffffff, 0.14), 1.0);
+            }
+            return;
+        }
+        var min_x: f32 = panes[0].rect.x;
+        var min_y: f32 = panes[0].rect.y;
+        var max_x: f32 = panes[0].rect.x + panes[0].rect.w;
+        var max_y: f32 = panes[0].rect.y + panes[0].rect.h;
+        for (panes[1..]) |p| {
+            min_x = @min(min_x, p.rect.x);
+            min_y = @min(min_y, p.rect.y);
+            max_x = @max(max_x, p.rect.x + p.rect.w);
+            max_y = @max(max_y, p.rect.y + p.rect.h);
+        }
+        const bounds: zui.Rect = .{ .x = min_x, .y = min_y, .w = @max(1.0, max_x - min_x), .h = @max(1.0, max_y - min_y) };
+        if (!self.isVisibleY(bounds.y, bounds.h)) return;
+
+        const gidx = self.glass_pane_groups_used;
+        self.glass_pane_groups_used += 1;
+        var grp: zui_kit.glass.Group = .{
+            .merge = merge,
+            .options = .{ .style = .regular, .clarity = clarity, .tint = tint, .interactive = hover > 0 },
+        };
+        for (panes, 0..) |p, pi| {
+            self.glass_pane_pool[gidx][pi] = .{ .rect = p.rect, .radii = p.radii };
+            _ = grp.add(p.rect, p.radii);
+        }
+        const idx = self.glass_used;
+        self.glass_used += 1;
+        self.glass_pool[idx] = grp.resolve(.{ bounds.w, bounds.h }, .{ .dark = true }, .{ .hover = hover });
+        self.glass_pool[idx].panes = self.glass_pane_pool[gidx][0..panes.len];
+        self.scene.push(0, .{ .clip = .{ .rect = bounds, .radius = 0 }, .glass = &self.glass_pool[idx] });
+        self.scene.pop();
     }
 
     /// Emits a directional progressive blur + edge fade band (e.g. under a toolbar when scrolled).
     pub fn scrollEdgeBlur(self: *Ui, rect: zui.Rect, top_edge: bool, bg: zui.Color) void {
+        if (!self.liquid_glass) return;
         if (rect.w <= 0 or rect.h <= 0) return;
         if (self.blur_used >= self.blur_pool.len) return;
         const idx = self.blur_used;

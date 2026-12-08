@@ -178,7 +178,7 @@ fn buildZuiKitModule(
     kit_opts.addOption(bool, "diff_view", false);
     kit_opts.addOption(bool, "terminal", false);
     kit_opts.addOption(bool, "charts", false);
-    kit_opts.addOption(bool, "overlays_extra", true);
+    kit_opts.addOption(bool, "overlays_extra", false);
     kit_opts.addOption(bool, "widgets_extra", false);
     kit_opts.addOption(bool, "image_formats", false);
     kit_opts.addOption(bool, "webview_multi", false);
@@ -204,12 +204,6 @@ fn buildZuiKitModule(
         .target = target,
         .optimize = optimize,
     });
-    const dbus_mod = b.createModule(.{
-        .root_source_file = b.path("deps/zui-kit/src/dbus/root.zig"),
-        .target = target,
-        .optimize = optimize,
-        .imports = &.{.{ .name = "loop", .module = loop_mod }},
-    });
     return b.createModule(.{
         .root_source_file = b.path("deps/zui-kit/src/root.zig"),
         .target = target,
@@ -219,7 +213,6 @@ fn buildZuiKitModule(
             .{ .name = "zui", .module = zui_mod },
             .{ .name = "kit_options", .module = kit_options_mod },
             .{ .name = "loop", .module = loop_mod },
-            .{ .name = "dbus", .module = dbus_mod },
             .{ .name = "unicode", .module = unicode_mod },
             .{ .name = "environ", .module = environ_mod },
             .{ .name = "values", .module = values_mod },
