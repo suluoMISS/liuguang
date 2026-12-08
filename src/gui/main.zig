@@ -438,6 +438,7 @@ pub fn main(init: std.process.Init) !u8 {
     if (dump_layout_path == null) sub.tryConnect(&lp, st.socket_path, loop.monoNs());
     var icon_uploaded = false;
     var layout_dumped = false;
+    var glass_pane_pool: [4][zui.glass_mod.max_panes]zui.GlassPane = undefined;
     var replies: std.ArrayList(ipc_worker.WorkerReply) = .empty;
     defer replies.deinit(gpa);
     var evs: [16]linux.epoll_event = undefined;
@@ -484,6 +485,7 @@ pub fn main(init: std.process.Init) !u8 {
                         .width = @floatFromInt(win.width),
                         .height = @floatFromInt(win.height),
                         .liquid_glass = st.prefs.liquid_glass,
+                        .glass_pane_pool = &glass_pane_pool,
                     };
                     ui.begin();
                     pages.buildAll(&ui, &st, worker, frame_ns);

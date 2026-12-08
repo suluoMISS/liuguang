@@ -491,7 +491,10 @@ const steam_tool_app_ids = [_][]const u8{
     "2180100",
 };
 const steam_runtime_comms = [_][]const u8{ "pv-adverb", "srt-bwrap", "srt-logger" };
-const steam_runtime_markers = [_][]const u8{ "pv-runtime", "steamrt/", "steam-runtime-tools" };
+const steam_runtime_markers = [_][]const u8{
+    "pv-runtime",          "steamrt/",         "steamrt64/",            "steamrt32/",
+    "steam-runtime-tools", "pressure-vessel/", "shader_cache_temp_dir",
+};
 const game_wrapper_bins = [_][]const u8{ "gamescope", "umu-run", "lutris-wrapper" };
 const wine_loader_bins = [_][]const u8{ "wine", "wine64", "wine-preloader", "wine64-preloader", "wine64-preloade" };
 const emulator_and_native_bins = [_][]const u8{
@@ -509,16 +512,18 @@ const game_env_keys = [_][]const u8{
     "PROTONPATH",  "LUTRIS_GAME_UUID", "GAMEID",
 };
 const wine_infra_exes = [_][]const u8{
-    "explorer.exe",     "services.exe",       "csrss.exe",           "lsass.exe",
-    "winedevice.exe",   "plugplay.exe",       "svchost.exe",         "rpcss.exe",
-    "wineboot.exe",     "conhost.exe",        "winemenubuilder.exe", "tabtip.exe",
-    "steam.exe",        "steamwebhelper.exe", "start.exe",           "rundll32.exe",
-    "regedit.exe",      "msiexec.exe",        "taskmgr.exe",         "winecfg.exe",
-    "control.exe",      "uninstaller.exe",    "xalia.exe",           "iexplore.exe",
-    "winebrowser.exe",  "wineserver.exe",     "spoolsv.exe",         "mscorsvw.exe",
-    "ngen.exe",         "dxdiag.exe",         "dpnsvr.exe",          "regsvr32.exe",
-    "winepath.exe",     "winhlp32.exe",       "wordpad.exe",         "hh.exe",
-    "crashhandler.exe", "winedbg.exe",
+    "explorer.exe",         "services.exe",          "csrss.exe",               "lsass.exe",
+    "winedevice.exe",       "plugplay.exe",          "svchost.exe",             "rpcss.exe",
+    "wineboot.exe",         "conhost.exe",           "winemenubuilder.exe",     "tabtip.exe",
+    "steam.exe",            "steamwebhelper.exe",    "start.exe",               "rundll32.exe",
+    "regedit.exe",          "msiexec.exe",           "taskmgr.exe",             "winecfg.exe",
+    "control.exe",          "uninstaller.exe",       "xalia.exe",               "iexplore.exe",
+    "winebrowser.exe",      "wineserver.exe",        "spoolsv.exe",             "mscorsvw.exe",
+    "ngen.exe",             "dxdiag.exe",            "dpnsvr.exe",              "regsvr32.exe",
+    "winepath.exe",         "winhlp32.exe",          "wordpad.exe",             "hh.exe",
+    "crashhandler.exe",     "winedbg.exe",           "d3ddriverquery.exe",      "d3ddriverquery32.exe",
+    "d3ddriverquery64.exe", "vulkandriverquery.exe", "vulkandriverquery64.exe", "gldriverquery.exe",
+    "gldriverquery64.exe",  "fossilize_replay.exe",  "steamhelper.exe",
 };
 const known_app_exes = [_][]const u8{
     "qq.exe",           "wechat.exe",      "weixin.exe",   "tim.exe",
@@ -529,23 +534,23 @@ const known_app_exes = [_][]const u8{
     "baidunetdisk.exe",
 };
 const non_game_bins = [_][]const u8{
-    "bash",     "sh",             "dash",           "zsh",          "fish",          "sleep",
-    "grep",     "rg",             "cat",            "less",         "more",          "find",
-    "fd",       "rsync",          "cp",             "mv",           "rm",            "tar",
-    "unzip",    "7z",             "vim",            "nvim",         "emacs",         "helix",
-    "hx",       "nano",           "kate",           "gedit",        "code",          "codium",
-    "cursor",   "zed",            "subl",           "python",       "python3",       "node",
-    "deno",     "bun",            "cargo",          "rustc",        "git",           "zig",
-    "tmux",     "screen",         "ssh",            "make",         "ninja",         "cmake",
-    "perl",     "ruby",           "ffmpeg",         "ffprobe",      "mpv",           "vlc",
-    "obs",      "steam",          "steamwebhelper", "steamservice", "gldriverquery", "vulkaninfo",
-    "firefox",  "firefox-bin",    "chromium",       "chrome",       "google-chrome", "brave",
-    "vivaldi",  "msedge",         "dolphin",        "nautilus",     "nemo",          "thunar",
-    "pcmanfm",  "kitty",          "alacritty",      "wezterm",      "wezterm-gui",   "foot",
-    "konsole",  "gnome-terminal", "ghostty",        "electron",     "discord",       "vesktop",
-    "obsidian", "spotify",        "systemctl",      "journalctl",   "pgrep",         "pkill",
-    "htop",     "btop",           "top",            "ps",           "curl",          "wget",
-    "xdg-open", "wineserver",
+    "bash",              "sh",               "dash",           "zsh",          "fish",           "sleep",
+    "grep",              "rg",               "cat",            "less",         "more",           "find",
+    "fd",                "rsync",            "cp",             "mv",           "rm",             "tar",
+    "unzip",             "7z",               "vim",            "nvim",         "emacs",          "helix",
+    "hx",                "nano",             "kate",           "gedit",        "code",           "codium",
+    "cursor",            "zed",              "subl",           "python",       "python3",        "node",
+    "deno",              "bun",              "cargo",          "rustc",        "git",            "zig",
+    "tmux",              "screen",           "ssh",            "make",         "ninja",          "cmake",
+    "perl",              "ruby",             "ffmpeg",         "ffprobe",      "mpv",            "vlc",
+    "obs",               "steam",            "steamwebhelper", "steamservice", "gldriverquery",  "vulkaninfo",
+    "vulkandriverquery", "fossilize_replay", "gameoverlayui",  "firefox",      "firefox-bin",    "chromium",
+    "chrome",            "google-chrome",    "brave",          "vivaldi",      "msedge",         "dolphin",
+    "nautilus",          "nemo",             "thunar",         "pcmanfm",      "kitty",          "alacritty",
+    "wezterm",           "wezterm-gui",      "foot",           "konsole",      "gnome-terminal", "ghostty",
+    "electron",          "discord",          "vesktop",        "obsidian",     "spotify",        "systemctl",
+    "journalctl",        "pgrep",            "pkill",          "htop",         "btop",           "top",
+    "ps",                "curl",             "wget",           "xdg-open",     "wineserver",
 };
 
 fn basenameAny(s: []const u8) []const u8 {
@@ -613,13 +618,65 @@ fn firstArg(cmdline: []const u8) []const u8 {
 fn isProtonWaitCmd(cmdline: []const u8) bool {
     var has_proton = false;
     var has_wait = false;
+    var target: ?[]const u8 = null;
     var it = std.mem.splitScalar(u8, cmdline, 0);
     while (it.next()) |arg| {
         if (arg.len == 0) continue;
         if (std.ascii.eqlIgnoreCase(basenameAny(arg), "proton")) has_proton = true;
-        if (std.ascii.eqlIgnoreCase(arg, "waitforexitandrun")) has_wait = true;
+        if (!has_wait) {
+            if (std.ascii.eqlIgnoreCase(arg, "waitforexitandrun")) has_wait = true;
+        } else if (target == null and arg[0] != '-') {
+            target = basenameAny(arg);
+        }
     }
-    return has_proton and has_wait;
+    if (!has_proton or !has_wait) return false;
+    if (target) |tb| {
+        if (inListIcase(tb, &wine_infra_exes) or inListIcase(tb, &known_app_exes)) return false;
+        if (std.ascii.startsWithIgnoreCase(tb, "d3ddriverquery") or
+            std.ascii.startsWithIgnoreCase(tb, "vulkandriverquery") or
+            std.ascii.startsWithIgnoreCase(tb, "gldriverquery")) return false;
+    }
+    return true;
+}
+
+fn isCompatDataZeroPath(val: []const u8) bool {
+    const marker = "compatdata/0";
+    if (val.len < marker.len) return false;
+    var i: usize = 0;
+    while (i + marker.len <= val.len) : (i += 1) {
+        if (i > 0 and val[i - 1] != '/' and val[i - 1] != '\\' and val[i - 1] != ':') continue;
+        var ok = true;
+        for (0..marker.len) |j| {
+            var hc = val[i + j];
+            if (hc == '\\') hc = '/';
+            if (std.ascii.toLower(hc) != marker[j]) {
+                ok = false;
+                break;
+            }
+        }
+        if (!ok) continue;
+        const end = i + marker.len;
+        if (end == val.len or val[end] == '/' or val[end] == '\\') return true;
+    }
+    return false;
+}
+
+fn isSteamProbeCmdline(cmdline: []const u8) bool {
+    var it = std.mem.splitScalar(u8, cmdline, 0);
+    while (it.next()) |arg| {
+        if (arg.len == 0) continue;
+        if (containsIcaseNorm(arg, "shader_cache_temp_dir") or isCompatDataZeroPath(arg)) return true;
+        const b = basenameAny(arg);
+        if (inListIcase(b, &wine_infra_exes) and
+            (std.ascii.startsWithIgnoreCase(b, "d3ddriverquery") or
+                std.ascii.startsWithIgnoreCase(b, "vulkandriverquery") or
+                std.ascii.startsWithIgnoreCase(b, "gldriverquery") or
+                std.ascii.eqlIgnoreCase(b, "fossilize_replay.exe"))) return true;
+        if (std.ascii.eqlIgnoreCase(b, "vulkandriverquery") or
+            std.ascii.eqlIgnoreCase(b, "gldriverquery") or
+            std.ascii.eqlIgnoreCase(b, "fossilize_replay")) return true;
+    }
+    return false;
 }
 
 fn hasPythonGameWrapper(cmdline: []const u8) bool {
@@ -722,25 +779,66 @@ fn isSteamCommonGamePath(path: []const u8) bool {
     return false;
 }
 
-fn hasGameEnvEvidence(proc_root: []const u8, pid_str: []const u8, my_uid: u32, check_uid: bool) bool {
+fn readProcEnvBuf(proc_root: []const u8, pid_str: []const u8, my_uid: u32, check_uid: bool, buf: []u8) []const u8 {
     var pbuf: [160]u8 = undefined;
     if (check_uid) {
-        const dir_p = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}", .{ proc_root, pid_str }, 0) catch return false;
+        const dir_p = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}", .{ proc_root, pid_str }, 0) catch return "";
         var st: linux.Statx = undefined;
-        if (linux.errno(linux.statx(linux.AT.FDCWD, dir_p.ptr, linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true }, &st)) != .SUCCESS) return false;
-        if (st.uid != my_uid) return false;
+        if (linux.errno(linux.statx(linux.AT.FDCWD, dir_p.ptr, linux.AT.SYMLINK_NOFOLLOW, .{ .UID = true }, &st)) != .SUCCESS) return "";
+        if (st.uid != my_uid) return "";
     }
-    const ep = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/environ", .{ proc_root, pid_str }, 0) catch return false;
-    var ebuf: [4096]u8 = undefined;
-    const elen = readRawFile(ep, &ebuf);
-    if (elen == 0) return false;
-    var it = std.mem.splitScalar(u8, ebuf[0..elen], 0);
+    const ep = std.fmt.bufPrintSentinel(&pbuf, "{s}/{s}/environ", .{ proc_root, pid_str }, 0) catch return "";
+    const elen = readRawFile(ep, buf);
+    return buf[0..elen];
+}
+
+fn isSteamProbeEnv(env: []const u8) bool {
+    if (env.len == 0) return false;
+    var saw_app_id = false;
+    var has_real_app_id = false;
+    var it = std.mem.splitScalar(u8, env, 0);
+    while (it.next()) |kv| {
+        const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
+        const k = kv[0..eq];
+        const v = std.mem.trim(u8, kv[eq + 1 ..], " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(k, "STEAM_COMPAT_DATA_PATH")) {
+            if (isCompatDataZeroPath(v) or containsIcaseNorm(v, "shader_cache_temp_dir")) return true;
+        } else if (std.ascii.eqlIgnoreCase(k, "FOSSILIZE_DUMP_PATH") or
+            std.ascii.eqlIgnoreCase(k, "MESA_SHADER_CACHE_DIR") or
+            std.ascii.eqlIgnoreCase(k, "__GL_SHADER_DISK_CACHE_PATH"))
+        {
+            if (containsIcaseNorm(v, "shader_cache_temp_dir")) return true;
+        } else if (std.ascii.eqlIgnoreCase(k, "STEAMAPPID") or
+            std.ascii.eqlIgnoreCase(k, "STEAMGAMEID") or
+            std.ascii.eqlIgnoreCase(k, "STEAM_COMPAT_APP_ID"))
+        {
+            if (v.len > 0) {
+                saw_app_id = true;
+                if (!std.mem.eql(u8, v, "0") and !inListIcase(v, &steam_tool_app_ids)) {
+                    has_real_app_id = true;
+                }
+            }
+        }
+    }
+    return saw_app_id and !has_real_app_id;
+}
+
+fn hasGameEnvEvidence(proc_root: []const u8, pid_str: []const u8, my_uid: u32, check_uid: bool) bool {
+    var ebuf: [8192]u8 = undefined;
+    const env = readProcEnvBuf(proc_root, pid_str, my_uid, check_uid, &ebuf);
+    if (env.len == 0) return false;
+    if (isSteamProbeEnv(env)) return false;
+    var it = std.mem.splitScalar(u8, env, 0);
     while (it.next()) |kv| {
         const eq = std.mem.indexOfScalar(u8, kv, '=') orelse continue;
         const k = kv[0..eq];
         if (!inListIcase(k, &game_env_keys)) continue;
         const v = std.mem.trim(u8, kv[eq + 1 ..], " \t\r\n");
-        if (v.len > 0 and !std.mem.eql(u8, v, "0")) return true;
+        if (v.len == 0 or std.mem.eql(u8, v, "0")) continue;
+        if ((std.ascii.eqlIgnoreCase(k, "STEAMAPPID") or
+            std.ascii.eqlIgnoreCase(k, "STEAMGAMEID") or
+            std.ascii.eqlIgnoreCase(k, "STEAM_COMPAT_APP_ID")) and inListIcase(v, &steam_tool_app_ids)) continue;
+        return true;
     }
     return false;
 }
@@ -793,21 +891,34 @@ fn inspectProcPid(proc_root: []const u8, pid_str: []const u8, pid: u32, my_uid: 
     }
 
     if (isSteamRuntimeHelper(comm, argv0_base, argv0, exe)) return false;
+    if (isSteamProbeCmdline(cmdline)) return false;
 
     const is_py = std.ascii.eqlIgnoreCase(comm, "python") or std.ascii.startsWithIgnoreCase(comm, "python3") or
         std.ascii.eqlIgnoreCase(argv0_base, "python") or std.ascii.startsWithIgnoreCase(argv0_base, "python3");
     if (is_py) {
-        if (isProtonWaitCmd(cmdline)) return true;
+        if (isProtonWaitCmd(cmdline)) {
+            var ebuf: [8192]u8 = undefined;
+            if (isSteamProbeEnv(readProcEnvBuf(proc_root, pid_str, my_uid, check_uid, &ebuf))) return false;
+            return true;
+        }
         if (hasPythonGameWrapper(cmdline)) return true;
     }
 
     if (inListIcase(comm, &non_game_bins) or inListIcase(argv0_base, &non_game_bins) or inListIcase(exe_base, &non_game_bins)) {
         return false;
     }
+    if (std.ascii.startsWithIgnoreCase(comm, "d3ddriverquery") or
+        std.ascii.startsWithIgnoreCase(comm, "vulkandriverque") or
+        std.ascii.startsWithIgnoreCase(comm, "fossilize_repla"))
+    {
+        return false;
+    }
 
     // Stage 1: Windows *.exe (handles Wine/Proton/umu/Lutris/Bottles + 15-char truncated comm recovery)
     if (extractExeTarget(comm, argv0_base, cmdline, exe_base)) |exe_name| {
         if (inListIcase(exe_name, &wine_infra_exes) or inListIcase(exe_name, &known_app_exes)) return false;
+        var ebuf: [8192]u8 = undefined;
+        if (isSteamProbeEnv(readProcEnvBuf(proc_root, pid_str, my_uid, check_uid, &ebuf))) return false;
         return true;
     }
 
@@ -815,7 +926,11 @@ fn inspectProcPid(proc_root: []const u8, pid_str: []const u8, pid: u32, my_uid: 
     if (isSteamReaperGame(comm, argv0_base, cmdline)) return true;
 
     // Stage 3: Proton waitforexitandrun (non-python shebang)
-    if (isProtonWaitCmd(cmdline)) return true;
+    if (isProtonWaitCmd(cmdline)) {
+        var ebuf: [8192]u8 = undefined;
+        if (isSteamProbeEnv(readProcEnvBuf(proc_root, pid_str, my_uid, check_uid, &ebuf))) return false;
+        return true;
+    }
 
     // Stage 4: steamapps/common/<game>/
     if (isSteamCommonGamePath(argv0) or isSteamCommonGamePath(exe)) return true;
@@ -1167,7 +1282,50 @@ test "game detection handles Linux .exe, Wine infra, Steam reaper, Minecraft, an
     try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
     H.cleanPid(root, "200");
 
-    // 6. Hysteresis: 2 hits to confirm, 4 misses to clear
+    // 6. Steam startup shader-cache / compatdata/0 probes vs real Proton game
+    H.setProc(root, "200", "python3\n", "/usr/bin/python3\x00/home/u/.local/share/Steam/compatibilitytools.d/GE-Proton11-11/proton\x00waitforexitandrun\x00/home/u/.local/share/Steam/bin/d3ddriverquery64.exe\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "d3ddriverquery6\n", "wine64-preloader\x00Z:\\home\\u\\.local\\share\\Steam\\bin\\d3ddriverquery64.exe\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "python3\n", "/usr/bin/python3\x00/home/u/.local/share/Steam/proton\x00waitforexitandrun\x00Z:\\tmp\\probe.exe\x00");
+    {
+        var epbuf: [160]u8 = undefined;
+        const ep = try std.fmt.bufPrintSentinel(&epbuf, "{s}/200/environ", .{root}, 0);
+        H.writeFile(ep, "STEAM_COMPAT_DATA_PATH=/home/u/.local/share/Steam/steamapps/compatdata/0\x00PROTONPATH=/tmp/p\x00");
+    }
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "vulkandriverque\n", "/home/u/.local/share/Steam/ubuntu12_64/vulkandriverquery\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "fossilize_repla\n", "/home/u/.local/share/Steam/steamrt64/fossilize_replay\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "steam\n", "/home/u/.local/share/Steam/steamrt64/steam\x00-srt-logger-opened\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "x86_64-linux-gn\n", "/home/u/.local/share/Steam/steamrt64/pv-runtime/steam-runtime-tools-0/x86_64-linux-gnu-srt-launcher-service\x00");
+    try std.testing.expect(!detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    H.setProc(root, "200", "python3\n", "/usr/bin/python3\x00/home/u/.local/share/Steam/proton\x00waitforexitandrun\x00/home/u/.local/share/Steam/steamapps/common/Hades/Hades.exe\x00");
+    {
+        var epbuf: [160]u8 = undefined;
+        const ep = try std.fmt.bufPrintSentinel(&epbuf, "{s}/200/environ", .{root}, 0);
+        H.writeFile(ep, "STEAM_COMPAT_DATA_PATH=/home/u/.local/share/Steam/steamapps/compatdata/1145360\x00STEAM_COMPAT_APP_ID=1145360\x00");
+    }
+    try std.testing.expect(detectGameRunningInProc(root.ptr, 1, 1000, false, &conf));
+    H.cleanPid(root, "200");
+
+    // 7. Hysteresis: 2 hits to confirm, 4 misses to clear
     var mon: PolicyMonitor = .{};
     mon.stepGameWatch(true);
     try std.testing.expect(!mon.game_running);

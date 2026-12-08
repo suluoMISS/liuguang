@@ -424,6 +424,9 @@ pub const WaylandHost = struct {
             std.mem.swap(?*c.wp_alpha_modifier_surface_v1, &out.sub_alpha, &out.prev_alpha);
             if (out.sub_obj != null and out.prev_surface != null) {
                 c.wl_subsurface_place_above(out.sub_obj.?, out.prev_surface.?);
+                if (out.parent_surface) |ps| if (out.parent_committed_w > 0) {
+                    c.wl_surface_commit(ps);
+                };
             }
             out.applied_geom = null;
             out.has_prev = true;
@@ -605,6 +608,7 @@ pub const WaylandHost = struct {
             .src_h = src_h_fix,
             .alpha_u32 = alpha_u32,
         };
+        const pos_changed = if (out.applied_geom) |prev| (prev.dst_x != dst_x or prev.dst_y != dst_y) else true;
         const dirty_geom = if (out.applied_geom) |prev| !std.meta.eql(prev, geom) else true;
         if (dirty_geom) {
             c.wl_surface_set_buffer_transform(sub_s, wl_tr);
@@ -619,6 +623,9 @@ pub const WaylandHost = struct {
             out.applied_geom = geom;
         }
         c.wl_surface_commit(sub_s);
+        if (pos_changed) if (out.parent_surface) |ps| {
+            c.wl_surface_commit(ps);
+        };
     }
     pub fn clearPersistentBuffers(self: *WaylandHost, out: *WlOutput) void {
         _ = self;

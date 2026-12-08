@@ -40,7 +40,7 @@ pub const Ui = struct {
     liquid_glass: bool = true,
     glass_pool: [24]zui.Glass = undefined,
     glass_used: usize = 0,
-    glass_pane_pool: [4][zui.glass_mod.max_panes]zui.GlassPane = undefined,
+    glass_pane_pool: *[4][zui.glass_mod.max_panes]zui.GlassPane,
     glass_pane_groups_used: usize = 0,
     blur_pool: [8]zui.ProgressiveBlur = undefined,
     blur_used: usize = 0,
