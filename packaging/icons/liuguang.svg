@@ -1,134 +1,233 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 512 512">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512">
   <defs>
-    <!-- Unified obsidian glass base -->
-    <linearGradient id="bgObsidian" x1="0.12" y1="0.04" x2="0.88" y2="0.96">
-      <stop offset="0" stop-color="#191A22"/>
-      <stop offset="0.52" stop-color="#0E0F14"/>
-      <stop offset="1" stop-color="#08090C"/>
+    <!-- Richer starry-night indigo-violet-sakura gradient -->
+    <linearGradient id="nightBg2" x1="46" y1="28" x2="470" y2="482" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#141545"/>
+      <stop offset="38%" stop-color="#43237E"/>
+      <stop offset="76%" stop-color="#A3378F"/>
+      <stop offset="100%" stop-color="#E870AE"/>
     </linearGradient>
 
-    <!-- Broad warm champagne ambient bloom -->
-    <radialGradient id="ambientBloom" cx="0.60" cy="0.44" r="0.72">
-      <stop offset="0" stop-color="#E8C272" stop-opacity="0.18"/>
-      <stop offset="0.52" stop-color="#C8933B" stop-opacity="0.06"/>
-      <stop offset="1" stop-color="#08090C" stop-opacity="0"/>
+    <!-- Soft lower-right sakura nebula glow -->
+    <radialGradient id="nebulaGlow" cx="350" cy="368" r="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBCFE8" stop-opacity="0.52"/>
+      <stop offset="52%" stop-color="#EC4899" stop-opacity="0.22"/>
+      <stop offset="100%" stop-color="#43237E" stop-opacity="0"/>
     </radialGradient>
 
-    <!-- Gentle upper-left curved glass reflection -->
-    <linearGradient id="glassSheen" x1="0.08" y1="0" x2="0.62" y2="0.62">
-      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.055"/>
-      <stop offset="0.6" stop-color="#FFFFFF" stop-opacity="0.015"/>
-      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    <!-- Ambient core aura behind the crystal gem -->
+    <radialGradient id="gemAura" cx="252" cy="256" r="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCE7F3" stop-opacity="0.48"/>
+      <stop offset="55%" stop-color="#C084FC" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#43237E" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Seamless top-left badge sheen -->
+    <linearGradient id="sheen2" x1="72" y1="30" x2="255" y2="210" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="65%" stop-color="#E0E7FF" stop-opacity="0.06"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
     </linearGradient>
 
-    <!-- Wide atmospheric warm wash gradient -->
-    <linearGradient id="washGrad" x1="0" y1="0.88" x2="1" y2="0.14">
-      <stop offset="0" stop-color="#B97D24" stop-opacity="0.1"/>
-      <stop offset="0.28" stop-color="#DC9F3C" stop-opacity="0.75"/>
-      <stop offset="0.70" stop-color="#F1CB7A" stop-opacity="0.9"/>
-      <stop offset="1" stop-color="#F9E7B6" stop-opacity="0.7"/>
+    <!-- Dual-tone iridescent inner rim -->
+    <linearGradient id="iridescentRim" x1="36" y1="36" x2="476" y2="476" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E0E7FF" stop-opacity="0.58"/>
+      <stop offset="52%" stop-color="#FBCFE8" stop-opacity="0.48"/>
+      <stop offset="100%" stop-color="#5EEAD4" stop-opacity="0.56"/>
     </linearGradient>
 
-    <!-- Bridging medium halo gradient -->
-    <linearGradient id="haloGrad" x1="0" y1="0.88" x2="1" y2="0.14">
-      <stop offset="0" stop-color="#B97D24" stop-opacity="0.15"/>
-      <stop offset="0.24" stop-color="#D9A03E" stop-opacity="0.85"/>
-      <stop offset="0.68" stop-color="#F4D792" stop-opacity="0.95"/>
-      <stop offset="1" stop-color="#FDF2D2" stop-opacity="0.85"/>
+    <!-- Clean diagonal background stream (opacity 0 at both ends) -->
+    <linearGradient id="streamMain" x1="64" y1="364" x2="444" y2="152" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5EEAD4" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#5EEAD4" stop-opacity="0.88"/>
+      <stop offset="62%" stop-color="#A5F3FC" stop-opacity="0.9"/>
+      <stop offset="84%" stop-color="#FBCFE8" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#FBCFE8" stop-opacity="0"/>
     </linearGradient>
 
-    <!-- Secondary warm amber-gold ribbon -->
-    <linearGradient id="beamEcho" x1="0.02" y1="0.92" x2="0.98" y2="0.20">
-      <stop offset="0" stop-color="#B87D28" stop-opacity="0.12"/>
-      <stop offset="0.28" stop-color="#B87D28" stop-opacity="0.65"/>
-      <stop offset="0.68" stop-color="#DFB15E" stop-opacity="0.82"/>
-      <stop offset="1" stop-color="#F2D898" stop-opacity="0.65"/>
+    <linearGradient id="streamSub" x1="76" y1="382" x2="432" y2="168" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E9D5FF" stop-opacity="0"/>
+      <stop offset="32%" stop-color="#E9D5FF" stop-opacity="0.65"/>
+      <stop offset="72%" stop-color="#FEF08A" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#FEF08A" stop-opacity="0"/>
     </linearGradient>
 
-    <!-- Primary champagne-to-ivory ribbon -->
-    <linearGradient id="beamSilk" x1="0.02" y1="0.86" x2="0.98" y2="0.16">
-      <stop offset="0" stop-color="#B87C22" stop-opacity="0.20"/>
-      <stop offset="0.22" stop-color="#DC9F3C" stop-opacity="0.92"/>
-      <stop offset="0.54" stop-color="#F1CB7A"/>
-      <stop offset="0.82" stop-color="#F9E7B6"/>
-      <stop offset="1" stop-color="#FDF6E2"/>
+    <!-- Tapered front starlight halo gradient -->
+    <linearGradient id="haloFrontGrad" x1="89" y1="260" x2="423" y2="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBCFE8"/>
+      <stop offset="28%" stop-color="#FEF08A"/>
+      <stop offset="52%" stop-color="#FFFFFF"/>
+      <stop offset="78%" stop-color="#FEF08A"/>
+      <stop offset="100%" stop-color="#BAE6FD"/>
     </linearGradient>
 
-    <!-- Delicate luminous inner filament fading cleanly at ends -->
-    <linearGradient id="coreFilament" x1="0.04" y1="0.86" x2="0.96" y2="0.16">
-      <stop offset="0" stop-color="#FDF6E2" stop-opacity="0"/>
-      <stop offset="0.24" stop-color="#F9E7B6" stop-opacity="0.45"/>
-      <stop offset="0.64" stop-color="#FFFDF6" stop-opacity="0.92"/>
-      <stop offset="0.88" stop-color="#FDF6E2" stop-opacity="0.55"/>
-      <stop offset="1" stop-color="#FDF6E2" stop-opacity="0"/>
+    <linearGradient id="haloCenterGleam" x1="91" y1="260" x2="421" y2="260" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0"/>
+      <stop offset="28%" stop-color="#FFFFFF" stop-opacity="0.78"/>
+      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.96"/>
+      <stop offset="74%" stop-color="#FFFFFF" stop-opacity="0.72"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0"/>
     </linearGradient>
 
-    <!-- Subtle outer rim catching warm gold at top-right -->
-    <linearGradient id="outerRim" x1="0.88" y1="0.06" x2="0.12" y2="0.94">
-      <stop offset="0" stop-color="#F3DA9C" stop-opacity="0.34"/>
-      <stop offset="0.38" stop-color="#FFFFFF" stop-opacity="0.11"/>
-      <stop offset="0.75" stop-color="#FFFFFF" stop-opacity="0.04"/>
-      <stop offset="1" stop-color="#000000" stop-opacity="0.42"/>
+    <linearGradient id="haloBackGrad" x1="92" y1="220" x2="420" y2="220" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBCFE8" stop-opacity="0.9"/>
+      <stop offset="50%" stop-color="#FDE68A" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#BAE6FD" stop-opacity="0.9"/>
     </linearGradient>
 
-    <!-- 4-stage smooth optical diffusion filters -->
-    <filter id="atmosWash" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="34"/>
-    </filter>
-    <filter id="bridgeHalo" x="-40%" y="-40%" width="180%" height="180%">
-      <feGaussianBlur stdDeviation="14"/>
-    </filter>
-    <filter id="echoSoft" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="6"/>
-    </filter>
-    <filter id="silkEdge" x="-30%" y="-30%" width="160%" height="160%">
-      <feGaussianBlur stdDeviation="3.5"/>
-    </filter>
+    <!-- Crystal gem 3 radial prism facet gradients -->
+    <linearGradient id="gemLeftFacet" x1="190" y1="168" x2="250" y2="338" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#99F6E4"/>
+      <stop offset="48%" stop-color="#E9D5FF"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
 
-    <clipPath id="squircleClip">
-      <path d="M 124 24 H 388 C 443.2 24 488 68.8 488 124 V 388 C 488 443.2 443.2 488 388 488 H 124 C 68.8 488 24 443.2 24 388 V 124 C 24 68.8 68.8 24 124 24 Z"/>
-    </clipPath>
+    <linearGradient id="gemTopFacet" x1="205" y1="158" x2="345" y2="258" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#FCE7F3"/>
+    </linearGradient>
+
+    <linearGradient id="gemBottomFacet" x1="220" y1="256" x2="352" y2="346" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9333EA"/>
+      <stop offset="100%" stop-color="#581C87"/>
+    </linearGradient>
+
+    <!-- Smooth sakura petal gradients -->
+    <linearGradient id="petalLight" x1="-10" y1="-12" x2="10" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#FBCFE8"/>
+      <stop offset="100%" stop-color="#F472B6"/>
+    </linearGradient>
+    <linearGradient id="petalSoft" x1="-10" y1="-12" x2="10" y2="12" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FCE7F3"/>
+      <stop offset="100%" stop-color="#EC4899"/>
+    </linearGradient>
   </defs>
 
-  <g clip-path="url(#squircleClip)">
-    <!-- Unified obsidian glass base -->
-    <rect width="512" height="512" fill="url(#bgObsidian)"/>
-    <rect width="512" height="512" fill="url(#ambientBloom)"/>
+  <!-- Direct rounded rect base: zero mask primitives -->
+  <rect x="20" y="20" width="472" height="472" rx="112" ry="112" fill="url(#nightBg2)"/>
+  <rect x="24" y="24" width="464" height="464" rx="108" ry="108" fill="url(#nebulaGlow)"/>
+  <rect x="24" y="24" width="464" height="464" rx="108" ry="108" fill="url(#gemAura)"/>
 
-    <!-- Smooth upper-left curved glass sheen -->
-    <path d="M 24 24 H 360 C 276 136, 174 218, 24 316 Z" fill="url(#glassSheen)"/>
+  <!-- Seamless glass sheen hugging exact inner top-left corner arc -->
+  <path d="M 30 220 L 30 132 A 102 102 0 0 1 132 30 L 326 30 C 242 94 140 162 30 220 Z"
+        fill="url(#sheen2)"/>
 
-    <!-- Layer 1: Wide atmospheric warm wash -->
-    <g filter="url(#atmosWash)" opacity="0.34">
-      <path d="M -28 394 C 110 364, 198 264, 308 220 C 390 186, 456 176, 540 120"
-            fill="none" stroke="url(#washGrad)" stroke-width="112" stroke-linecap="round"/>
-    </g>
+  <!-- Subtle starry sky bokeh dots -->
+  <circle cx="94" cy="110" r="2.8" fill="#FEF08A" opacity="0.86"/>
+  <circle cx="164" cy="82" r="2" fill="#FFFFFF" opacity="0.72"/>
+  <circle cx="292" cy="78" r="2.2" fill="#E0E7FF" opacity="0.65"/>
+  <circle cx="420" cy="148" r="2.2" fill="#FBCFE8" opacity="0.78"/>
+  <circle cx="96" cy="396" r="2.5" fill="#5EEAD4" opacity="0.74"/>
+  <circle cx="408" cy="396" r="2.4" fill="#FEF08A" opacity="0.84"/>
 
-    <!-- Layer 2: Medium bridging halo connecting both ribbons into one field -->
-    <g filter="url(#bridgeHalo)" opacity="0.46">
-      <path d="M -28 382 C 106 356, 192 248, 300 202 C 384 168, 448 162, 540 108"
-            fill="none" stroke="url(#haloGrad)" stroke-width="58" stroke-linecap="round"/>
-      <path d="M -20 426 C 120 396, 210 320, 324 278 C 400 250, 462 238, 540 186"
-            fill="none" stroke="url(#beamEcho)" stroke-width="34" stroke-linecap="round"/>
-    </g>
+  <!-- Silky diagonal aqua-cyan-lilac stardust ribbon sweeping behind gem -->
+  <path d="M 64 364 C 154 318 228 268 308 222 C 360 192 404 172 444 152"
+        fill="none" stroke="url(#streamMain)" stroke-width="34" stroke-linecap="round" stroke-opacity="0.28"/>
+  <path d="M 64 364 C 154 318 228 268 308 222 C 360 192 404 172 444 152"
+        fill="none" stroke="url(#streamMain)" stroke-width="11.5" stroke-linecap="round"/>
+  <path d="M 76 382 C 166 334 242 284 322 238 C 372 208 408 184 432 168"
+        fill="none" stroke="url(#streamSub)" stroke-width="4" stroke-linecap="round"/>
 
-    <!-- Layer 3a: Secondary feathered amber-gold ribbon -->
-    <path d="M -24 418 C 118 394, 206 322, 322 276 C 398 246, 460 236, 540 176
-             L 540 202 C 462 256, 400 268, 324 298 C 210 342, 122 414, -24 438 Z"
-          fill="url(#beamEcho)" filter="url(#echoSoft)" opacity="0.55"/>
-
-    <!-- Layer 3b: Primary feathered S-curve flowing-light ribbon -->
-    <path d="M -28 366 C 102 344, 184 228, 294 184 C 378 150, 446 146, 540 88
-             L 540 140 C 448 194, 384 200, 300 236 C 192 282, 112 374, -28 394 Z"
-          fill="url(#beamSilk)" filter="url(#silkEdge)" opacity="0.94"/>
-
-    <!-- Layer 4: Delicate luminous inner filament (continuous optical core, no hotspot blob) -->
-    <path d="M -20 380 C 106 356, 188 250, 296 208 C 380 174, 446 170, 534 114"
-          fill="none" stroke="url(#coreFilament)" stroke-width="14" stroke-linecap="round"
-          filter="url(#silkEdge)" opacity="0.60"/>
+  <!-- Faint distant background sakura petal -->
+  <g transform="translate(328 408) rotate(22) scale(0.76)" opacity="0.58">
+    <path d="M 0 13 C -12 5 -13 -10 -4 -12 L 0 -6 L 4 -12 C 13 -10 12 5 0 13 Z"
+          fill="url(#petalSoft)"/>
   </g>
 
-  <!-- Refined outer squircle rim -->
-  <path d="M 124 24 H 388 C 443.2 24 488 68.8 488 124 V 388 C 488 443.2 443.2 488 388 488 H 124 C 68.8 488 24 443.2 24 388 V 124 C 24 68.8 68.8 24 124 24 Z"
-        fill="none" stroke="url(#outerRim)" stroke-width="4"/>
+  <!-- 1. SEAMLESS BACK ELLIPSE OF 3D STARLIGHT HALO (closed ellipse behind gem -> zero endpoint bulbs) -->
+  <g transform="rotate(-20 256 256)">
+    <ellipse cx="256" cy="256" rx="164" ry="58"
+             fill="none" stroke="#FDE68A" stroke-width="16" stroke-opacity="0.22"/>
+    <ellipse cx="256" cy="256" rx="164" ry="58"
+             fill="none" stroke="#260E59" stroke-width="10"/>
+    <ellipse cx="256" cy="256" rx="164" ry="58"
+             fill="none" stroke="url(#haloBackGrad)" stroke-width="6"/>
+  </g>
+
+  <!-- 2. STUDIO-GRADE FACETED CRYSTAL PLAY GEM -->
+  <!-- Crisp deep-indigo outer silhouette for 48px readability -->
+  <path d="M 207 153
+           C 199 148 188 154 188 164
+           L 188 348
+           C 188 358 199 364 207 359
+           L 361 268
+           C 370 263 370 249 361 244 Z"
+        fill="#260E59" stroke="#260E59" stroke-width="15" stroke-linejoin="round"/>
+
+  <!-- Outer bright crystal chamfer bevel -->
+  <path d="M 207 153
+           C 199 148 188 154 188 164
+           L 188 348
+           C 188 358 199 364 207 359
+           L 361 268
+           C 370 263 370 249 361 244 Z"
+        fill="#FFFFFF"/>
+
+  <!-- 3 radial prism facets meeting at optical center (248, 256) -->
+  <!-- Facet 1: Left spine facet with cool aqua-mint refraction -->
+  <path d="M 204 157 C 198 154 192 158 192 165 L 192 347 C 192 354 198 358 204 355 L 248 256 Z"
+        fill="url(#gemLeftFacet)"/>
+  <!-- Facet 2: Upper-right bright lit crystal face -->
+  <path d="M 204 157 L 248 256 L 358 260 C 362 258 362 249 357 246 Z"
+        fill="url(#gemTopFacet)"/>
+  <!-- Crisp diagonal cel specular shine band across upper-right face -->
+  <polygon points="222,188 262,191 292,257 254,256" fill="#FFFFFF" opacity="0.72"/>
+  <!-- Facet 3: Lower-right shadow face -->
+  <path d="M 248 256 L 204 355 L 357 266 C 362 263 362 256 358 256 Z"
+        fill="url(#gemBottomFacet)"/>
+  <!-- Warm sakura bounce-light rim inside bottom-right edge -->
+  <path d="M 218 344 L 351 266 C 344 263 336 265 326 271 L 214 337 Z"
+        fill="#F472B6" opacity="0.62"/>
+
+  <!-- Crisp cel facet ridge highlights -->
+  <line x1="196" y1="168" x2="196" y2="338" stroke="#99F6E4" stroke-width="3.2" stroke-linecap="round" opacity="0.92"/>
+  <polyline points="204,160 248,256 356,256" fill="none" stroke="#FFFFFF" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" opacity="0.92"/>
+  <line x1="248" y1="256" x2="205" y2="352" stroke="#FBCFE8" stroke-width="2.4" stroke-linecap="round" opacity="0.82"/>
+
+  <!-- 3. TAPERED 3D FRONT STARLIGHT HALO CRESCENT (exact width-matched tangent join with back ellipse) -->
+  <g transform="rotate(-20 256 256)">
+    <!-- Soft outer glow along tapered front curve -->
+    <path d="M 88 256 A 168 71 0 0 0 424 256 A 160 54 0 0 1 96 256 Z"
+          fill="#FEF08A" fill-opacity="0.26"/>
+    <!-- Dark-indigo cel underside shadow crescent (spans exact [87, 97] / [415, 425] = 10px tangent join) -->
+    <path d="M 87 256 A 169 73 0 0 0 425 256 L 415 256 A 159 53 0 0 1 97 256 Z"
+          fill="#260E59"/>
+    <!-- Luminous tapered crescent body (spans exact [89, 95] / [417, 423] = 6px tangent join, swelling to 15px at front) -->
+    <path d="M 89 256 A 167 70 0 0 0 423 256 L 417 256 A 161 55 0 0 1 95 256 Z"
+          fill="url(#haloFrontGrad)"/>
+    <!-- Locked-center bright white cel gleam along upper crest of front ring -->
+    <path d="M 91 256 A 165 64 0 0 0 421 256 L 419 256 A 163 56.5 0 0 1 93 256 Z"
+          fill="url(#haloCenterGleam)"/>
+  </g>
+
+  <!-- Foreground & drifting notched anime sakura petals (delicate thin edges) -->
+  <g transform="translate(126 178) rotate(-26)">
+    <path d="M 0 15 C -14 5 -14 -11 -4.5 -14 L 0 -6.5 L 4.5 -14 C 14 -11 14 5 0 15 Z"
+          fill="url(#petalLight)" stroke="#DB2777" stroke-width="1.2" stroke-linejoin="round"/>
+    <path d="M -3.5 -3.5 C -6 -7.5 -2 -10 0 -4" fill="none" stroke="#FFFFFF" stroke-width="1.4" stroke-linecap="round"/>
+  </g>
+  <g transform="translate(372 342) rotate(38) scale(0.84)">
+    <path d="M 0 14 C -13 5 -13 -10 -4 -13 L 0 -6 L 4 -13 C 13 -10 13 5 0 14 Z"
+          fill="url(#petalSoft)" stroke="#BE185D" stroke-width="1.2" stroke-linejoin="round"/>
+  </g>
+
+  <!-- Asymmetric 4-point starlight spark cluster upper-right -->
+  <path d="M 352 108 L 359 128 L 379 135 L 359 142 L 352 162 L 345 142 L 325 135 L 345 128 Z"
+        fill="#FEF08A" stroke="#CA8A04" stroke-width="1.8" stroke-linejoin="round"/>
+  <path d="M 352 117 L 356 132 L 371 135 L 356 138 L 352 153 L 348 138 L 333 135 L 348 132 Z"
+        fill="#FFFFFF"/>
+  <!-- Companion mini gold star -->
+  <path d="M 392 102 L 395 111 L 404 114 L 395 117 L 392 126 L 389 117 L 380 114 L 389 111 Z"
+        fill="#FEF08A" opacity="0.96"/>
+
+  <!-- Crisp aqua-mint 4-point spark riding the lower-left halo arc -->
+  <path d="M 136 306 L 141 321 L 156 326 L 141 331 L 136 346 L 131 331 L 116 326 L 131 321 Z"
+        fill="#5EEAD4" stroke="#0F766E" stroke-width="1.6" stroke-linejoin="round"/>
+  <path d="M 136 313 L 139 324 L 150 326 L 139 328 L 136 339 L 133 328 L 122 326 L 133 324 Z"
+        fill="#FFFFFF"/>
+
+  <!-- Dual-tone iridescent inner rim -->
+  <rect x="26" y="26" width="460" height="460" rx="106" ry="106"
+        fill="none" stroke="url(#iridescentRim)" stroke-width="3"/>
 </svg>
