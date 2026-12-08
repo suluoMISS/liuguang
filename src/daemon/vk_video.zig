@@ -1209,7 +1209,7 @@ pub const VkExportPool = struct {
     }
     /// Copies the last exported GPU image to the host-visible readback buffer and returns a zero-copy borrowed slice.
     pub fn readbackLastFrame(self: *VkExportPool) ?[]const u8 {
-        if (!self.has_exported) return null;
+        if (!self.has_exported or self.visible_w == 0 or self.visible_h == 0) return null;
         const row_b: usize = @as(usize, self.visible_w) * 4;
         const need: usize = row_b * self.visible_h;
         const f = &self.vk.fn_;
@@ -1231,7 +1231,8 @@ pub const VkExportPool = struct {
             if (f.createBuffer.?(d, &bci, null, &self.rb_buf) != c.VK_SUCCESS) return null;
             var mr: c.VkMemoryRequirements = undefined;
             f.getBufMemReq.?(d, self.rb_buf, &mr);
-            const mt = self.vk.findMemType(mr.memoryTypeBits, c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_CACHED_BIT) catch (self.vk.findMemType(mr.memoryTypeBits, c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) catch return null);
+            const mt = self.vk.findMemType(mr.memoryTypeBits, c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | c.VK_MEMORY_PROPERTY_HOST_CACHED_BIT) catch
+                (self.vk.findMemType(mr.memoryTypeBits, c.VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | c.VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) catch return null);
             const mai: c.VkMemoryAllocateInfo = .{ .sType = c.VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = mr.size, .memoryTypeIndex = mt };
             if (f.allocMem.?(d, &mai, null, &self.rb_mem) != c.VK_SUCCESS) return null;
             if (f.bindBufMem.?(d, self.rb_buf, self.rb_mem, 0) != c.VK_SUCCESS) return null;
@@ -1245,7 +1246,48 @@ pub const VkExportPool = struct {
         const bi: c.VkCommandBufferBeginInfo = .{ .sType = c.VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO, .flags = c.VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT };
         if (f.beginCmdBuf.?(cmd, &bi) != c.VK_SUCCESS) return null;
         const reg: c.VkBufferImageCopy = .{ .imageSubresource = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .layerCount = 1 }, .imageExtent = .{ .width = self.visible_w, .height = self.visible_h, .depth = 1 } };
-        f.cmdCopyImgToBuf.?(cmd, self.exports[self.last_slot].img, c.VK_IMAGE_LAYOUT_GENERAL, self.rb_buf, 1, &reg);
+        const use_local_staging = self.use_staging and self.staging_img != null and self.staging_init;
+        if (use_local_staging) {
+            f.cmdCopyImgToBuf.?(cmd, self.staging_img, c.VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, self.rb_buf, 1, &reg);
+        } else {
+            const exp_img = self.exports[self.last_slot].img;
+            const acq: c.VkImageMemoryBarrier = .{
+                .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = 0,
+                .dstAccessMask = c.VK_ACCESS_TRANSFER_READ_BIT,
+                .oldLayout = c.VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = c.VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = c.VK_QUEUE_FAMILY_EXTERNAL,
+                .dstQueueFamilyIndex = self.vk.gfx_qf,
+                .image = exp_img,
+                .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+            };
+            f.cmdPipelineBarrier.?(cmd, c.VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c.VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, null, 0, null, 1, &acq);
+            f.cmdCopyImgToBuf.?(cmd, exp_img, c.VK_IMAGE_LAYOUT_GENERAL, self.rb_buf, 1, &reg);
+            const rel: c.VkImageMemoryBarrier = .{
+                .sType = c.VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER,
+                .srcAccessMask = c.VK_ACCESS_TRANSFER_READ_BIT,
+                .dstAccessMask = 0,
+                .oldLayout = c.VK_IMAGE_LAYOUT_GENERAL,
+                .newLayout = c.VK_IMAGE_LAYOUT_GENERAL,
+                .srcQueueFamilyIndex = self.vk.gfx_qf,
+                .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_EXTERNAL,
+                .image = exp_img,
+                .subresourceRange = .{ .aspectMask = c.VK_IMAGE_ASPECT_COLOR_BIT, .levelCount = 1, .layerCount = 1 },
+            };
+            f.cmdPipelineBarrier.?(cmd, c.VK_PIPELINE_STAGE_TRANSFER_BIT, c.VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, 0, 0, null, 0, null, 1, &rel);
+        }
+        const host_b: c.VkBufferMemoryBarrier = .{
+            .sType = c.VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+            .srcAccessMask = c.VK_ACCESS_TRANSFER_WRITE_BIT,
+            .dstAccessMask = c.VK_ACCESS_HOST_READ_BIT,
+            .srcQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED,
+            .dstQueueFamilyIndex = c.VK_QUEUE_FAMILY_IGNORED,
+            .buffer = self.rb_buf,
+            .offset = 0,
+            .size = need,
+        };
+        f.cmdPipelineBarrier.?(cmd, c.VK_PIPELINE_STAGE_TRANSFER_BIT, c.VK_PIPELINE_STAGE_HOST_BIT, 0, 0, null, 1, &host_b, 0, null);
         if (f.endCmdBuf.?(cmd) != c.VK_SUCCESS) return null;
         self.vk.lockQueue();
         defer self.vk.unlockQueue();

@@ -789,35 +789,41 @@ const Daemon = struct {
         if (std.mem.eql(u8, r, "fullscreen") or std.mem.eql(u8, r, "maximized") or std.mem.eql(u8, r, "game") or std.mem.eql(u8, r, "game_running") or std.mem.eql(u8, r, "display_off")) return 5 * std.time.ns_per_s;
         return 20 * std.time.ns_per_s;
     }
+    fn presentPauseImage(self: *Daemon, ch: *Channel, img_in: media.ShmImage) bool {
+        var img = img_in;
+        if (self.wl) |w| if (ch.wl_out) |wo| {
+            ch.trans_duration_ms = 0;
+            w.endTransition(wo);
+            if (w.presentShm(wo, img)) return true;
+            img.deinit();
+            return false;
+        };
+        if (self.drm) |dh| if (ch.drm_out) |dout| {
+            defer img.deinit();
+            presentShmToDrm(dh, dout, img) catch return false;
+            return true;
+        };
+        img.deinit();
+        return false;
+    }
     fn maybeUnloadPausedChannels(self: *Daemon, now: u64) void {
         var unloaded_any = false;
-        for (self.channels.items) |*ch| {
+        var need_cpu_fallback: [16]usize = undefined;
+        var fallback_cnt: usize = 0;
+        for (self.channels.items, 0..) |*ch, ci| {
             if (!ch.isPaused() or ch.decoder == null) continue;
             if (ch.paused_since_ns == 0) ch.paused_since_ns = now;
             if (now -| ch.paused_since_ns < pauseUnloadDelayNs(ch.pause_reason)) continue;
-            const is_gpu_oom = if (ch.pause_reason) |r| std.mem.eql(u8, r, "gpu_memory") else false;
+            const need_snapshot = ch.is_dmabuf or ch.present_ok == 0;
+            var snap_ok = false;
+            if (need_snapshot) {
+                if (ch.decoder.?.capturePauseSnapshot()) |snap| {
+                    snap_ok = self.presentPauseImage(ch, snap);
+                }
+            }
             if (self.wl) |w| if (ch.wl_out) |wo| {
-                if (!is_gpu_oom) {
-                    if (ch.decoder.?.capturePauseSnapshot()) |snap| {
-                        if (!w.presentShm(wo, snap)) {
-                            var tmp = snap;
-                            tmp.deinit();
-                        }
-                    }
-                } else w.presentBlack(wo);
                 w.clearPersistentBuffers(wo);
                 w.flush();
-            };
-            if (self.drm) |dh| if (ch.drm_out) |dout| {
-                if (is_gpu_oom) {
-                    dh.presentBlack(dout);
-                } else if (ch.is_dmabuf) {
-                    if (ch.decoder.?.capturePauseSnapshot()) |snap_const| {
-                        var snap = snap_const;
-                        defer snap.deinit();
-                        presentShmToDrm(dh, dout, snap) catch {};
-                    }
-                }
             };
             ch.decoder.?.deinit();
             ch.decoder = null;
@@ -825,8 +831,13 @@ const Daemon = struct {
             ch.fps_est = 0.0;
             ch.unloaded_while_paused = true;
             unloaded_any = true;
+            if (need_snapshot and !snap_ok and fallback_cnt < need_cpu_fallback.len) {
+                need_cpu_fallback[fallback_cnt] = ci;
+                fallback_cnt += 1;
+            }
         }
         if (unloaded_any) {
+            if (self.wl) |w| w.sync();
             var any_vid = false;
             for (self.channels.items) |*c2| if (c2.decoder != null) {
                 any_vid = true;
@@ -835,6 +846,22 @@ const Daemon = struct {
                 self.vk.unload();
                 self.va.unload();
                 vaapi.trimMemory();
+            }
+            for (need_cpu_fallback[0..fallback_cnt]) |ci| {
+                const ch = &self.channels.items[ci];
+                var ok = false;
+                if (ch.mediaPath()) |mp| {
+                    if (media.decodeImageToShm(self.gpa, mp, 2560, 1600)) |img| {
+                        ok = self.presentPauseImage(ch, img);
+                    } else |_| {}
+                }
+                if (!ok) {
+                    if (self.wl) |w| if (ch.wl_out) |wo| {
+                        w.presentBlack(wo);
+                        w.flush();
+                    };
+                    if (self.drm) |dh| if (ch.drm_out) |dout| dh.presentBlack(dout);
+                }
             }
         }
     }
@@ -1155,12 +1182,27 @@ const Daemon = struct {
     }
     fn reopenVideoChannelsForSettings(self: *Daemon) void {
         // Close active decoders before reinitializing VA runtime to prevent dangling hw_dev_ctx references.
+        var synced_pause = false;
         for (self.channels.items) |*ch| {
             if (ch.kind != .video) continue;
-            if (self.wl) |w| if (ch.wl_out) |wo| w.clearPersistentBuffers(wo);
+            if (ch.isPaused() and ch.decoder != null and ch.is_dmabuf) {
+                if (ch.decoder.?.capturePauseSnapshot()) |snap| {
+                    if (self.presentPauseImage(ch, snap)) synced_pause = true;
+                }
+            }
+            if (self.wl) |w| if (ch.wl_out) |wo| {
+                w.clearPersistentBuffers(wo);
+                w.flush();
+            };
             if (ch.decoder) |*old| old.deinit();
             ch.decoder = null;
-            if (ch.isPaused()) ch.unloaded_while_paused = true;
+            if (ch.isPaused()) {
+                ch.is_dmabuf = false;
+                ch.unloaded_while_paused = true;
+            }
+        }
+        if (synced_pause) {
+            if (self.wl) |w| w.sync();
         }
         self.vk.unload();
         self.va.unload();
@@ -3526,6 +3568,13 @@ test "resolveConfigPath ignores system defaults in user persona" {
     try std.testing.expectEqualStrings("/tmp/custom.sock", resolveConfigPath(.user, null, "/tmp/custom.sock", "/run/liuguang/control.sock").?);
     try std.testing.expectEqualStrings("/run/liuguang/control.sock", resolveConfigPath(.system, null, "/run/liuguang/control.sock", "/run/liuguang/control.sock").?);
     try std.testing.expectEqualStrings("/tmp/cli.sock", resolveConfigPath(.user, "/tmp/cli.sock", "/tmp/custom.sock", "/run/liuguang/control.sock").?);
+}
+
+test "pauseUnloadDelayNs keeps immediate gpu_memory unload and 5s game/fullscreen grace" {
+    try std.testing.expectEqual(@as(u64, 0), Daemon.pauseUnloadDelayNs("gpu_memory"));
+    try std.testing.expectEqual(@as(u64, 5 * std.time.ns_per_s), Daemon.pauseUnloadDelayNs("game_running"));
+    try std.testing.expectEqual(@as(u64, 5 * std.time.ns_per_s), Daemon.pauseUnloadDelayNs("fullscreen"));
+    try std.testing.expectEqual(@as(u64, 20 * std.time.ns_per_s), Daemon.pauseUnloadDelayNs("user"));
 }
 
 test {

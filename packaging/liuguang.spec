@@ -160,6 +160,7 @@ install -d %{buildroot}/srv/wallpapers/videos
 - Support live Wayland layer switching (`bottom` / `background`) via `[display].layer`, `liuguangctl layer`, `liuguangctl set --layer`, and daemon `--layer`/`--namespace`
 - Fix explicit VA-API decoder/node selection and hot-reopen active video channels on decode/HDR/VA-API changes
 - Upgrade standalone `liuguang show` to support videos, `--layer`, `--namespace`, `--rotation`, `--brightness`, and concurrent multi-instance CLI execution alongside the daemon
+- Fix black screen on gpu_memory / game / fullscreen pause unload by always capturing a 0-VRAM pause snapshot (with Vulkan readback coherency/barriers, Wayland roundtrip sync, and CPU cover fallback)
 * Mon Dec 07 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.4.0-1
 - Complete Zig 0.17.1 zero-copy rewrite for liuguang daemon, liuguangctl CLI/TUI, and ZUI/Vulkan 1.3 GUI
 - Vendor deps/zui and Wayland/wlr protocol XMLs in-tree for self-contained offline builds

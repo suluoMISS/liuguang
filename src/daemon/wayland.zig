@@ -328,6 +328,9 @@ pub const WaylandHost = struct {
     pub fn flush(self: *WaylandHost) void {
         _ = c.wl_display_flush(self.display);
     }
+    pub fn sync(self: *WaylandHost) void {
+        _ = c.wl_display_roundtrip(self.display);
+    }
     fn initBlackBuffer(self: *WaylandHost) void {
         if (self.single_pixel_mgr) |spm| {
             self.black_buf = c.wp_single_pixel_buffer_manager_v1_create_u32_rgba_buffer(spm, 0, 0, 0, 0xffff_ffff);

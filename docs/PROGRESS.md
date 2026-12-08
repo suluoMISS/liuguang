@@ -16,6 +16,7 @@
 - **GUI 设置实时生效与布局重构**：移除"保存 / 重新读取配置 / 应用设置"按钮行，所有开关、步进、下拉与输入框失焦/回车即刻下发并原子写回配置；将宽文本 `VA-API 节点` 输入框重构为自动扫描 `/dev/dri/renderD*` 与 GPU 厂商标签的对齐下拉框。
 - **VA-API 节点/解码偏好热重开**：显式选择 `preferred_decoder = "vaapi"` 或指定 `/dev/dri/renderD*` 节点时立即优先走 VA-API，并在配置变化后安全卸载并重开活动视频通道的解码器。
 - **Wayland 层级热切换与并发 `liuguang show` CLI**：新增 `[display].layer`（`bottom` / `background`）、`liuguangctl layer`、`liuguangctl set --layer` 及 GUI 下拉实时切换（`wlr-layer-shell v2+` 热更新与 `v1` 重建兜底）；增强 `liuguang show` 支持视频零拷贝直出、`--layer`、`--namespace`、`--rotation`、`--brightness` 并与守护进程多实例自由并存。
+- **暂停卸载零黑屏快照**：修复 `gpu_memory` 显存让路与 `game_running` / `fullscreen` 等暂停卸载时黑屏问题，补齐 Vulkan 帧读回一致性与队列屏障、卸载前 `wl_display_roundtrip` 同步及 0-VRAM 纯 CPU 封面帧兜底。
 
 ---
 
