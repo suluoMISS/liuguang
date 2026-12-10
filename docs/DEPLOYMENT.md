@@ -47,9 +47,9 @@ makepkg -p packaging/arch/gui/PKGBUILD -si
 
 ```bash
 bash scripts/deb-build.sh
-sudo apt install ./dist/deb/liuguang_0.4.1-1_amd64.deb \
-                 ./dist/deb/liuguangctl_0.4.1-1_amd64.deb \
-                 ./dist/deb/liuguang-gui_0.4.1-1_amd64.deb
+sudo apt install ./dist/deb/liuguang_0.4.2-1_amd64.deb \
+                 ./dist/deb/liuguangctl_0.4.2-1_amd64.deb \
+                 ./dist/deb/liuguang-gui_0.4.2-1_amd64.deb
 ```
 
 ### Fedora / openSUSE（`.rpm`）

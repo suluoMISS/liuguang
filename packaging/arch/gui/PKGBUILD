@@ -13,7 +13,7 @@
 
 pkgname=liuguang-gui
 pkgver=0.4.2
-pkgrel=1
+pkgrel=2
 pkgdesc='Liuguang 的 ZUI / Vulkan 1.3 图形控制面板（挑选媒体、适配/缩放/偏移、目标输出、播放列表）'
 arch=('x86_64' 'aarch64')
 url='https://github.com/suluoMISS/liuguang'
