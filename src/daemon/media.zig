@@ -424,9 +424,11 @@ fn applyPaperFilterBgr0(mem: []u8, w: u32, h: u32, stride: u32, fp: cfg.PaperPar
     if (fp.intensity <= 0.003 or w == 0 or h == 0) return;
     const total: usize = @as(usize, stride) * h;
     if (total > mem.len) return;
-    const tmp = std.posix.mmap(null, total, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return;
-    defer std.posix.munmap(tmp);
-    @memcpy(tmp[0..total], mem[0..total]);
+    const rows = std.posix.mmap(null, @as(usize, stride) * 2, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return;
+    defer std.posix.munmap(rows);
+    const prev_row = rows[0..stride];
+    const cur_row = rows[@as(usize, stride) .. @as(usize, stride) * 2];
+    for (prev_row, mem[0..stride]) |*d, s| d.* = s;
     const lum = struct {
         fn f(colv: [3]f32) f32 {
             return colv[0] * 0.299 + colv[1] * 0.587 + colv[2] * 0.114;
@@ -434,15 +436,18 @@ fn applyPaperFilterBgr0(mem: []u8, w: u32, h: u32, stride: u32, fp: cfg.PaperPar
     }.f;
     var y: u32 = 0;
     while (y < h) : (y += 1) {
+        const cur_slice = mem[@as(usize, y) * stride ..][0..stride];
+        for (cur_row, cur_slice) |*d, s| d.* = s;
+        const down_row: []const u8 = if (y + 1 < h) mem[@as(usize, y + 1) * stride ..][0..stride] else cur_row;
         var x: u32 = 0;
         while (x < w) : (x += 1) {
-            var col = bgrAt(tmp, x, y, stride, w, h);
+            var col = bgrAt(cur_row, x, 0, stride, w, 1);
             const orig = col;
             if (fp.diffusion > 0.003) {
-                const l = bgrAt(tmp, @as(i64, x) - 1, y, stride, w, h);
-                const r = bgrAt(tmp, @as(i64, x) + 1, y, stride, w, h);
-                const u = bgrAt(tmp, x, @as(i64, y) - 1, stride, w, h);
-                const d = bgrAt(tmp, x, @as(i64, y) + 1, stride, w, h);
+                const l = bgrAt(cur_row, @as(i64, x) - 1, 0, stride, w, 1);
+                const r = bgrAt(cur_row, @as(i64, x) + 1, 0, stride, w, 1);
+                const u = if (y == 0) bgrAt(cur_row, x, 0, stride, w, 1) else bgrAt(prev_row, x, 0, stride, w, 1);
+                const d = bgrAt(down_row, x, 0, stride, w, 1);
                 for (0..3) |i| {
                     const bl = col[i] * 0.4 + (l[i] + r[i] + u[i] + d[i]) * 0.15;
                     col[i] = std.math.lerp(col[i], bl, fp.diffusion);
@@ -495,6 +500,7 @@ fn applyPaperFilterBgr0(mem: []u8, w: u32, h: u32, stride: u32, fp: cfg.PaperPar
                 mem[o + (2 - i)] = @intFromFloat(@round(v * 255.0));
             }
         }
+        for (prev_row, cur_row) |*d, s| d.* = s;
     }
 }
 
@@ -1051,7 +1057,8 @@ pub const WebDecoder = struct {
     started: bool = false,
     failed: bool = false,
     frame_interval_ns: u64 = 8_333_333,
-    uri: []u8 = &.{},
+    uri_buf: [4096]u8 = undefined,
+    uri: [:0]const u8 = &.{},
     width: u32 = 1920,
     height: u32 = 1080,
 
@@ -1064,12 +1071,11 @@ pub const WebDecoder = struct {
             .height = if (height > 0) height else 1080,
         };
         const trimmed = std.mem.trimEnd(u8, path, "/");
-        self.uri = std.fmt.allocPrint(gpa, "file://{s}/index.html", .{trimmed}) catch |e| {
+        self.uri = std.fmt.bufPrintZ(&self.uri_buf, "file://{s}/index.html", .{trimmed}) catch |e| {
             gpa.destroy(self);
             return e;
         };
         self.thread = std.Thread.spawn(.{}, WebImpl.threadMain, .{self}) catch |e| {
-            gpa.free(self.uri);
             gpa.destroy(self);
             return e;
         };
@@ -1102,7 +1108,6 @@ pub const WebDecoder = struct {
             self.thread = null;
         }
         if (self.latest) |*d| d.closeFds();
-        self.gpa.free(self.uri);
         self.gpa.destroy(self);
     }
 
@@ -1304,12 +1309,6 @@ const WebImpl = if (web_enabled) struct {
                 wc.wpe_toplevel_scale_changed(top, 1.0);
             }
         }
-        const uri_z = self.gpa.allocSentinel(u8, self.uri.len, 0) catch {
-            failStart(self);
-            return;
-        };
-        @memcpy(uri_z[0..self.uri.len], self.uri);
-        defer self.gpa.free(uri_z[0 .. self.uri.len + 1]);
         if (wc.webkit_web_view_get_wpe_view(view)) |wv2| {
             if (wc.wpe_view_get_toplevel(wv2)) |top2| {
                 var st: c_uint = @intCast(wc.wpe_toplevel_get_state(top2));
@@ -1317,7 +1316,7 @@ const WebImpl = if (web_enabled) struct {
                 wc.wpe_toplevel_state_changed(top2, st);
             }
         }
-        wc.webkit_web_view_load_uri(view, uri_z);
+        wc.webkit_web_view_load_uri(view, self.uri);
         self.markState(true, false);
         wc.g_main_loop_run(loop);
         wc.g_object_unref(view);

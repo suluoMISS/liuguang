@@ -973,8 +973,8 @@ pub const Prefs = struct {
         try w.print(
             "{{\n  \"window_width\": {d},\n  \"window_height\": {d},\n  \"window_maximized\": {},\n  \"show_page\": \"{s}\",\n  \"view\": \"{s}\",\n  \"card_size\": {d},\n  \"show_details\": {},\n  \"sort\": \"{s}\",\n  \"filter\": \"{s}\",\n  \"locale\": \"{s}\",\n  \"frosted_glass\": {},\n  \"liquid_glass\": {},\n  \"animations\": {},\n  \"favorites\": [",
             .{
-                self.window_width, self.window_height, self.window_maximized, self.show_page,    self.view, self.card_size, self.show_details, self.sort,
-                self.filter,       self.locale,        self.frosted_glass,    self.liquid_glass,       self.animations,
+                self.window_width, self.window_height, self.window_maximized, self.show_page,    self.view,       self.card_size, self.show_details, self.sort,
+                self.filter,       self.locale,        self.frosted_glass,    self.liquid_glass, self.animations,
             },
         );
         for (self.favorites.items, 0..) |f, i| {

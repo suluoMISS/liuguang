@@ -50,3 +50,14 @@
 1. **Vulkan Video HEVC / AV1 原生直解路径**：在现有 `vk_video.zig` 管线基础上进一步为 HEVC 与 AV1 接入纯 Zig 解析与硬件直解，摆脱高编码格式的 FFmpeg `AVVkFrame` 中转。
 2. **多屏异步独立转场**：进一步优化跨异构刷新率（如 165Hz 内屏 + 60Hz 外屏）并发转场时的零阻塞帧时钟隔离。
 3. **动态交互与音频频谱插件扩展**：在不增加守护进程基准显存的前提下，探讨可选低开销着色器预设与媒体元信息增强。
+
+## 0.4.1 增量：纸质滤镜 / Web 壁纸 / GUI 动效
+
+- 纸质滤镜三档（宣纸/棉纸/细颗粒）+ 强度，Vulkan 着色器与 CPU 静态图双路径，
+  每输出持久化，VA-API/软件路径显式 bypass 标记。
+- Web 壁纸薄桥（`-Dweb=true` 可选构建）：目录包（index.html）→ WPE 离屏渲染 →
+  dmabuf 呈现；虚拟屏实测动画包 ~60fps、静态包正确。
+- GUI 动效全套（页面转场 + 卡片入场 stagger + hover/press 微交互），
+  `Prefs.animations` 默认开、设置页可关。
+- 门禁 `scripts/ci.sh` 全绿（fmt + zero-copy lint + 全模块测试 + 四构型矩阵）；
+  Web 构型另以 `-Dweb=true` 单独构建测试通过。
