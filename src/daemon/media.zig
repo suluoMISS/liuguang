@@ -1071,10 +1071,12 @@ pub const WebDecoder = struct {
             .height = if (height > 0) height else 1080,
         };
         const trimmed = std.mem.trimEnd(u8, path, "/");
-        self.uri = std.fmt.bufPrintZ(&self.uri_buf, "file://{s}/index.html", .{trimmed}) catch |e| {
+        const uri_slice = std.fmt.bufPrint(&self.uri_buf, "file://{s}/index.html", .{trimmed}) catch |e| {
             gpa.destroy(self);
             return e;
         };
+        self.uri_buf[uri_slice.len] = 0;
+        self.uri = self.uri_buf[0..uri_slice.len :0];
         self.thread = std.Thread.spawn(.{}, WebImpl.threadMain, .{self}) catch |e| {
             gpa.destroy(self);
             return e;
