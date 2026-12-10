@@ -266,23 +266,30 @@ const Channel = struct {
     }
     fn stopSidecar(self: *Channel) void {
         if (self.sidecar_pid <= 0) return;
-        core.proc.killPid(self.sidecar_pid, linux.SIG.TERM);
-        var reaped = false;
+        const pid = self.sidecar_pid;
+        // A SIGSTOP-paused sidecar ignores SIGTERM until continued, and
+        // the host's teardown can outlast a short grace window; killing
+        // without a confirming reap leaves a zombie no one collects
+        // (pid was zeroed unconditionally). Continue first, poll the
+        // reap after each signal, and keep the pid if it still has not
+        // been reaped so the patrol later collects the zombie.
+        core.proc.killPid(pid, linux.SIG.CONT);
+        core.proc.killPid(pid, linux.SIG.TERM);
+        if (!pollReapSidecar(pid)) {
+            core.proc.killPid(pid, linux.SIG.KILL);
+            _ = pollReapSidecar(pid);
+        }
+        if (core.proc.reapChild(pid) != null) self.sidecar_pid = 0;
+        self.sidecar_stopped = false;
+    }
+    fn pollReapSidecar(pid: i32) bool {
         var i: usize = 0;
-        while (i < 20) : (i += 1) {
-            if (core.proc.reapChild(self.sidecar_pid) != null) {
-                reaped = true;
-                break;
-            }
-            var ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+        while (i < 10) : (i += 1) {
+            if (core.proc.reapChild(pid) != null) return true;
+            var ts: linux.timespec = .{ .sec = 0, .nsec = 50 * std.time.ns_per_ms };
             _ = linux.nanosleep(&ts, null);
         }
-        if (!reaped) {
-            core.proc.killPid(self.sidecar_pid, linux.SIG.KILL);
-            _ = core.proc.reapChild(self.sidecar_pid);
-        }
-        self.sidecar_pid = 0;
-        self.sidecar_stopped = false;
+        return core.proc.reapChild(pid) != null;
     }
     fn syncSidecarPause(self: *Channel) void {
         if (self.sidecar_pid <= 0) return;

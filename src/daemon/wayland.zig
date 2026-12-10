@@ -61,13 +61,6 @@ pub const WlOutput = struct {
     prev_obj: ?*c.wl_subsurface = null,
     prev_viewport: ?*c.wp_viewport = null,
     prev_alpha: ?*c.wp_alpha_modifier_surface_v1 = null,
-    input_surface: ?*c.wl_surface = null,
-    input_layer_surface: ?*c.zwlr_layer_surface_v1 = null,
-    input_buffer: ?*c.wl_buffer = null,
-    input_pool: ?*c.wl_shm_pool = null,
-    input_fd: i32 = -1,
-    input_buf_w: u32 = 0,
-    input_buf_h: u32 = 0,
     parent: *WaylandHost = undefined,
     src_w: u32 = 0,
     src_h: u32 = 0,
@@ -243,25 +236,17 @@ pub const WaylandHost = struct {
             if (self.layer_shell_ver >= 2 and out.layer_surface != null) {
                 c.zwlr_layer_surface_v1_set_layer(out.layer_surface.?, next);
                 c.wl_surface_commit(ps);
-                if (out.input_layer_surface) |ils| {
-                    c.zwlr_layer_surface_v1_set_layer(ils, next);
-                    if (out.input_surface) |isurf| c.wl_surface_commit(isurf);
-                }
             } else if (self.layer_shell) |ls| {
                 if (out.layer_surface) |old| c.zwlr_layer_surface_v1_destroy(old);
                 out.layer_surface = null;
-                self.destroyInputSurface(out);
                 self.attachLayerSurface(out, ls, ps);
                 c.wl_surface_attach(ps, null, 0, 0);
                 c.wl_surface_commit(ps);
-                self.attachInputSurface(out);
             }
-            if (next == c.ZWLR_LAYER_SHELL_V1_LAYER_TOP or next == c.ZWLR_LAYER_SHELL_V1_LAYER_OVERLAY) self.destroyInputSurface(out);
         }
         self.flush();
     }
     fn destroyOutput(self: *WaylandHost, out: *WlOutput) void {
-        self.destroyInputSurface(out);
         if (out.frame_cb) |cb| {
             c.wl_callback_destroy(cb);
             out.frame_cb = null;
@@ -346,7 +331,6 @@ pub const WaylandHost = struct {
     }
     pub fn setInputInteractive(self: *WaylandHost, out: *WlOutput, on: bool) void {
         const comp = self.compositor orelse return;
-        if (on) self.attachInputSurface(out);
         const reg = c.wl_compositor_create_region(comp) orelse return;
         defer c.wl_region_destroy(reg);
         if (on) _ = c.wl_region_add(reg, 0, 0, out.logical_w, out.logical_h);
@@ -359,15 +343,6 @@ pub const WaylandHost = struct {
             c.wl_surface_set_input_region(prev, reg);
             c.wl_surface_commit(prev);
         }
-        // Transparent input surface above the display tree: on niri the
-        // display surface sits in the backdrop (place-within-backdrop),
-        // where niri ignores input by design; this surface uses a
-        // different namespace, stays out of the backdrop, and receives
-        // the pointer instead.
-        if (out.input_surface) |isurf| {
-            c.wl_surface_set_input_region(isurf, reg);
-            c.wl_surface_commit(isurf);
-        }
     }
 
     pub fn ptrFire(self: *WaylandHost, kind: u8, x: f64, y: f64, button: u32, time_ms: u32, dx: f64, dy: f64) void {
@@ -378,7 +353,7 @@ pub const WaylandHost = struct {
 
     pub fn outputForSurface(self: *WaylandHost, surf: ?*c.wl_surface) ?*WlOutput {
         const s = surf orelse return null;
-        for (self.outputs.items) |o| if (o.parent_surface == s or o.sub_surface == s or o.prev_surface == s or o.input_surface == s) return o;
+        for (self.outputs.items) |o| if (o.parent_surface == s or o.sub_surface == s or o.prev_surface == s) return o;
         return null;
     }
 
@@ -414,73 +389,6 @@ pub const WaylandHost = struct {
         self.black_fd = m.fd;
         self.black_pool = pool;
         self.black_buf = c.wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, c.WL_SHM_FORMAT_XRGB8888);
-    }
-    fn inputLayerAllowed(self: *WaylandHost) bool {
-        return self.layer == c.ZWLR_LAYER_SHELL_V1_LAYER_BACKGROUND or self.layer == c.ZWLR_LAYER_SHELL_V1_LAYER_BOTTOM;
-    }
-    fn attachInputSurface(self: *WaylandHost, out: *WlOutput) void {
-        if (!self.inputLayerAllowed()) return;
-        if (out.input_surface != null) return;
-        const comp = self.compositor orelse return;
-        const ls = self.layer_shell orelse return;
-        const surf = c.wl_compositor_create_surface(comp) orelse return;
-        const lsurf = c.zwlr_layer_shell_v1_get_layer_surface(ls, surf, out.wl_output, self.layer, "liuguang-input") orelse {
-            c.wl_surface_destroy(surf);
-            return;
-        };
-        out.input_surface = surf;
-        out.input_layer_surface = lsurf;
-        c.zwlr_layer_surface_v1_set_anchor(
-            lsurf,
-            c.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
-                c.ZWLR_LAYER_SURFACE_V1_ANCHOR_LEFT | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_RIGHT,
-        );
-        c.zwlr_layer_surface_v1_set_exclusive_zone(lsurf, -1);
-        c.zwlr_layer_surface_v1_set_keyboard_interactivity(lsurf, c.ZWLR_LAYER_SURFACE_V1_KEYBOARD_INTERACTIVITY_NONE);
-        _ = c.zwlr_layer_surface_v1_add_listener(lsurf, &layer_listener, out);
-        c.wl_surface_commit(surf);
-    }
-    fn destroyInputSurface(self: *WaylandHost, out: *WlOutput) void {
-        _ = self;
-        if (out.input_layer_surface) |pp| c.zwlr_layer_surface_v1_destroy(pp);
-        out.input_layer_surface = null;
-        if (out.input_buffer) |pp| c.wl_buffer_destroy(pp);
-        out.input_buffer = null;
-        if (out.input_pool) |pp| c.wl_shm_pool_destroy(pp);
-        out.input_pool = null;
-        if (out.input_fd >= 0) _ = linux.close(out.input_fd);
-        out.input_fd = -1;
-        out.input_buf_w = 0;
-        out.input_buf_h = 0;
-        if (out.input_surface) |pp| c.wl_surface_destroy(pp);
-        out.input_surface = null;
-    }
-    fn ensureInputBuffer(self: *WaylandHost, out: *WlOutput, w_in: u32, h_in: u32) void {
-        var w = w_in;
-        var h = h_in;
-        if (w == 0) w = @intCast(@max(out.logical_w, 1));
-        if (h == 0) h = @intCast(@max(out.logical_h, 1));
-        if (out.input_buffer != null and out.input_buf_w == w and out.input_buf_h == h) return;
-        if (out.input_buffer) |pp| c.wl_buffer_destroy(pp);
-        out.input_buffer = null;
-        if (out.input_pool) |pp| c.wl_shm_pool_destroy(pp);
-        out.input_pool = null;
-        if (out.input_fd >= 0) _ = linux.close(out.input_fd);
-        out.input_fd = -1;
-        const shm = self.shm orelse return;
-        const size: usize = @as(usize, w) * h * 4;
-        const m = media.createMemfd(size) catch return;
-        // fresh memfd is zero-filled: ARGB8888 all-zero = fully transparent
-        _ = linux.munmap(m.mem.ptr, m.mem.len);
-        const pool = c.wl_shm_create_pool(shm, m.fd, @intCast(size)) orelse {
-            _ = linux.close(m.fd);
-            return;
-        };
-        out.input_fd = m.fd;
-        out.input_pool = pool;
-        out.input_buffer = c.wl_shm_pool_create_buffer(pool, 0, @intCast(w), @intCast(h), @intCast(w * 4), c.WL_SHM_FORMAT_ARGB8888);
-        out.input_buf_w = w;
-        out.input_buf_h = h;
     }
     fn attachLayerSurface(self: *WaylandHost, out: *WlOutput, ls: *c.zwlr_layer_shell_v1, surf: *c.wl_surface) void {
         const lsurf = c.zwlr_layer_shell_v1_get_layer_surface(ls, surf, out.wl_output, self.layer, self.namespaceZ()) orelse return;
@@ -546,7 +454,6 @@ pub const WaylandHost = struct {
             }
         }
         c.wl_surface_commit(surf);
-        self.attachInputSurface(out);
     }
     /// Hands the output to an external sidecar client (ThreeRT): destroys our
     /// layer surface so the sidecar is the only presenter. Restoring reattaches
@@ -561,7 +468,6 @@ pub const WaylandHost = struct {
                 c.zwlr_layer_surface_v1_destroy(ls);
                 out.layer_surface = null;
             }
-            self.destroyInputSurface(out);
             if (out.parent_surface) |ps| c.wl_surface_commit(ps);
         } else {
             if (out.layer_surface == null) {
@@ -571,7 +477,6 @@ pub const WaylandHost = struct {
                 };
             }
             if (out.parent_surface) |ps| c.wl_surface_commit(ps);
-            self.attachInputSurface(out);
         }
         self.flush();
     }
@@ -1149,14 +1054,6 @@ const output_listener: c.wl_output_listener = .{ .geometry = onOutputGeom, .mode
 fn onLayerConfigure(data: ?*anyopaque, lsurf: ?*c.zwlr_layer_surface_v1, serial: u32, w: u32, h: u32) callconv(.c) void {
     const out: *WlOutput = @ptrCast(@alignCast(data orelse return));
     c.zwlr_layer_surface_v1_ack_configure(lsurf, serial);
-    if (lsurf == out.input_layer_surface) {
-        out.parent.ensureInputBuffer(out, w, h);
-        if (out.input_buffer) |b| if (out.input_surface) |isurf| {
-            c.wl_surface_attach(isurf, b, 0, 0);
-            c.wl_surface_commit(isurf);
-        };
-        return;
-    }
     if (w > 0) out.logical_w = @intCast(w);
     if (h > 0) out.logical_h = @intCast(h);
     out.configured = true;
