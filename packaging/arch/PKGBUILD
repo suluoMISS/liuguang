@@ -23,7 +23,7 @@
 pkgbase=liuguang
 pkgname=liuguang
 pkgver=0.4.2
-pkgrel=6
+pkgrel=7
 pkgdesc='Linux 动态壁纸（桌面 Wayland 壁纸层 / 无头 DRM-KMS，Zig 零拷贝引擎）'
 arch=('x86_64' 'aarch64')
 url='https://github.com/suluoMISS/liuguang'
