@@ -30,5 +30,5 @@
 |---|---|---|
 | `/etc/liuguang/config.toml` | 主配置（模板见 `../config/example.toml`） | `ConfigurationDirectory=liuguang` |
 | `/var/lib/liuguang/state.json` | 运行状态持久化 | `StateDirectory=liuguang`，`0700` |
-| `/run/liuguang/control.sock` | IPC 控制 Socket | 目录 `0750 liuguang:liuguang-ctl`，Socket `0660` |
+| `/run/liuguang/control.sock` | IPC 控制 Socket | 目录 `0750 liuguang:liuguang-ctl`，Socket `0600` |
 | `/srv/wallpapers/` | 默认壁纸素材库 | `2770 liuguang:liuguang-ctl`（组内成员免 `sudo` 写入） |

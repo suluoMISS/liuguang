@@ -114,5 +114,7 @@ kill "$DPID"
    ```
 4. **发布打包脚本**：
    - Arch：`packaging/arch/PKGBUILD`、`packaging/arch/gui/PKGBUILD`
-   - Debian：`scripts/deb-build.sh`
-   - RPM：`scripts/rpm-build.sh`
+   - Debian：`scripts/deb-build.sh`（`LIUGUANG_WEB=1` 含 WPE 网页壁纸，
+     `THREE_RT_SRC=<ThreeRT checkout>` 捆绑 3D sidecar）
+   - RPM：`scripts/rpm-build.sh`（Web 默认开启，`--with threert` 需
+     `THREE_RT_SRC` 预构建产物）

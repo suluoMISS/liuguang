@@ -10,9 +10,9 @@
 
 | 发行版 | 守护进程 + 控制端（`liuguang` + `liuguangctl`） | 图形控制面板（`liuguang-gui`，可选） |
 |---|---|---|
-| **Arch Linux** | `wayland` `libdrm` `libva` `ffmpeg` `vulkan-icd-loader` | `freetype2` `harfbuzz` `fontconfig` `libxkbcommon` `libpng` |
-| **Debian / Ubuntu** | `libwayland-client0` `libdrm2` `libva2` `libva-drm2` `libvulkan1` `libavcodec*` `libavformat*` `libavutil*` `libswscale*` | `libfreetype6` `libharfbuzz0b` `libfontconfig1` `libxkbcommon0` `libpng16-16` |
-| **Fedora** | `wayland` `libdrm` `libva` `ffmpeg-free`（或 `ffmpeg`）`vulkan-loader` | `freetype` `harfbuzz` `fontconfig` `libxkbcommon` `libpng` |
+| **Arch Linux** | `wayland` `libdrm` `libva` `ffmpeg` `vulkan-icd-loader` `wpewebkit`（仅网页壁纸） | `freetype2` `harfbuzz` `fontconfig` `libxkbcommon` `libpng` |
+| **Debian / Ubuntu** | `libwayland-client0` `libdrm2` `libva2` `libva-drm2` `libvulkan1` `libavcodec*` `libavformat*` `libavutil*` `libswscale*` `libwpewebkit-2.0-1`（仅网页壁纸） | `libfreetype6` `libharfbuzz0b` `libfontconfig1` `libxkbcommon0` `libpng16-16` |
+| **Fedora** | `wayland` `libdrm` `libva` `ffmpeg-free`（或 `ffmpeg`）`vulkan-loader` `wpewebkit`（仅网页壁纸） | `freetype` `harfbuzz` `fontconfig` `libxkbcommon` `libpng` |
 
 > 可选硬件加速：NVIDIA 需匹配 `nvidia-utils`（支持 Vulkan Video）；AMD/Intel 推荐安装 `mesa` / `vulkan-radeon` / `vulkan-intel` 及对应 VA-API 驱动（如 `intel-media-driver`、`libva-mesa-driver`）。若仅使用 Wayland + Vulkan Video H.264 硬解，`ffmpeg` 仍作为 HEVC/AV1/MKV/HDR 转码与缩略图兜底推荐安装。
 
@@ -27,6 +27,7 @@
   - Arch：`freetype2 harfbuzz fontconfig libxkbcommon libpng`
   - Debian/Ubuntu：`libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libpng-dev`
   - Fedora：`freetype-devel harfbuzz-devel fontconfig-devel libxkbcommon-devel libpng-devel`
+- **Web 壁纸构建（可选）**：`wpewebkit` 开发包（pkg-config `wpe-webkit-2.0`；Arch `wpewebkit`、Debian/Ubuntu `libwpewebkit-dev`、Fedora `wpewebkit-devel`），构建时以 `-Dweb=true` 启用；ThreeRT sidecar 打包需 Rust `cargo` 与 `node`（或 `bun`）构建 `runtime.js`，经 `THREE_RT_SRC` 环境变量注入发行版包。
 
 ---
 
@@ -36,7 +37,7 @@
 
 ```bash
 # 使用发布包安装：
-sudo pacman -U liuguang-0.4.2-1-x86_64.pkg.tar.zst liuguang-gui-0.4.2-1-x86_64.pkg.tar.zst
+sudo pacman -U liuguang-0.4.2-11-x86_64.pkg.tar.zst liuguang-gui-0.4.2-2-x86_64.pkg.tar.zst
 
 # 或从仓库本地打包（详见 packaging/arch/README.md）：
 makepkg -p packaging/arch/PKGBUILD -si
@@ -47,6 +48,8 @@ makepkg -p packaging/arch/gui/PKGBUILD -si
 
 ```bash
 bash scripts/deb-build.sh
+# 含 WPE 网页壁纸 + ThreeRT sidecar 的完整包：
+LIUGUANG_WEB=1 THREE_RT_SRC=/path/to/ThreeRT bash scripts/deb-build.sh
 sudo apt install ./dist/deb/liuguang_0.4.2-1_amd64.deb \
                  ./dist/deb/liuguangctl_0.4.2-1_amd64.deb \
                  ./dist/deb/liuguang-gui_0.4.2-1_amd64.deb
@@ -56,7 +59,22 @@ sudo apt install ./dist/deb/liuguang_0.4.2-1_amd64.deb \
 
 ```bash
 bash scripts/rpm-build.sh
-# 产物位于 dist/rpm/，详见 packaging/RPM.md
+# 产物位于 ~/rpmbuild/RPMS/x86_64/（RPM_TOPDIR 可覆盖），详见 packaging/RPM.md
+sudo dnf install ~/rpmbuild/RPMS/x86_64/liuguang-0.4.2-1.*.x86_64.rpm \
+                 ~/rpmbuild/RPMS/x86_64/liuguangctl-0.4.2-1.*.x86_64.rpm \
+                 ~/rpmbuild/RPMS/x86_64/liuguang-gui-0.4.2-1.*.x86_64.rpm
+# 含 ThreeRT sidecar：THREE_RT_SRC=/path/to/ThreeRT bash scripts/rpm-build.sh
+```
+
+### 通用二进制包 / 源码包（`.tar.gz`）
+
+```bash
+# 通用二进制包（无需包管理器；含 threert-wallpaper + runtime.js）：
+tar xzf liuguang-0.4.2-linux-x86_64.tar.gz
+sudo install -m0755 liuguang-0.4.2-linux-x86_64/bin/* /usr/local/bin/
+
+# 源码包（在 Fedora 上构建 RPM；也可直接 zig build）：
+tar xzf liuguang-0.4.2.tar.gz && cd liuguang-0.4.2
 ```
 
 ### Nix / NixOS（Flake）
@@ -73,7 +91,7 @@ nix develop   # 进入完整 Zig 0.17.1 + Wayland/Vulkan 开发环境
 
 ### 模式 A：Wayland 桌面用户人格（日常桌面推荐）
 
-支持支持 `zwlr_layer_shell_v1` 的合成器，包括 `niri`、`Sway`、`Hyprland`、`River`、`Wayfire`、`labwc`、`KDE Plasma 6` 等：
+支持 `zwlr_layer_shell_v1` 的合成器，包括 `niri`、`Sway`、`Hyprland`、`River`、`Wayfire`、`labwc`、`KDE Plasma 6` 等：
 
 ```bash
 # 1. 检测合成器能力（可选）
@@ -90,7 +108,7 @@ systemctl --user enable --now liuguang.service
 systemctl --user status liuguang.service
 ```
 
-> 服务模板位于 `systemd/user/liuguang.service`（安装包会自动安装到 `/usr/lib/systemd/user/liuguang.service`）。
+> 服务模板位于仓库 `packaging/liuguang-user.service`（安装包会自动安装到 `/usr/lib/systemd/user/liuguang.service`）。
 
 ### 模式 B：无桌面 DRM/KMS 系统人格（数字标牌 / TTY / 展示机）
 
@@ -112,7 +130,7 @@ Systemd 服务模板已预置 `ProtectSystem=strict`、`NoNewPrivileges=true`、
 
 ## 4. 安全边界说明
 
-- **Unix Socket 权限**：控制 Socket（`$XDG_RUNTIME_DIR/liuguang/control.sock` 或 `/run/liuguang/control.sock`）默认权限为 `0660`，并在 `ipc.zig` 内校验客户端 `SO_PEERCRED` UID（允许同用户及 `root`）。
+- **Unix Socket 权限**：控制 Socket（`$XDG_RUNTIME_DIR/liuguang/control.sock` 或 `/run/liuguang/control.sock`）默认权限为 `0600`（仅同用户进程可连），并在 `ipc.zig` 内校验客户端 `SO_PEERCRED` UID（允许同用户及 `root`，纵深防御）。
 - **路径边界（`pathguard.zig`）**：守护进程禁止越界路径与 `..` 目录遍历；媒体库扫描及 IPC `set_wallpaper` 均限制在 `[library].root` 与 `[media].allowed_roots` 之内（注意：Linux 文件系统硬链接到允许目录内的同名 inode 仍可被读取，系统服务部署时请为壁纸目录设置合理的只读/独立分区挂载）。
 
 ---

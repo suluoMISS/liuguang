@@ -9,7 +9,7 @@
 - **监听路径**：
   - Desktop User 人格：`$XDG_RUNTIME_DIR/liuguang/control.sock`
   - System DRM 人格：`/run/liuguang/control.sock`
-- **访问控制**：Socket 权限 `0660`，并在连接建立时通过 `SO_PEERCRED` 校验客户端 UID（仅允许同 UID 或 `root`）。
+- **访问控制**：Socket 权限 `0600`，并在连接建立时通过 `SO_PEERCRED` 校验客户端 UID（仅允许同 UID 或 `root`；`0600` 之外组内其他用户不可连接）。
 - **消息帧**：单行 JSON（**NDJSON**，以 `\n` 结尾），单条消息上限 **1 MiB**（`MAX_MESSAGE_BYTES`）。
 - **协议版本号**：`v = 1`（`PROTOCOL_VERSION = 1`）。
 

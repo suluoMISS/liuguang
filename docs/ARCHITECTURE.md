@@ -165,3 +165,9 @@ reap，崩溃后 streak<3 自动重生，手动 set_wallpaper 才重置计数。
 竞态（surface 可能落到合成器默认输出），多输出精确定向待上游修复；
 本机 Steam 运行时进程会触发游戏检测误暂停（既有行为，与 sidecar 无关，
 可用 `detect_games=false` 或 `game_ignore_processes` 规避）。
+
+发行版打包（0.4.2 起与 Arch 同发）：`scripts/deb-build.sh` 与 RPM spec 均支持
+`LIUGUANG_WEB=1` / `%bcond_without web` 启用 WPE 后端，并在设置
+`THREE_RT_SRC` 时捆绑预构建的 `threert-wallpaper` + `runtime.js`；RPM 中
+GUI 为 `liuguang-gui` 子包。未设置 `THREE_RT_SRC` 时 3D 壁纸在对应发行版
+明确不可用（`UnsupportedMedia`），网页壁纸则取决于是否以 `-Dweb=true` 构建。

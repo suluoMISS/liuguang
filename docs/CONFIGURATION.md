@@ -156,13 +156,19 @@ sidecar 位置，留空则找 `liuguang` 同目录的兄弟文件：
 
 ```toml
 threert_binary = "/usr/bin/threert-wallpaper"   # 默认同目录兄弟文件
-- `web_interactive`（默认 `false`）：为 true 时网页壁纸接管光标区域点击（可点网页控件），代价是同层桌面控件点不到；false 时点击直达桌面。
 threert_runtime = "/usr/share/liuguang/runtime.js"  # 默认 binary 同目录 runtime.js
 ```
 
 sidecar 缺失时 3D 壁纸明确拒绝播放；打包时可用 `THREE_RT_SRC` 环境变量让
 `scripts/build-release.sh` 自动构建并捆绑 sidecar + runtime.js。
 构建期 `-Dweb=true` 的 WPE Web 壁纸与本节无关（那是 webpage 包，kind=web）。
+
+相关 `[media]` / 输出级键：
+
+- `web_enabled`（默认 `true`）：关闭后拒绝 kind=web 网页包。
+- `web_interactive`（默认 `true`）：为 true 时网页壁纸接管光标区域点击（可点网页控件），代价是同层下方桌面控件点不到；false 时点击直达桌面。在 niri 上背景层按其 backdrop 规则不可点击，请使用 bottom 层。
+- `paper_filter`（默认 `none`）：纸质滤镜，设在对应输出的 `[[outputs]]` 条目中（或经 GUI 详情页 / IPC `set_output_transform`）。取值 `none` / `xuan`（宣纸）/ `cotton`（棉纸）/ `grain`（细颗粒）。
+- `filter_intensity`（默认 `1.0`）：纸滤镜强度缩放，范围 0.0–1.0。
 
 ## 环境变量速查
 

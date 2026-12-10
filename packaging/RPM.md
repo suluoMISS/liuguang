@@ -27,10 +27,17 @@ Fedora 上 RPM 是**原生**方式：`dnf` 会做依赖求解、事务、回滚�
 ```bash
 sudo dnf install rpm-build rpmdevtools zig pkgconf-pkg-config \
     wayland-devel wayland-protocols-devel libdrm-devel libva-devel \
-    vulkan-headers ffmpeg-free-devel systemd-rpm-macros
+    vulkan-headers ffmpeg-free-devel systemd-rpm-macros \
+    wpewebkit-devel freetype-devel harfbuzz-devel fontconfig-devel \
+    libpng-devel libxkbcommon-devel
 ```
 
 > 自 `0.4.0` 起已切换为 Zig (`>= 0.17.1`) 零拷贝引擎，构建与运行不再依赖 Rust/Cargo 或 GStreamer。
+
+> Web 壁纸（WPE）默认开启（spec `%bcond_without web`，需 `wpewebkit-devel`）；
+> ThreeRT sidecar 默认关，设 `THREE_RT_SRC=<ThreeRT checkout>` 后
+> `scripts/rpm-build.sh` 会以 `--with threert` 预构建并随包捆绑
+> `threert-wallpaper` + `runtime.js`。GUI 为独立 `liuguang-gui` 子包。
 
 ### 2.2 构建
 
@@ -41,9 +48,10 @@ bash scripts/rpm-build.sh          # 生成 tarball + rpmbuild -ba
 产物：
 
 ```
-.rpmbuild/SRPMS/liuguang-0.4.1-1.fc44.src.rpm
-.rpmbuild/RPMS/x86_64/liuguang-0.4.1-1.fc44.x86_64.rpm
-.rpmbuild/RPMS/x86_64/liuguangctl-0.4.1-1.fc44.x86_64.rpm
+.rpmbuild/SRPMS/liuguang-0.4.2-1.fc44.src.rpm
+.rpmbuild/RPMS/x86_64/liuguang-0.4.2-1.fc44.x86_64.rpm
+.rpmbuild/RPMS/x86_64/liuguangctl-0.4.2-1.fc44.x86_64.rpm
+.rpmbuild/RPMS/x86_64/liuguang-gui-0.4.2-1.fc44.x86_64.rpm
 ```
 
 其他用法：
@@ -70,8 +78,8 @@ RPM_TOPDIR=/var/tmp/rpm bash scripts/rpm-build.sh   # 指定 _topdir
 ### 3.1 安装
 
 ```bash
-sudo dnf install .rpmbuild/RPMS/x86_64/liuguang-0.4.1-1.fc44.x86_64.rpm \
-                 .rpmbuild/RPMS/x86_64/liuguangctl-0.4.1-1.fc44.x86_64.rpm
+sudo dnf install .rpmbuild/RPMS/x86_64/liuguang-0.4.2-1.fc44.x86_64.rpm \
+                 .rpmbuild/RPMS/x86_64/liuguangctl-0.4.2-1.fc44.x86_64.rpm
 ```
 
 `%pre` 会用 sysusers 创建系统用户 `liuguang` 与组 `liuguang-ctl`；
@@ -89,7 +97,7 @@ sudo liuguangctl status          # 或在 liuguang-ctl 组内免 sudo
 
 ```bash
 # 改 spec 的 Release（如 1 → 2）后重打，然后：
-sudo dnf upgrade ./liuguang-0.4.1-2.fc44.x86_64.rpm
+sudo dnf upgrade ./liuguang-0.4.2-1.fc44.x86_64.rpm
 ```
 
 `%config(noreplace)` 保证 `/etc/liuguang/config.toml` **不会被覆盖**（你的改动保留，
@@ -194,19 +202,19 @@ RPM_TOPDIR=/somewhere bash scripts/rpm-build.sh    # 指定 _topdir
 产物位置（默认）：
 
 ```
-~/rpmbuild/RPMS/x86_64/liuguang-0.4.1-1.fc44.x86_64.rpm
-~/rpmbuild/RPMS/x86_64/liuguangctl-0.4.1-1.fc44.x86_64.rpm
-~/rpmbuild/SRPMS/liuguang-0.4.1-1.fc44.src.rpm
+~/rpmbuild/RPMS/x86_64/liuguang-0.4.2-1.fc44.x86_64.rpm
+~/rpmbuild/RPMS/x86_64/liuguangctl-0.4.2-1.fc44.x86_64.rpm
+~/rpmbuild/SRPMS/liuguang-0.4.2-1.fc44.src.rpm
 ```
 
 ### 6.2 安装 / 升级 / 卸载
 
 ```bash
-sudo dnf install ./liuguang-0.4.1-1.fc44.x86_64.rpm ./liuguangctl-0.4.1-1.fc44.x86_64.rpm
+sudo dnf install ./liuguang-0.4.2-1.fc44.x86_64.rpm ./liuguangctl-0.4.2-1.fc44.x86_64.rpm
 sudo systemctl enable --now liuguang
 
 # 升级：先把 spec 的 Release 加一（1 → 2），重打，再
-sudo dnf upgrade ./liuguang-0.4.1-2.fc44.x86_64.rpm
+sudo dnf upgrade ./liuguang-0.4.2-1.fc44.x86_64.rpm
 
 # 卸载（含配置：加 --noscripts 不会删配置，见 6.4）
 sudo dnf remove liuguang liuguangctl
