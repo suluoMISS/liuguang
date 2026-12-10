@@ -184,8 +184,8 @@ pub fn buildAll(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, now_ns: u
     }
     if (page_anims) {
         ui.scene.pop();
-        if (now_ns -| st.anim_enter_ns < 500 * std.time.ns_per_ms) {
-            ui.scene.animate(PAGE_TAG, .{ .property = .translation, .from = .{ 0, 16 }, .to = .{ 0, 0 }, .duration_ms = 300, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
+        if (now_ns -| st.anim_enter_ns < 420 * std.time.ns_per_ms) {
+            ui.scene.animate(PAGE_TAG, .{ .property = .translation, .from = .{ 0, 12 }, .to = .{ 0, 0 }, .duration_ms = 240, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
             ui.scene.animate(PAGE_TAG, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = 260, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
         }
     }
@@ -559,10 +559,10 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
         }
         if (anims) {
             ui.scene.pop();
-            if (now_ns -| st.anim_enter_ns < 800 * std.time.ns_per_ms and vis_idx < 24) {
-                const delay: f32 = @floatFromInt(vis_idx * 28);
-                ui.scene.animate(card_tag, .{ .property = .translation, .from = .{ 0, 10 }, .to = .{ 0, 0 }, .duration_ms = 300, .delay_ms = delay, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
-                ui.scene.animate(card_tag, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = 300, .delay_ms = delay, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
+            if (now_ns -| st.anim_enter_ns < 720 * std.time.ns_per_ms and vis_idx < 24) {
+                const delay: f32 = @floatFromInt(vis_idx * 20);
+                ui.scene.animate(card_tag, .{ .property = .translation, .from = .{ 0, 8 }, .to = .{ 0, 0 }, .duration_ms = 260, .delay_ms = delay, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
+                ui.scene.animate(card_tag, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = 260, .delay_ms = delay, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
             }
             if (hov) {
                 if (st.hover_anim_idx != item_idx) {
