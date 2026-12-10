@@ -678,6 +678,7 @@ const Daemon = struct {
             }
             self.channels.append(self.gpa, ch) catch ch.deinit();
         }
+        for (self.channels.items) |*ch| self.syncChannelInput(ch);
         self.broadcastOutputChanged();
     }
     fn tryReconnectWayland(self: *Daemon) void {
@@ -1923,6 +1924,7 @@ const Daemon = struct {
             host.vsync_enabled = self.config.vsync;
             host.setLayer(self.config.display_layer);
         }
+        for (self.channels.items) |*ch| self.syncChannelInput(ch);
         if (decode_changed) self.reopenVideoChannelsForSettings() else self.syncVaRuntimeFromConfig();
         for (self.channels.items) |*ch| {
             if (self.config.findOutput(ch.outputName())) |oc| {
@@ -2297,6 +2299,7 @@ const Daemon = struct {
                     const nl = cfg.matchOneOf(ls, &.{ "bottom", "background" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid layer");
                     self.config.display_layer = nl;
                     if (self.wl) |host| host.setLayer(nl);
+                    self.syncChannelInput(ch);
                 }
                 const pin_opt = ju.getOptBool(params, "pin") orelse ju.getOptBool(params, "pinned");
                 ch.three_fail_streak = 0;
@@ -3216,6 +3219,7 @@ const Daemon = struct {
             host.vsync_enabled = self.config.vsync;
             host.setLayer(self.config.display_layer);
         }
+        for (self.channels.items) |*ch| self.syncChannelInput(ch);
         if (decode_changed) self.reopenVideoChannelsForSettings() else self.syncVaRuntimeFromConfig();
         self.pruneRemovedSources();
         try self.config.saveAtomic(self.gpa, self.config_path);
