@@ -22,7 +22,7 @@
 
 pkgbase=liuguang
 pkgname=liuguang
-pkgver=0.4.1
+pkgver=0.4.2
 pkgrel=1
 pkgdesc='Linux 动态壁纸（桌面 Wayland 壁纸层 / 无头 DRM-KMS，Zig 零拷贝引擎）'
 arch=('x86_64' 'aarch64')
@@ -70,6 +70,15 @@ build() {
     --prefix "$srcdir/out" \
     -Doptimize=ReleaseFast \
     -Dgui=false
+
+  # Optional ThreeRT sidecar: THREE_RT_SRC=<checkout> builds threert-wallpaper
+  # + runtime.js into out/bin; package() installs them beside liuguang.
+  if [[ -n "${THREE_RT_SRC:-}" ]]; then
+    cargo build --release --manifest-path "$THREE_RT_SRC/webgpu/wallpaper/Cargo.toml"
+    (cd "$THREE_RT_SRC" && node tools/build.ts --renderer webgpu)
+    install -Dm0755 "$THREE_RT_SRC/webgpu/wallpaper/target/release/threert-wallpaper" "$srcdir/out/bin/threert-wallpaper"
+    install -Dm0644 "$THREE_RT_SRC/out/webgpu/runtime.js" "$srcdir/out/bin/runtime.js"
+  fi
 }
 
 package() {
@@ -77,6 +86,11 @@ package() {
 
   install -Dm0755 "$srcdir/out/bin/liuguang"    "$pkgdir/usr/bin/liuguang"
   install -Dm0755 "$srcdir/out/bin/liuguangctl" "$pkgdir/usr/bin/liuguangctl"
+
+  if [[ -f "$srcdir/out/bin/threert-wallpaper" ]]; then
+    install -Dm0755 "$srcdir/out/bin/threert-wallpaper" "$pkgdir/usr/bin/threert-wallpaper"
+    install -Dm0644 "$srcdir/out/bin/runtime.js" "$pkgdir/usr/bin/runtime.js"
+  fi
 
   # 单元里 ExecStart 写的是 /usr/local/bin（面向手工部署），包内必须是 /usr/bin。
   sed 's|/usr/local/bin/liuguang|/usr/bin/liuguang|g' packaging/liuguang.service \

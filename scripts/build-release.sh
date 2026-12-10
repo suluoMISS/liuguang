@@ -53,7 +53,8 @@ check_binary() {
 # looks up threert-wallpaper as a sibling binary, runtime.js beside it).
 if [ -n "${THREE_RT_SRC:-}" ]; then
   echo "==> building ThreeRT sidecar from $THREE_RT_SRC"
-  (cd "$THREE_RT_SRC" && cargo build --release -p threert-wallpaper && node tools/build.ts --renderer webgpu) \
+  cargo build --release --manifest-path "$THREE_RT_SRC/webgpu/wallpaper/Cargo.toml" \
+    && (cd "$THREE_RT_SRC" && node tools/build.ts --renderer webgpu) \
     || { echo "❌ ThreeRT sidecar 构建失败"; exit 1; }
   cp "$THREE_RT_SRC/webgpu/wallpaper/target/release/threert-wallpaper" zig-out/bin/
   cp "$THREE_RT_SRC/out/webgpu/runtime.js" zig-out/bin/
