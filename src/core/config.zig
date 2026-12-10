@@ -908,6 +908,7 @@ pub const Prefs = struct {
     locale: []const u8 = "system",
     frosted_glass: bool = false,
     liquid_glass: bool = true,
+    animations: bool = true,
     favorites: std.ArrayList([]const u8) = .empty,
     pub fn initDefault(gpa: std.mem.Allocator) !Prefs {
         return .{ .arena = .init(gpa) };
@@ -949,6 +950,9 @@ pub const Prefs = struct {
         if (obj.get("liquid_glass")) |v| if (v == .bool) {
             p.liquid_glass = v.bool;
         };
+        if (obj.get("animations")) |v| if (v == .bool) {
+            p.animations = v.bool;
+        };
         inline for (.{ "show_page", "view", "sort", "filter" }) |k| {
             if (obj.get(k)) |v| if (v == .string) {
                 @field(p, k) = v.string;
@@ -967,10 +971,10 @@ pub const Prefs = struct {
         defer buf.deinit();
         const w = &buf.writer;
         try w.print(
-            "{{\n  \"window_width\": {d},\n  \"window_height\": {d},\n  \"window_maximized\": {},\n  \"show_page\": \"{s}\",\n  \"view\": \"{s}\",\n  \"card_size\": {d},\n  \"show_details\": {},\n  \"sort\": \"{s}\",\n  \"filter\": \"{s}\",\n  \"locale\": \"{s}\",\n  \"frosted_glass\": {},\n  \"liquid_glass\": {},\n  \"favorites\": [",
+            "{{\n  \"window_width\": {d},\n  \"window_height\": {d},\n  \"window_maximized\": {},\n  \"show_page\": \"{s}\",\n  \"view\": \"{s}\",\n  \"card_size\": {d},\n  \"show_details\": {},\n  \"sort\": \"{s}\",\n  \"filter\": \"{s}\",\n  \"locale\": \"{s}\",\n  \"frosted_glass\": {},\n  \"liquid_glass\": {},\n  \"animations\": {},\n  \"favorites\": [",
             .{
                 self.window_width, self.window_height, self.window_maximized, self.show_page,    self.view, self.card_size, self.show_details, self.sort,
-                self.filter,       self.locale,        self.frosted_glass,    self.liquid_glass,
+                self.filter,       self.locale,        self.frosted_glass,    self.liquid_glass,       self.animations,
             },
         );
         for (self.favorites.items, 0..) |f, i| {

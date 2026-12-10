@@ -1022,6 +1022,8 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 if (idx < st.media.items.len) {
                     const item = &st.media.items[idx];
                     st.setSelected(item.id);
+                    st.press_anim_idx = idx;
+                    st.press_anim_ns = now_ns;
                     if (st.last_card_click_idx != null and st.last_card_click_idx.? == idx and now_ns -| st.last_card_click_ns < 500 * std.time.ns_per_ms) {
                         return;
                     }
@@ -1367,6 +1369,11 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 pages.ID_SET_LIQUID_GLASS => {
                     st.prefs.liquid_glass = !st.prefs.liquid_glass;
                     st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
+                },
+                pages.ID_SET_ANIMATIONS => {
+                    st.prefs.animations = !st.prefs.animations;
+                    st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
+                    win.dirty = true;
                 },
                 pages.ID_SET_FULLSCREEN => {
                     st.config.pause_on_fullscreen = !st.config.pause_on_fullscreen;

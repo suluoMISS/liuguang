@@ -120,6 +120,7 @@ pub const ID_SET_PREF_DECODER: u32 = 139;
 pub const ID_PL_CONFIRM_DELETE: u32 = 140;
 pub const ID_LIB_EMPTY_ACTION: u32 = 141;
 pub const ID_SET_MAXIMIZED: u32 = 142;
+pub const ID_SET_ANIMATIONS: u32 = 105;
 pub const ID_PAL_INPUT: u32 = 144;
 pub const ID_SET_LIQUID_GLASS: u32 = 145;
 pub const ID_LIB_TRAY: u32 = 146;
@@ -128,6 +129,8 @@ pub const ID_DET_PAPER_XUAN: u32 = 148;
 pub const ID_DET_PAPER_COTTON: u32 = 149;
 pub const ID_DET_PAPER_GRAIN: u32 = 150;
 pub const ID_DET_PAPER_INTENSITY: u32 = 151;
+const ANIM_CURVE: zui.Curve = .{ .cubic = .{ 0.16, 1.0, 0.3, 1.0 } };
+const PAGE_TAG: zui.Tag = 900;
 pub const ID_PL_ROW_BASE: u32 = 500;
 pub const ID_SET_SRC_REFRESH_BASE: u32 = 1300;
 pub const ID_SET_SRC_DELETE_BASE: u32 = 1400;
@@ -166,12 +169,25 @@ pub fn buildAll(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, now_ns: u
     } } }, null);
     buildSidebar(ui, st, sidebar_w, h);
     buildHeaderbar(ui, st, content_x, content_w);
+    if (st.anim_page != st.page) {
+        st.anim_page = st.page;
+        st.anim_enter_ns = now_ns;
+    }
+    const page_anims = st.prefs.animations;
+    if (page_anims) ui.scene.push(PAGE_TAG, .{});
     switch (st.page) {
         .library => buildLibraryPage(ui, st, worker, content_x, content_w, h, now_ns),
         .playlists => buildPlaylistsPage(ui, st, content_x, content_w, h, now_ns),
         .displays => buildDisplaysPage(ui, st, worker, content_x, content_w, h, now_ns),
         .settings => buildSettingsPage(ui, st, content_x, content_w, h, now_ns),
         .about => buildAboutPage(ui, st, content_x, content_w, h, now_ns),
+    }
+    if (page_anims) {
+        ui.scene.pop();
+        if (now_ns -| st.anim_enter_ns < 500 * std.time.ns_per_ms) {
+            ui.scene.animate(PAGE_TAG, .{ .property = .translation, .from = .{ 0, 16 }, .to = .{ 0, 0 }, .duration_ms = 300, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
+            ui.scene.animate(PAGE_TAG, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = 260, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
+        }
     }
     if (st.show_telemetry) buildTelemetryPopover(ui, st, content_x);
     if (st.ctx_menu_idx != null) buildContextMenu(ui, st, w, h);
@@ -447,6 +463,7 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
     const lay_to = @max(0.0, spec.vis_to - top_pad);
     const range = lay.visibleRange(lay_from, lay_to);
     const visible_tiles = lay.tiles.items[range[0]..range[1]];
+    var vis_idx: u32 = 0;
     for (visible_tiles) |t| {
         if (top_pad + 4.0 + t.y + t.height < spec.vis_from - 4.0) continue;
         const ty = wall.y + top_pad + 4.0 + t.y;
@@ -458,6 +475,9 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
         const tkey = formatThumbKey(item.id, want_at, &key_buf);
         var fb_buf: [512]u8 = undefined;
         const fb_key = formatThumbKey(item.id, 0, &fb_buf);
+        const card_tag: zui.Tag = 1000 + @as(zui.Tag, @intCast(@min(vis_idx, 47)));
+        const anims = st.prefs.animations;
+        if (anims) ui.scene.push(card_tag, .{});
         ui.rectFill(rect, 3.0, theme.rgba(0x10131d, 1.0));
         const has_main = tkey.len > 0 and ui.picture(tkey, rect, .cover, 3.0);
         if (!has_main and want_at > 0 and fb_key.len > 0) {
@@ -537,6 +557,25 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
             ui.label(fr, if (fav) "★" else "☆", 11.5, .bold, .center, if (fav) theme.rgba(0xffd166, 1.0) else theme.rgba(0xe0e6f5, 0.85));
             ui.registerHit(fav_id, "fav_star", st.t("收藏", "Favorite"), fr);
         }
+        if (anims) {
+            ui.scene.pop();
+            if (now_ns -| st.anim_enter_ns < 800 * std.time.ns_per_ms and vis_idx < 24) {
+                const delay: f32 = @floatFromInt(vis_idx * 28);
+                ui.scene.animate(card_tag, .{ .property = .translation, .from = .{ 0, 10 }, .to = .{ 0, 0 }, .duration_ms = 300, .delay_ms = delay, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
+                ui.scene.animate(card_tag, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = 300, .delay_ms = delay, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
+            }
+            if (hov) {
+                if (st.hover_anim_idx != item_idx) {
+                    st.hover_anim_idx = item_idx;
+                    st.hover_anim_ns = now_ns;
+                }
+                ui.scene.animate(card_tag, .{ .property = .translation, .from = .{ 0, 0 }, .to = .{ 0, -2 }, .duration_ms = 150, .curve = ANIM_CURVE }, st.hover_anim_ns) catch {};
+            }
+            if (st.press_anim_idx == item_idx and now_ns -| st.press_anim_ns < 400 * std.time.ns_per_ms) {
+                ui.scene.animate(card_tag, .{ .property = .tone, .from = .{ 0.88, 0.88 }, .to = .{ 1, 1 }, .duration_ms = 220, .curve = ANIM_CURVE }, st.press_anim_ns) catch {};
+            }
+        }
+        vis_idx += 1;
     }
     // Enqueue in reverse order (overscan first, on-screen visible second) so LIFO thumb_q pops top-left cards first.
     for ([_]bool{ true, false }) |overscan_pass| {
@@ -1142,7 +1181,7 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
     const play_h: f32 = 115.0;
     const perf_h: f32 = 10.0 * 56.0;
     const decode_h: f32 = 7.0 * 56.0;
-    const desktop_h: f32 = if (is_user) 232.0 else 174.0;
+    const desktop_h: f32 = if (is_user) 290.0 else 232.0;
     const total_h: f32 = 75.0 + g1_h + (59.0 + g2_h + 32.0) + (play_h + 62.0) + (perf_h + 60.0) + (decode_h + 58.0) + (desktop_h + 58.0) + 120.0;
     const sc = st.scrollPtr(.settings);
     const spec = sc.prepareBuild(vp, total_h, now_ns);
@@ -1330,6 +1369,11 @@ fn buildSettingsPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u
         ui.label(.{ .x = col_x + 14, .y = dy6 + 10, .w = 340, .h = 20 }, st.t("液态玻璃材质", "Liquid Glass material"), 13.0, .medium, .start, theme.Palette.textPrimary());
         ui.label(.{ .x = col_x + 14, .y = dy6 + 32, .w = 440, .h = 16 }, st.t("浮动胶囊、分组药丸与弹出层的实时 Vulkan 光学折射玻璃", "Real-time Vulkan refractive optical glass on floating bars & overlays"), 11.0, .regular, .start, theme.Palette.textMuted());
         ui.toggleSwitch(ID_SET_LIQUID_GLASS, col_x + 516, dy6 + 16, st.prefs.liquid_glass, st.t("液态玻璃材质", "Liquid Glass material"));
+        dy6 += 58.0;
+        ui.divider(col_x, dy6, col_w, 1, theme.Palette.cardDivider());
+        ui.label(.{ .x = col_x + 14, .y = dy6 + 10, .w = 340, .h = 20 }, st.t("界面动画", "Interface animations"), 13.0, .medium, .start, theme.Palette.textPrimary());
+        ui.label(.{ .x = col_x + 14, .y = dy6 + 32, .w = 440, .h = 16 }, st.t("页面转场与卡片入场动画", "Page transitions and card entrance animations"), 11.0, .regular, .start, theme.Palette.textMuted());
+        ui.toggleSwitch(ID_SET_ANIMATIONS, col_x + 516, dy6 + 16, st.prefs.animations, st.t("界面动画", "Interface animations"));
     }
     const g7_y = g6_y + desktop_h + 58.0;
     if (ui.isVisibleY(g7_y, 96.0)) {
