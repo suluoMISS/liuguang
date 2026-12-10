@@ -1177,6 +1177,14 @@ pub const WebDecoder = struct {
     }
 };
 
+var web_ever_started: bool = false;
+
+/// True once any web decoder thread ran this process. libWPEWebKit's exit
+/// handler aborts during teardown, so main() bypasses atexit in that case.
+pub fn webEverStarted() bool {
+    return @atomicLoad(bool, &web_ever_started, .acquire);
+}
+
 const WebImpl = if (web_enabled) struct {
     const wpe = @import("wpekit");
     const wc = wpe.c;
@@ -1244,6 +1252,11 @@ const WebImpl = if (web_enabled) struct {
     }
 
     pub fn threadMain(self: *WebDecoder) void {
+        // The hardened systemd service namespace cannot create WebKit's
+        // bubblewrap sandbox (fatal GLib ERROR -> abort). Web wallpapers
+        // load local files with full access by design, so disable it.
+        _ = c.setenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "1", 1);
+        @atomicStore(bool, &web_ever_started, true, .release);
         const loop = wc.g_main_loop_new(null, 0) orelse {
             self.markState(false, true);
             return;

@@ -3491,7 +3491,11 @@ pub fn main(init: std.process.Init) !u8 {
                 std.fmt.bufPrint(&b, "Config valid: {s} ({d} output section(s), interval {d}s)\n", .{ cp, parsed.outputs.items.len, parsed.slideshow_interval_seconds }) catch "";
             writeMsg(1, ok_msg);
             return 0;
-        } else if (std.mem.eql(u8, sub, "show")) return runShow(gpa, init.environ_map, persona, cfg_ov, backend_arg, dev_ov, layer_ov, ns_ov, pos.items[1..]) else {
+        } else if (std.mem.eql(u8, sub, "show")) {
+            const code = runShow(gpa, init.environ_map, persona, cfg_ov, backend_arg, dev_ov, layer_ov, ns_ov, pos.items[1..]);
+            if (media.webEverStarted()) std.c._Exit(0);
+            return code;
+        } else {
             writeMsg(2, core.locale.pick(lang, "liuguang: 未知子命令\n", "liuguang: unknown subcommand\n"));
             return 2;
         }
@@ -3502,8 +3506,9 @@ pub fn main(init: std.process.Init) !u8 {
         _ = linux.write(2, msg.ptr, msg.len);
         return 1;
     };
-    defer daemon.deinit();
     daemon.runLoop();
+    daemon.deinit();
+    if (media.webEverStarted()) std.c._Exit(0);
     return 0;
 }
 
