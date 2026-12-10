@@ -205,7 +205,8 @@ pub fn writeFileAtomic(_: std.mem.Allocator, path: []const u8, data: []const u8)
     var dst_buf: [4096]u8 = undefined;
     const dst_z = try toZ(&dst_buf, path);
 
-    const rc = linux.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, 0o644);
+    _ = linux.unlink(tmp_z.ptr);
+    const rc = linux.open(tmp_z.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = true, .CLOEXEC = true }, 0o600);
     if (linux.errno(rc) != .SUCCESS) return error.WriteFailed;
     const fd: i32 = @intCast(rc);
     errdefer {

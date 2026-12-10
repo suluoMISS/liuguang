@@ -151,7 +151,7 @@ fn findMoov(gpa: std.mem.Allocator, fd: i32, file_size: u64) !struct { data: []u
             sz = rdU64(hdr[8..16]);
             hlen = 16;
         } else if (sz == 0) sz = file_size - off;
-        if (sz < hlen or off + sz > file_size) return error.NotMp4;
+        if (sz < hlen or sz > file_size or off > file_size - sz) return error.NotMp4;
         if (std.mem.eql(u8, hdr[4..8], "moov")) {
             const pay: usize = @intCast(sz - hlen);
             if (pay > 32 * 1024 * 1024) return error.MoovTooLarge;

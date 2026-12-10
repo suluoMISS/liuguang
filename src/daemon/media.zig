@@ -549,6 +549,7 @@ pub fn decodeImageToShm(_: std.mem.Allocator, path: []const u8, max_w: u32, max_
         dst_w = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(dst_w)) * sc))));
         dst_h = @max(1, @as(u32, @intFromFloat(@round(@as(f64, @floatFromInt(dst_h)) * sc))));
     }
+    if (dst_w > 65536 or dst_h > 65536) return error.ImageDecode;
     const stride = dst_w * 4;
     const size: usize = @as(usize, stride) * dst_h;
     const shm = try createMemfd(size);
@@ -1023,6 +1024,7 @@ const FfmpegVideo = struct {
         return error.DecodeStalled;
     }
     fn frameToShm(self: *FfmpegVideo, frame: *c.AVFrame, w: u32, h: u32) !ShmImage {
+        if (w > 65536 or h > 65536) return error.ImageDecode;
         const stride = w * 4;
         const size: usize = @as(usize, stride) * h;
         const shm = try createMemfd(size);

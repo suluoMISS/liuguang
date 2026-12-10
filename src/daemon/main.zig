@@ -3368,7 +3368,7 @@ fn bindUnixSocket(path: []const u8) !i32 {
     errdefer _ = linux.close(fd);
     _ = linux.unlink(zp.ptr);
     if (linux.errno(linux.bind(fd, @ptrCast(&addr), @sizeOf(linux.sockaddr.un))) != .SUCCESS) return error.BindFailed;
-    _ = linux.chmod(zp.ptr, 0o660);
+    _ = linux.chmod(zp.ptr, 0o600);
     if (linux.errno(linux.listen(fd, 64)) != .SUCCESS) return error.ListenFailed;
     return fd;
 }
