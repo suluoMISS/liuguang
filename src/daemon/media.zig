@@ -9,6 +9,14 @@ const core = @import("core");
 const vaapi = @import("vaapi.zig");
 const mp4 = @import("mp4.zig");
 const vk_video = @import("vk_video.zig");
+const cfg = core.config;
+const pg = core.pathguard;
+const daemon_options = @import("daemon_options");
+pub const web_enabled = daemon_options.web_wallpaper;
+
+pub fn webSupported() bool {
+    return web_enabled;
+}
 pub const FfmpegDyn = struct {
     lib_fmt: std.DynLib,
     lib_cod: std.DynLib,
@@ -379,7 +387,118 @@ pub fn createMemfd(size: usize) !struct { fd: i32, mem: []align(4096) u8 } {
     const ptr: [*]align(4096) u8 = @ptrFromInt(m);
     return .{ .fd = fd, .mem = ptr[0..size] };
 }
-pub fn decodeImageToShm(_: std.mem.Allocator, path: []const u8, max_w: u32, max_h: u32) !ShmImage {
+fn paperHash(x: u32, y: u32) f32 {
+    var hh: u32 = x *% 374761393 +% y *% 668265263;
+    hh = (hh ^ (hh >> 13)) *% 1274126177;
+    return @as(f32, @floatFromInt((hh ^ (hh >> 16)) & 1023)) / 1023.0;
+}
+
+fn paperVnoise(px: f32, py: f32) f32 {
+    const ix: u32 = @intFromFloat(@floor(px));
+    const iy: u32 = @intFromFloat(@floor(py));
+    const fx = px - @as(f32, @floatFromInt(ix));
+    const fy = py - @as(f32, @floatFromInt(iy));
+    const ux = fx * fx * (3.0 - 2.0 * fx);
+    const uy = fy * fy * (3.0 - 2.0 * fy);
+    const v00 = paperHash(ix, iy);
+    const v10 = paperHash(ix + 1, iy);
+    const v01 = paperHash(ix, iy + 1);
+    const v11 = paperHash(ix + 1, iy + 1);
+    return std.math.lerp(std.math.lerp(v00, v10, ux), std.math.lerp(v01, v11, ux), uy);
+}
+
+fn bgrAt(buf: []const u8, x: i64, y: i64, stride: u32, w: u32, h: u32) [3]f32 {
+    const cx: u32 = @intCast(std.math.clamp(x, 0, @as(i64, w) - 1));
+    const cy: u32 = @intCast(std.math.clamp(y, 0, @as(i64, h) - 1));
+    const o = @as(usize, cy) * stride + @as(usize, cx) * 4;
+    return .{
+        @as(f32, @floatFromInt(buf[o + 2])) / 255.0,
+        @as(f32, @floatFromInt(buf[o + 1])) / 255.0,
+        @as(f32, @floatFromInt(buf[o + 0])) / 255.0,
+    };
+}
+
+/// CPU mirror of the VK paper shader for static images (BGR0 rows, in place).
+/// Mirrors nv12_bgra.comp after conversion, with seed fixed at 0 (static).
+fn applyPaperFilterBgr0(mem: []u8, w: u32, h: u32, stride: u32, fp: cfg.PaperParams) void {
+    if (fp.intensity <= 0.003 or w == 0 or h == 0) return;
+    const total: usize = @as(usize, stride) * h;
+    if (total > mem.len) return;
+    const tmp = std.posix.mmap(null, total, .{ .READ = true, .WRITE = true }, .{ .TYPE = .PRIVATE, .ANONYMOUS = true }, -1, 0) catch return;
+    defer std.posix.munmap(tmp);
+    @memcpy(tmp[0..total], mem[0..total]);
+    const lum = struct {
+        fn f(colv: [3]f32) f32 {
+            return colv[0] * 0.299 + colv[1] * 0.587 + colv[2] * 0.114;
+        }
+    }.f;
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            var col = bgrAt(tmp, x, y, stride, w, h);
+            const orig = col;
+            if (fp.diffusion > 0.003) {
+                const l = bgrAt(tmp, @as(i64, x) - 1, y, stride, w, h);
+                const r = bgrAt(tmp, @as(i64, x) + 1, y, stride, w, h);
+                const u = bgrAt(tmp, x, @as(i64, y) - 1, stride, w, h);
+                const d = bgrAt(tmp, x, @as(i64, y) + 1, stride, w, h);
+                for (0..3) |i| {
+                    const bl = col[i] * 0.4 + (l[i] + r[i] + u[i] + d[i]) * 0.15;
+                    col[i] = std.math.lerp(col[i], bl, fp.diffusion);
+                }
+            }
+            for (0..3) |i| col[i] = std.math.clamp((col[i] - 0.5) * fp.contrast + 0.5, 0.0, 1.0);
+            if (fp.lift > 0.003) {
+                const m = fp.lift * (1.0 - lum(col));
+                col = .{
+                    std.math.lerp(col[0], 0.95, m),
+                    std.math.lerp(col[1], 0.91, m),
+                    std.math.lerp(col[2], 0.80, m),
+                };
+            }
+            if (fp.desat > 0.003) {
+                const l = lum(col);
+                for (0..3) |i| col[i] = std.math.lerp(col[i], l, fp.desat);
+            }
+            col[0] *= fp.tint_r;
+            col[1] *= fp.tint_g;
+            col[2] *= fp.tint_b;
+            if (fp.fiber_amp > 0.003) {
+                const f = paperVnoise(@as(f32, @floatFromInt(x)) * 0.10, @as(f32, @floatFromInt(y)) * fp.fiber_aniso * 0.10);
+                const s = 1.0 + (f - 0.5) * 2.0 * fp.fiber_amp;
+                for (0..3) |i| col[i] *= s;
+            }
+            if (fp.mottle_amp > 0.003) {
+                const mx = @as(f32, @floatFromInt(x)) * 0.004;
+                const my = @as(f32, @floatFromInt(y)) * 0.004;
+                const m = paperVnoise(mx, my) * 0.6 + paperVnoise(mx * 2.3, my * 2.3) * 0.4;
+                const s = 1.0 + (m - 0.5) * 2.0 * fp.mottle_amp;
+                for (0..3) |i| col[i] *= s;
+            }
+            if (fp.grain_amp > 0.003) {
+                const g = paperHash(x, y) - 0.5;
+                const s = g * fp.grain_amp * (0.35 + 0.65 * (1.0 - lum(col)));
+                for (0..3) |i| col[i] += s;
+            }
+            if (fp.vignette > 0.003) {
+                const nx = ((@as(f32, @floatFromInt(x)) + 0.5) / @as(f32, @floatFromInt(w))) * 2.0 - 1.0;
+                const ny = ((@as(f32, @floatFromInt(y)) + 0.5) / @as(f32, @floatFromInt(h))) * 2.0 - 1.0;
+                const dist = @sqrt(nx * nx + ny * ny);
+                const vt = std.math.clamp((dist - 0.55) / 0.70, 0.0, 1.0);
+                const s = 1.0 - fp.vignette * (vt * vt * (3.0 - 2.0 * vt)) * 0.55;
+                for (0..3) |i| col[i] *= s;
+            }
+            const o = @as(usize, y) * stride + @as(usize, x) * 4;
+            for (0..3) |i| {
+                const v = std.math.clamp(std.math.lerp(orig[i], col[i], fp.intensity), 0.0, 1.0);
+                mem[o + (2 - i)] = @intFromFloat(@round(v * 255.0));
+            }
+        }
+    }
+}
+
+pub fn decodeImageToShm(_: std.mem.Allocator, path: []const u8, max_w: u32, max_h: u32, fp: cfg.PaperParams) !ShmImage {
     const ff = ensureFfmpeg() orelse return error.ImageOpen;
     var zbuf: [4096]u8 = undefined;
     const z = try @import("core").pathguard.toZ(&zbuf, path);
@@ -436,6 +555,7 @@ pub fn decodeImageToShm(_: std.mem.Allocator, path: []const u8, max_w: u32, max_
     var dst_data = [4]?[*]u8{ shm.mem.ptr, null, null, null };
     var dst_lines = [4]c_int{ @intCast(stride), 0, 0, 0 };
     _ = ff.sws_scale(sws, @ptrCast(&frame.*.data), &frame.*.linesize, 0, frame.*.height, @ptrCast(&dst_data), &dst_lines);
+    applyPaperFilterBgr0(shm.mem, dst_w, dst_h, stride, fp);
     return .{ .fd = shm.fd, .width = dst_w, .height = dst_h, .stride = stride, .size = size };
 }
 fn selectHwFmt(comptime want: c.enum_AVPixelFormat) fn (?*c.AVCodecContext, [*c]const c.enum_AVPixelFormat) callconv(.c) c.enum_AVPixelFormat {
@@ -567,6 +687,8 @@ const FfmpegVideo = struct {
     sws: ?*c.SwsContext = null,
     stream_idx: c_int,
     hw_mode: HwMode = .sw,
+    fp: cfg.PaperParams = .{},
+    fp_seed: u32 = 0,
     rgb_policy: vaapi.RgbPolicy = .auto,
     force_rgb_compositor: bool = false,
     latch_vpp_rgb: bool = false,
@@ -801,7 +923,8 @@ const FfmpegVideo = struct {
                                 if (fc_hw.lock_frame) |lf| lf(fc, vkf);
                                 const cw: u32 = if (fc.width > 0) @intCast(fc.width) else vw;
                                 const ch: u32 = if (fc.height > 0) @intCast(fc.height) else vh;
-                                const push = vk_video.makePushParams(vw, vh, cw, ch, self.is_full_range, self.matrix_coeffs);
+                                const push = vk_video.makePushParams(vw, vh, cw, ch, self.is_full_range, self.matrix_coeffs, self.fp, self.fp_seed);
+                                self.fp_seed += 1;
                                 const conv = pool.convertAvVkFrame(vkf, &push, busy_mask);
                                 if (fc_hw.unlock_frame) |uf| uf(fc, vkf);
                                 if (conv) |info| {
@@ -909,9 +1032,315 @@ const FfmpegVideo = struct {
         return .{ .fd = shm.fd, .width = w, .height = h, .stride = stride, .size = size };
     }
 };
+/// Web wallpaper decoder: a WPE WebKit view on a headless screen, rendered on
+/// its own GLib-main-loop thread; frames are published as generic DMA-BUF
+/// descriptors (dup'd plane fds) and presented through the existing dmabuf
+/// path. Only compiled in with `zig build -Dweb=true` (needs wpe-webkit-2.0);
+/// otherwise open() fails with error.WebUnsupported.
+pub const WebDecoder = struct {
+    gpa: std.mem.Allocator,
+    thread: ?std.Thread = null,
+    loop: ?*anyopaque = null,
+    view: ?*anyopaque = null,
+    screen: ?*anyopaque = null,
+    quit: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mutex: std.atomic.Mutex = .unlocked,
+    latest: ?vaapi.VaDrmPrimeDescriptor = null,
+    seq: u64 = 0,
+    taken_seq: u64 = 0,
+    started: bool = false,
+    failed: bool = false,
+    frame_interval_ns: u64 = 8_333_333,
+    uri: []u8 = &.{},
+    width: u32 = 1920,
+    height: u32 = 1080,
+
+    pub fn open(gpa: std.mem.Allocator, path: []const u8, width: u32, height: u32) !*WebDecoder {
+        if (!web_enabled) return error.WebUnsupported;
+        const self = try gpa.create(WebDecoder);
+        self.* = .{
+            .gpa = gpa,
+            .width = if (width > 0) width else 1920,
+            .height = if (height > 0) height else 1080,
+        };
+        const trimmed = std.mem.trimEnd(u8, path, "/");
+        self.uri = std.fmt.allocPrint(gpa, "file://{s}/index.html", .{trimmed}) catch |e| {
+            gpa.destroy(self);
+            return e;
+        };
+        self.thread = std.Thread.spawn(.{}, WebImpl.threadMain, .{self}) catch |e| {
+            gpa.free(self.uri);
+            gpa.destroy(self);
+            return e;
+        };
+        const deadline = core.loop.monoNs() + 5 * std.time.ns_per_s;
+        while (core.loop.monoNs() < deadline) {
+            self.lock();
+            const done = self.started or self.failed;
+            self.unlock();
+            if (done) break;
+            nap(10 * std.time.ns_per_ms);
+        }
+        self.lock();
+        const ok = self.started and !self.failed;
+        self.unlock();
+        if (!ok) {
+            self.deinit();
+            return error.WebStartFailed;
+        }
+        return self;
+    }
+
+    pub fn deinit(self: *WebDecoder) void {
+        self.quit.store(true, .release);
+        self.lock();
+        const lp = self.loop;
+        self.unlock();
+        if (lp) |l| WebImpl.quitLoop(l);
+        if (self.thread) |t| {
+            t.join();
+            self.thread = null;
+        }
+        if (self.latest) |*d| d.closeFds();
+        self.gpa.free(self.uri);
+        self.gpa.destroy(self);
+    }
+
+    pub fn nextFrame(self: *WebDecoder) !DecodedFrame {
+        self.lock();
+        defer self.unlock();
+        if (self.failed) return error.EndOfStream;
+        var waits: u32 = 0;
+        while ((self.latest == null or self.seq == self.taken_seq) and waits < 3 and !self.quit.load(.acquire)) {
+            self.unlock();
+            nap(8 * std.time.ns_per_ms);
+            self.lock();
+            waits += 1;
+        }
+        const cur = self.latest orelse return error.WouldBlock;
+        if (self.seq == self.taken_seq) return error.WouldBlock;
+        self.taken_seq = self.seq;
+        var desc = cur;
+        for (0..@min(desc.num_objects, 4)) |i| {
+            const src_fd = desc.objects[i].fd;
+            if (src_fd < 0) return error.WouldBlock;
+            const rc = linux.fcntl(src_fd, linux.F.DUPFD_CLOEXEC, 3);
+            if (linux.errno(rc) != .SUCCESS) {
+                return error.WouldBlock;
+            }
+            desc.objects[i].fd = @intCast(rc);
+        }
+        const ff = ensureFfmpeg() orelse {
+            desc.closeFds();
+            return error.WouldBlock;
+        };
+        const av = ff.frame_alloc() orelse {
+            desc.closeFds();
+            return error.OutOfMemory;
+        };
+        return .{ .dmabuf = .{ .desc = desc, .av_frame = av, .visible_w = desc.width, .visible_h = desc.height, .pts_ns = core.loop.monoNs() } };
+    }
+
+    fn nap(nsec: u64) void {
+        const ts: linux.timespec = .{ .sec = @intCast(nsec / std.time.ns_per_s), .nsec = @intCast(nsec % std.time.ns_per_s) };
+        _ = linux.nanosleep(&ts, null);
+    }
+
+    fn lock(self: *WebDecoder) void {
+        while (!self.mutex.tryLock()) std.Thread.yield() catch {};
+    }
+
+    fn unlock(self: *WebDecoder) void {
+        self.mutex.unlock();
+    }
+
+    fn markState(self: *WebDecoder, started: bool, failed: bool) void {
+        self.lock();
+        self.started = started;
+        self.failed = failed;
+        self.unlock();
+    }
+
+    fn publish(self: *WebDecoder, desc: vaapi.VaDrmPrimeDescriptor) void {
+        self.lock();
+        if (self.latest) |*old| old.closeFds();
+        self.latest = desc;
+        self.seq += 1;
+        self.unlock();
+    }
+};
+
+const WebImpl = if (web_enabled) struct {
+    const wpe = @import("wpekit");
+    const wc = wpe.c;
+    const instance_key = "liuguang-web-decoder";
+
+    pub fn quitLoop(loop: *anyopaque) void {
+        wc.g_main_loop_quit(@ptrCast(@alignCast(loop)));
+    }
+
+    fn failStart(self: *WebDecoder) void {
+        self.markState(false, true);
+        self.lock();
+        const lp = self.loop;
+        self.unlock();
+        if (lp) |l| quitLoop(l);
+    }
+
+    fn renderBuffer(
+        view: ?*wc.WPEView,
+        buffer: ?*wc.WPEBuffer,
+        _: [*c]const wc.WPERectangle,
+        _: c_uint,
+        failure: [*c][*c]wc.GError,
+    ) callconv(.c) wc.gboolean {
+        const raw = if (view) |v| wc.g_object_get_data(@ptrCast(v), instance_key) else null;
+        const self: *WebDecoder = if (raw) |p| @ptrCast(@alignCast(p)) else {
+            wc.g_set_error_literal(failure, wc.wpe_view_error_quark(), wc.WPE_VIEW_ERROR_RENDER_FAILED, "liuguang web decoder not attached");
+            return 0;
+        };
+        const target = buffer orelse return 0;
+        defer wc.wpe_view_buffer_released(view, target);
+        if (wc.g_type_check_instance_is_a(@ptrCast(target), wc.wpe_buffer_dma_buf_get_type()) == 0) return 1;
+        const dmabuf: *wc.WPEBufferDMABuf = @ptrCast(@alignCast(target));
+        var desc: vaapi.VaDrmPrimeDescriptor = .{
+            .fourcc = wc.wpe_buffer_dma_buf_get_format(dmabuf),
+            .width = @intCast(@max(0, wc.wpe_buffer_get_width(target))),
+            .height = @intCast(@max(0, wc.wpe_buffer_get_height(target))),
+            .num_layers = 1,
+        };
+        desc.layers[0].drm_format = desc.fourcc;
+        const nplanes = @min(@as(usize, wc.wpe_buffer_dma_buf_get_n_planes(dmabuf)), 4);
+        if (desc.width == 0 or desc.height == 0 or nplanes == 0) return 1;
+        desc.num_objects = @intCast(nplanes);
+        desc.layers[0].num_planes = @intCast(nplanes);
+        for (0..nplanes) |i| {
+            const at: wc.guint = @intCast(i);
+            const src_fd = wc.wpe_buffer_dma_buf_get_fd(dmabuf, at);
+            const rc = linux.fcntl(src_fd, linux.F.DUPFD_CLOEXEC, 3);
+            if (linux.errno(rc) != .SUCCESS) {
+                desc.closeFds();
+                return 1;
+            }
+            desc.objects[i] = .{
+                .fd = @intCast(rc),
+                .size = 0,
+                .drm_format_modifier = wc.wpe_buffer_dma_buf_get_modifier(dmabuf),
+            };
+            desc.layers[0].object_index[i] = @intCast(i);
+            desc.layers[0].offset[i] = wc.wpe_buffer_dma_buf_get_offset(dmabuf, at);
+            desc.layers[0].pitch[i] = wc.wpe_buffer_dma_buf_get_stride(dmabuf, at);
+        }
+        self.publish(desc);
+        wc.wpe_view_buffer_rendered(view, target);
+        return 1;
+    }
+
+    pub fn threadMain(self: *WebDecoder) void {
+        const loop = wc.g_main_loop_new(null, 0) orelse {
+            self.markState(false, true);
+            return;
+        };
+        self.lock();
+        self.loop = loop;
+        self.unlock();
+        const screen = wpe.headlessScreen(
+            .{ .timer = "LiuguangWebTimer", .screen = "LiuguangWebScreen" },
+            @intCast(self.width),
+            @intCast(self.height),
+            1.0,
+            120_000,
+            renderBuffer,
+        ) orelse {
+            failStart(self);
+            return;
+        };
+        self.lock();
+        self.screen = screen;
+        self.unlock();
+        const display = wc.wpe_display_headless_new() orelse {
+            failStart(self);
+            return;
+        };
+        var gerr: ?*wc.GError = null;
+        _ = wc.wpe_display_connect(display, &gerr);
+        if (gerr) |e| {
+            wc.g_error_free(e);
+            failStart(self);
+            return;
+        }
+        const ctx = wc.webkit_web_context_get_default();
+        const made = wc.g_object_new(wc.webkit_web_view_get_type(), "display", display, "web-context", ctx, @as(?*anyopaque, null)) orelse {
+            failStart(self);
+            return;
+        };
+        const view: *wc.WebKitWebView = @ptrCast(@alignCast(made));
+        self.lock();
+        self.view = view;
+        self.unlock();
+        if (wc.webkit_web_view_get_wpe_view(view)) |wv0| {
+            wc.g_object_set_data(@ptrCast(wv0), instance_key, self);
+        }
+        const settings = wc.webkit_web_view_get_settings(view);
+        // Full web capability: media, WebGL, WebRTC, storage, file access.
+        wc.webkit_settings_set_enable_javascript(settings, 1);
+        wc.webkit_settings_set_enable_webgl(settings, 1);
+        wc.webkit_settings_set_enable_2d_canvas_acceleration(settings, 1);
+        wc.webkit_settings_set_enable_media(settings, 1);
+        wc.webkit_settings_set_enable_mediasource(settings, 1);
+        wc.webkit_settings_set_enable_webaudio(settings, 1);
+        wc.webkit_settings_set_enable_webrtc(settings, 1);
+        wc.webkit_settings_set_enable_media_stream(settings, 1);
+        wc.webkit_settings_set_enable_encrypted_media(settings, 1);
+        wc.webkit_settings_set_enable_fullscreen(settings, 1);
+        wc.webkit_settings_set_enable_html5_local_storage(settings, 1);
+        wc.webkit_settings_set_enable_html5_database(settings, 1);
+        wc.webkit_settings_set_allow_file_access_from_file_urls(settings, 1);
+        wc.webkit_settings_set_allow_universal_access_from_file_urls(settings, 1);
+        wpe.allowScreenRate(view);
+        if (wc.webkit_web_view_get_wpe_view(view)) |wv| {
+            if (wc.wpe_view_get_toplevel(wv)) |top| {
+                _ = wc.wpe_toplevel_resize(top, @intCast(self.width), @intCast(self.height));
+                wc.wpe_toplevel_scale_changed(top, 1.0);
+            }
+        }
+        const uri_z = self.gpa.allocSentinel(u8, self.uri.len, 0) catch {
+            failStart(self);
+            return;
+        };
+        @memcpy(uri_z[0..self.uri.len], self.uri);
+        defer self.gpa.free(uri_z[0 .. self.uri.len + 1]);
+        if (wc.webkit_web_view_get_wpe_view(view)) |wv2| {
+            if (wc.wpe_view_get_toplevel(wv2)) |top2| {
+                var st: c_uint = @intCast(wc.wpe_toplevel_get_state(top2));
+                st |= @as(c_uint, @intCast(wc.WPE_TOPLEVEL_STATE_ACTIVE));
+                wc.wpe_toplevel_state_changed(top2, st);
+            }
+        }
+        wc.webkit_web_view_load_uri(view, uri_z);
+        self.markState(true, false);
+        wc.g_main_loop_run(loop);
+        wc.g_object_unref(view);
+        wc.g_object_unref(display);
+        wc.g_object_unref(screen);
+        wc.g_main_loop_unref(loop);
+        self.lock();
+        self.loop = null;
+        self.view = null;
+        self.screen = null;
+        self.unlock();
+    }
+} else struct {
+    pub fn quitLoop(_: *anyopaque) void {}
+    pub fn threadMain(self: *WebDecoder) void {
+        self.markState(false, true);
+    }
+};
+
 pub const VideoDecoder = union(enum) {
     vk_h264: *vk_video.VkH264Decoder,
     ffmpeg: FfmpegVideo,
+    web: *WebDecoder,
     pub fn open(
         gpa: std.mem.Allocator,
         path: []const u8,
@@ -926,6 +1355,9 @@ pub const VideoDecoder = union(enum) {
         pref_dec: []const u8,
         hints: vk_video.DmabufHints,
     ) !VideoDecoder {
+        if (pg.isWebPackage(path)) {
+            return .{ .web = try WebDecoder.open(gpa, path, 1920, 1080) };
+        }
         const force_cuda = std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec");
         const target_vendor = vk_video.resolveTargetVendorId(if (va.explicit_node) va.nodeSlice() else "", hints.main_dev, va.vendor_id);
         const vaapi_first = shouldPreferVaapiFirst(pref_dec, target_vendor, va.explicit_node);
@@ -943,24 +1375,28 @@ pub const VideoDecoder = union(enum) {
         return switch (self.*) {
             .vk_h264 => |v| v.readbackLastFrame(),
             .ffmpeg => |*f| if (f.vk_pool) |*p| p.readbackLastFrame() else null,
+            .web => null,
         };
     }
     pub fn deinit(self: *VideoDecoder) void {
         switch (self.*) {
             .vk_h264 => |v| v.deinit(),
             .ffmpeg => |*f| f.deinit(),
+            .web => |w| w.deinit(),
         }
     }
     pub fn frameIntervalNs(self: *const VideoDecoder) u64 {
         return switch (self.*) {
             .vk_h264 => |v| v.frame_interval_ns,
             .ffmpeg => |*f| f.frame_interval_ns,
+            .web => |w| w.frame_interval_ns,
         };
     }
     pub fn setLoopOnEof(self: *VideoDecoder, v: bool) void {
         switch (self.*) {
             .vk_h264 => |vkd| vkd.loop_on_eof = v,
             .ffmpeg => |*f| f.loop_on_eof = v,
+            .web => {},
         }
     }
     pub fn decoderLabel(self: *const VideoDecoder) []const u8 {
@@ -977,12 +1413,14 @@ pub const VideoDecoder = union(enum) {
                     "vaapi:zero-copy(dmabuf-nv12)",
                 .sw => "ffmpeg:sw(shm)",
             },
+            .web => "web:wpe(dmabuf)",
         };
     }
     pub fn dmabufFallbacks(self: *const VideoDecoder) u64 {
         return switch (self.*) {
             .vk_h264 => 0,
             .ffmpeg => |*f| f.dmabuf_fallbacks,
+            .web => 0,
         };
     }
     pub fn notifyDmabufRejected(self: *VideoDecoder) void {
@@ -995,8 +1433,27 @@ pub const VideoDecoder = union(enum) {
                     f.allow_dmabuf = false;
                 }
             },
+            .web => {},
         }
     }
+    pub fn setPaperFilter(self: *VideoDecoder, fp: cfg.PaperParams) void {
+        switch (self.*) {
+            .vk_h264 => |d| d.fp = fp,
+            .ffmpeg => |*f| f.fp = fp,
+            .web => {},
+        }
+    }
+
+    /// True when an active paper filter cannot be applied on this decode path
+    /// (only the Vulkan paths run the shader; everything else is bypassed).
+    pub fn paperBypassed(self: *const VideoDecoder) bool {
+        return switch (self.*) {
+            .vk_h264 => false,
+            .ffmpeg => |*f| f.hw_mode != .vulkan,
+            .web => true,
+        };
+    }
+
     pub fn nextFrame(self: *VideoDecoder, busy_mask: u8) !DecodedFrame {
         return switch (self.*) {
             .vk_h264 => |v| blk: {
@@ -1004,12 +1461,14 @@ pub const VideoDecoder = union(enum) {
                 break :blk .{ .vk_slot = .{ .info = v.exportInfo(f.slot), .pts_ns = f.pts_ns } };
             },
             .ffmpeg => |*f| f.nextFrame(busy_mask),
+            .web => |w| w.nextFrame(),
         };
     }
     pub fn capturePauseSnapshot(self: *VideoDecoder) ?ShmImage {
         const pool_opt: ?*vk_video.VkExportPool = switch (self.*) {
             .vk_h264 => |v| if (v.has_pool) &v.pool else null,
             .ffmpeg => |*f| if (f.vk_pool != null) &f.vk_pool.? else null,
+            .web => null,
         };
         if (pool_opt) |p| {
             const src = p.readbackLastFrame() orelse return null;

@@ -359,6 +359,35 @@ pub const Library = struct {
             const mode_type = st.mode & linux.S.IFMT;
             if (mode_type == linux.S.IFLNK) continue;
             if (mode_type == linux.S.IFDIR) {
+                if (pg.isWebPackage(full_path) and !std.mem.eql(u8, source_kind, "image")) {
+                    var wbuf: [4096]u8 = undefined;
+                    const wcanon = pg.canonicalizeBuf(&wbuf, full_path) catch full_path;
+                    if (pg.isWithinRoot(wcanon, root_canon) and !seen.contains(wcanon)) {
+                        var hidden_pkg = false;
+                        for (hidden_media) |hm| {
+                            if (std.mem.eql(u8, hm, wcanon)) {
+                                hidden_pkg = true;
+                                break;
+                            }
+                        }
+                        if (!hidden_pkg) {
+                            const stored = try pg.fmtInto(arena, "{s}", .{wcanon});
+                            try seen.put(stored, {});
+                            try self.items.append(gpa, .{
+                                .id = stored,
+                                .source_id = source_id,
+                                .name = std.fs.path.basename(stored),
+                                .path = stored,
+                                .kind = .web,
+                                .size_bytes = st.size,
+                                .modified_unix = st.mtime.sec,
+                                .probe = .{},
+                                .compat = "playable",
+                            });
+                        }
+                    }
+                    continue;
+                }
                 if (recursive) try self.scanDirCore(gpa, arena, source_id, root_canon, full_path, source_kind, recursive, max_file_bytes, allowed_extensions, hidden_media, va_caps, seen, prev, depth + 1, deadline_ns);
                 continue;
             }
@@ -425,7 +454,7 @@ pub const Library = struct {
 };
 pub fn classifyCompat(kind: pg.MediaKind, p: media.ProbeInfo, va_caps: vaapi.VaCaps) []const u8 {
     _ = va_caps;
-    if (kind == .image) return "playable";
+    if (kind == .image or kind == .web) return "playable";
     if (p.width == 0 or p.height == 0) return "unsupported";
     if (p.is_hdr) return "needs_conversion";
     const pf = p.pixFmtSlice();

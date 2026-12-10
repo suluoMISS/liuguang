@@ -741,9 +741,15 @@ pub const WaylandHost = struct {
     ) bool {
         var desc = desc_in;
         defer desc.closeFds();
-        const dmabuf = self.dmabuf orelse return false;
-        const sub_s = out.sub_surface orelse return false;
-        if (self.dmabuf_releases_pending >= 6) return false;
+        const dmabuf = self.dmabuf orelse {
+            return false;
+        };
+        const sub_s = out.sub_surface orelse {
+            return false;
+        };
+        if (self.dmabuf_releases_pending >= 6) {
+            return false;
+        }
         if (!self.supportsDmabufDesc(&desc)) {
             if (!self.dmabuf_warned_reject) {
                 self.dmabuf_warned_reject = true;
@@ -787,7 +793,9 @@ pub const WaylandHost = struct {
             @intCast(desc.height),
             drm_fmt,
             0,
-        ) orelse return false;
+        ) orelse {
+            return false;
+        };
         const rel = self.gpa.create(BufferRelease) catch {
             c.wl_buffer_destroy(buf);
             return false;

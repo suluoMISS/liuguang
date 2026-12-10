@@ -123,6 +123,11 @@ pub const ID_SET_MAXIMIZED: u32 = 142;
 pub const ID_PAL_INPUT: u32 = 144;
 pub const ID_SET_LIQUID_GLASS: u32 = 145;
 pub const ID_LIB_TRAY: u32 = 146;
+pub const ID_DET_PAPER_NONE: u32 = 147;
+pub const ID_DET_PAPER_XUAN: u32 = 148;
+pub const ID_DET_PAPER_COTTON: u32 = 149;
+pub const ID_DET_PAPER_GRAIN: u32 = 150;
+pub const ID_DET_PAPER_INTENSITY: u32 = 151;
 pub const ID_PL_ROW_BASE: u32 = 500;
 pub const ID_SET_SRC_REFRESH_BASE: u32 = 1300;
 pub const ID_SET_SRC_DELETE_BASE: u32 = 1400;
@@ -669,7 +674,7 @@ fn buildDetailsPane(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, dx: f
     const active_prep_this = st.prepare_active and (st.prepare_path_len == 0 or std.mem.eql(u8, st.preparePath(), item.path));
     const show_compat_card = needs_conv or is_unsupported or active_prep_this;
     const extra_compat_h: f32 = if (show_compat_card) 92.0 else 0.0;
-    const det_total_h: f32 = (if (st.details_expanded) @as(f32, 1180.0) else @as(f32, 910.0)) + extra_compat_h;
+    const det_total_h: f32 = (if (st.details_expanded) @as(f32, 1330.0) else @as(f32, 1060.0)) + extra_compat_h;
     const sc = st.scrollPtr(.details);
     const spec = sc.prepareBuild(dvp, det_total_h, now_ns);
     ui.pushScroll(.details, dvp, 0, spec);
@@ -700,7 +705,7 @@ fn buildDetailsPane(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, dx: f
     }
     const kind_w: f32 = 52;
     ui.rectBorder(.{ .x = pill_x, .y = pill_y, .w = kind_w, .h = 20 }, 10, theme.rgba(0x1f2433, 0.85), theme.rgba(0xffffff, 0.12), 1.0);
-    ui.label(.{ .x = pill_x, .y = pill_y, .w = kind_w, .h = 20 }, if (item.isVideo()) st.t("视频", "Video") else st.t("图片", "Image"), 10.0, .medium, .center, theme.Palette.textPrimary());
+    ui.label(.{ .x = pill_x, .y = pill_y, .w = kind_w, .h = 20 }, if (item.isWeb()) st.t("网页", "Web") else if (item.isVideo()) st.t("视频", "Video") else st.t("图片", "Image"), 10.0, .medium, .center, theme.Palette.textPrimary());
     pill_x += kind_w + 6;
     if (is_unsupported) {
         const cw_p: f32 = 74;
@@ -785,6 +790,36 @@ fn buildDetailsPane(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, dx: f
         ui.registerHit(pr.id, "segmented", pr.txt, cr);
     }
     y += 42;
+    ui.label(.{ .x = px, .y = y, .w = 120, .h = 20 }, st.t("纸质滤镜", "Paper Filter"), 12.0, .regular, .start, theme.Palette.textMuted());
+    y += 26;
+    ui.rectBorder(.{ .x = px, .y = y, .w = pw, .h = 32 }, 9, theme.rgba(0x131723, 0.92), theme.rgba(0x2b2e39, 1.0), 1.0);
+    const paper_opts = [_]struct { id: u32, txt: []const u8, val: core.config.PaperFilter }{
+        .{ .id = ID_DET_PAPER_NONE, .txt = st.t("无", "None"), .val = .none },
+        .{ .id = ID_DET_PAPER_XUAN, .txt = st.t("宣纸", "Xuan"), .val = .xuan },
+        .{ .id = ID_DET_PAPER_COTTON, .txt = st.t("棉纸", "Cotton"), .val = .cotton },
+        .{ .id = ID_DET_PAPER_GRAIN, .txt = st.t("细颗粒", "Fine Grain"), .val = .grain },
+    };
+    const paper_cw: f32 = (pw - 15.0) / 4.0;
+    for (paper_opts, 0..) |po, idx| {
+        const cr: zui.Rect = .{ .x = px + 3.0 + @as(f32, @floatFromInt(idx)) * (paper_cw + 3.0), .y = y + 3, .w = paper_cw, .h = 26 };
+        const act = st.paper_filter == po.val;
+        if (act) ui.rectFill(cr, 7, st.pal.accentBg(0.32));
+        ui.label(cr, po.txt, 11.5, .medium, .center, if (act) st.pal.accent(1.0) else theme.Palette.textMuted());
+        ui.registerHit(po.id, "segmented", po.txt, cr);
+    }
+    y += 40;
+    st.paper_slider_x = px + 12;
+    st.paper_slider_w = pw - 16;
+    if (st.paper_filter != .none) {
+        ui.label(.{ .x = px, .y = y, .w = 120, .h = 20 }, st.t("滤镜强度", "Filter Intensity"), 12.0, .regular, .start, theme.Palette.textMuted());
+        var pbuf: [16]u8 = undefined;
+        const ptxt = std.fmt.bufPrint(&pbuf, "{d:.0}%", .{st.filter_intensity * 100.0}) catch "100%";
+        ui.label(.{ .x = px + pw - 60, .y = y, .w = 60, .h = 20 }, ptxt, 12.0, .medium, .end, theme.Palette.textPrimary());
+        y += 22;
+        const paper_t: f32 = @floatCast(std.math.clamp(st.filter_intensity, 0.0, 1.0));
+        ui.slider(ID_DET_PAPER_INTENSITY, .{ .x = px + 12, .y = y, .w = pw - 16, .h = 20 }, paper_t, st.t("滤镜强度滑杆", "Filter intensity slider"));
+        y += 28;
+    }
     const cx2 = px + 70;
     const cw2 = pw - 70;
     drawDropdownRow(ui, st, st.t("适配", "Fit"), core.locale.fitLabel(st.lang, st.fit), ID_DET_FIT, px, cx2, y, cw2);

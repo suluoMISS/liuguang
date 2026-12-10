@@ -8,6 +8,7 @@ const linux = std.os.linux;
 const c = @import("c");
 const mp4 = @import("mp4.zig");
 const h264 = @import("h264.zig");
+const cfg = @import("core").config;
 const nv12_spv_raw = @embedFile("nv12_bgra.spv");
 const nv12_spv_words: [nv12_spv_raw.len / 4]u32 = blk: {
     @setEvalBranchQuota(100_000);
@@ -298,8 +299,38 @@ pub const PushParams = extern struct {
     g_u: f32,
     g_v: f32,
     b_u: f32,
+    tint_r: f32 = 1.0,
+    tint_g: f32 = 1.0,
+    tint_b: f32 = 1.0,
+    intensity: f32 = 0.0,
+    contrast: f32 = 1.0,
+    desat: f32 = 0.0,
+    diffusion: f32 = 0.0,
+    vignette: f32 = 0.0,
+    fiber_amp: f32 = 0.0,
+    mottle_amp: f32 = 0.0,
+    grain_amp: f32 = 0.0,
+    lift: f32 = 0.0,
+    seed: u32 = 0,
+    fiber_aniso: f32 = 1.0,
 };
-pub fn makePushParams(vis_w: u32, vis_h: u32, coded_w: u32, coded_h: u32, full: bool, mc: u16) PushParams {
+pub fn applyPaperFilter(p: *PushParams, fp: cfg.PaperParams, seed: u32) void {
+    p.tint_r = fp.tint_r;
+    p.tint_g = fp.tint_g;
+    p.tint_b = fp.tint_b;
+    p.intensity = fp.intensity;
+    p.contrast = fp.contrast;
+    p.desat = fp.desat;
+    p.diffusion = fp.diffusion;
+    p.vignette = fp.vignette;
+    p.fiber_amp = fp.fiber_amp;
+    p.mottle_amp = fp.mottle_amp;
+    p.grain_amp = fp.grain_amp;
+    p.lift = fp.lift;
+    p.seed = seed;
+    p.fiber_aniso = fp.fiber_aniso;
+}
+pub fn makePushParams(vis_w: u32, vis_h: u32, coded_w: u32, coded_h: u32, full: bool, mc: u16, fp: cfg.PaperParams, seed: u32) PushParams {
     const is_sd = vis_w < 1280 and vis_h < 720;
     const eff_mc: u16 = if (mc == 2) (if (is_sd) 6 else 1) else mc;
     const coeffs: [4]f32 = if (eff_mc == 5 or eff_mc == 6) .{ 1.4020, 0.344136, 0.714136, 1.7720 } else if (eff_mc == 9 or eff_mc == 10) .{ 1.4746, 0.164553, 0.571353, 1.8814 } else .{ 1.5748, 0.187324, 0.468124, 1.8556 };
@@ -315,6 +346,20 @@ pub fn makePushParams(vis_w: u32, vis_h: u32, coded_w: u32, coded_h: u32, full: 
         .g_u = coeffs[1],
         .g_v = coeffs[2],
         .b_u = coeffs[3],
+        .tint_r = fp.tint_r,
+        .tint_g = fp.tint_g,
+        .tint_b = fp.tint_b,
+        .intensity = fp.intensity,
+        .contrast = fp.contrast,
+        .desat = fp.desat,
+        .diffusion = fp.diffusion,
+        .vignette = fp.vignette,
+        .fiber_amp = fp.fiber_amp,
+        .mottle_amp = fp.mottle_amp,
+        .grain_amp = fp.grain_amp,
+        .lift = fp.lift,
+        .seed = seed,
+        .fiber_aniso = fp.fiber_aniso,
     };
 }
 pub const ExportSlotInfo = struct {
@@ -1378,6 +1423,8 @@ pub const VkH264Decoder = struct {
     frame_interval_ns: u64 = 16_666_666,
     loop_on_eof: bool = true,
     push: PushParams = undefined,
+    fp: cfg.PaperParams = .{},
+    fp_seed: u32 = 0,
 
     pub fn open(gpa: std.mem.Allocator, path: []const u8, vk: *VkVideoContext, fps_limit: u32) !*VkH264Decoder {
         return openWithHints(gpa, path, vk, fps_limit, .{});
@@ -1422,7 +1469,7 @@ pub const VkH264Decoder = struct {
             .coded_w = sps.coded_w,
             .coded_h = sps.coded_h,
             .frame_interval_ns = @max(@as(u64, @intFromFloat(@as(f64, std.time.ns_per_s) / fps)), 4 * std.time.ns_per_ms),
-            .push = makePushParams(vw, vh, sps.coded_w, sps.coded_h, full, mc),
+            .push = makePushParams(vw, vh, sps.coded_w, sps.coded_h, full, mc, .{}, 0),
         };
         errdefer self.destroyResources();
         try self.initSession(hints);
@@ -1828,6 +1875,8 @@ pub const VkH264Decoder = struct {
         while (guard < 8) : (guard += 1) {
             while (self.reorderCount() < self.dst_layers) if (!try self.decodeNextPacket()) break;
             if (self.popMinReorder()) |item| {
+                applyPaperFilter(&self.push, self.fp, self.fp_seed);
+                self.fp_seed += 1;
                 const info = if (self.use_coincide) blk: {
                     try self.transitionDecSlotToGeneral(item.dst_layer);
                     break :blk try self.pool.convertNv12Views(

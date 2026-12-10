@@ -61,6 +61,9 @@ pub const MediaItem = struct {
     pub fn isVideo(self: *const MediaItem) bool {
         return std.mem.eql(u8, self.kind, "video");
     }
+    pub fn isWeb(self: *const MediaItem) bool {
+        return std.mem.eql(u8, self.kind, "web");
+    }
 };
 pub const ChannelInfo = struct {
     output: []const u8,
@@ -248,6 +251,8 @@ pub const AppState = struct {
     offset_y: f64 = 0.0,
     rotation: cfg.Rotation = .r0,
     brightness: f64 = 1.0,
+    paper_filter: cfg.PaperFilter = .none,
+    filter_intensity: f64 = 1.0,
     details_expanded: bool = false,
     // Virtual scroll states (GPU-driven glide + overscan windowing per scrollable region)
     scrolls: [virtual.SLOT_COUNT]virtual.ScrollState = @splat(.{}),
@@ -264,6 +269,8 @@ pub const AppState = struct {
     zoom_slider_w: f32 = 108,
     bri_slider_x: f32 = 1135,
     bri_slider_w: f32 = 287,
+    paper_slider_x: f32 = 1135,
+    paper_slider_w: f32 = 287,
     hover_card_idx: ?usize = null,
     hover_since_ns: u64 = 0,
     hover_last_step_ns: u64 = 0,
@@ -355,6 +362,8 @@ pub const AppState = struct {
             st.offset_y = o.offset_y;
             st.rotation = o.rotation;
             st.brightness = o.brightness;
+            st.paper_filter = o.paper_filter;
+            st.filter_intensity = o.filter_intensity;
         }
         st.probeDrmNodes();
         st.syncTextBuffersFromConfig();
@@ -621,8 +630,8 @@ pub const AppState = struct {
         const flt = self.prefs.filter;
         for (self.media.items, 0..) |*m, idx| {
             const long_edge = @max(m.width, m.height);
-            if (std.mem.eql(u8, flt, "image") and m.isVideo()) continue;
-            if (std.mem.eql(u8, flt, "video") and !m.isVideo()) continue;
+            if (std.mem.eql(u8, flt, "image") and (m.isVideo() or m.isWeb())) continue;
+            if (std.mem.eql(u8, flt, "video") and !m.isVideo() and !m.isWeb()) continue;
             if (std.mem.eql(u8, flt, "fav") and !self.isFavorite(m.id)) continue;
             if (std.mem.eql(u8, flt, "1080p") and long_edge < 1920) continue;
             if (std.mem.eql(u8, flt, "1440p") and long_edge < 2560) continue;
@@ -911,8 +920,8 @@ pub fn collectPaletteEntries(self: *const AppState, query: []const u8, out: *[8]
             count = insertPaletteTop(out, count, .{
                 .action = .{ .apply_media = idx },
                 .title = m.name,
-                .subtitle = if (m.isVideo()) self.t("应用视频壁纸", "Apply video wallpaper") else self.t("应用静态壁纸", "Apply image wallpaper"),
-                .badge = if (m.isVideo()) self.t("视频", "Video") else self.t("图片", "Image"),
+                .subtitle = if (m.isWeb()) self.t("应用网页壁纸", "Apply web wallpaper") else if (m.isVideo()) self.t("应用视频壁纸", "Apply video wallpaper") else self.t("应用静态壁纸", "Apply image wallpaper"),
+                .badge = if (m.isWeb()) self.t("网页", "Web") else if (m.isVideo()) self.t("视频", "Video") else self.t("图片", "Image"),
                 .score = sc,
             });
         }

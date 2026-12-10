@@ -790,11 +790,16 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 const val = std.math.clamp(@round((0.10 + t * 1.40) * 20.0) / 20.0, core.config.MIN_BRIGHTNESS, core.config.MAX_BRIGHTNESS);
                 pushTransformDebounced(st, worker, .{ .brightness = val }, now_ns);
                 win.dirty = true;
+            } else if (st.dragging_id == pages.ID_DET_PAPER_INTENSITY) {
+                const t = std.math.clamp((m.x - st.paper_slider_x) / @max(1.0, st.paper_slider_w), 0.0, 1.0);
+                pushTransformDebounced(st, worker, .{ .filter_intensity = @round(t * 100.0) / 100.0 }, now_ns);
+                win.dirty = true;
             }
         },
         .release => {
             if (st.dragging_id == pages.ID_LIB_ZOOM) st.prefs.saveAtomic(st.gpa, st.prefs_path) catch {};
             if (st.dragging_id == pages.ID_DET_BRI_SLIDER and st.transform_pending) flushPendingTransform(st, worker, now_ns);
+            if (st.dragging_id == pages.ID_DET_PAPER_INTENSITY and st.transform_pending) flushPendingTransform(st, worker, now_ns);
             if (st.scrollbar_drag_slot != .none or st.dragging_id != 0) win.dirty = true;
             st.dragging_id = 0;
             st.scrollbar_drag_slot = .none;
@@ -1182,7 +1187,16 @@ fn handleEvent(st: *state_mod.AppState, win: *window_mod.Window, worker: *ipc_wo
                 pages.ID_DET_OX_INC => pushTransform(st, worker, .{ .offset_x = st.offset_x + 8.0 }),
                 pages.ID_DET_OY_DEC => pushTransform(st, worker, .{ .offset_y = st.offset_y - 8.0 }),
                 pages.ID_DET_OY_INC => pushTransform(st, worker, .{ .offset_y = st.offset_y + 8.0 }),
-                pages.ID_DET_RESET => pushTransform(st, worker, .{ .fit = .cover, .zoom = 1.0, .offset_x = 0, .offset_y = 0, .rotation = .r0, .brightness = 1.0 }),
+                pages.ID_DET_PAPER_NONE => pushTransform(st, worker, .{ .paper_filter = .none }),
+                pages.ID_DET_PAPER_XUAN => pushTransform(st, worker, .{ .paper_filter = .xuan }),
+                pages.ID_DET_PAPER_COTTON => pushTransform(st, worker, .{ .paper_filter = .cotton }),
+                pages.ID_DET_PAPER_GRAIN => pushTransform(st, worker, .{ .paper_filter = .grain }),
+                pages.ID_DET_PAPER_INTENSITY => {
+                    st.dragging_id = pages.ID_DET_PAPER_INTENSITY;
+                    const t = std.math.clamp((p.x - st.paper_slider_x) / @max(1.0, st.paper_slider_w), 0.0, 1.0);
+                    pushTransformDebounced(st, worker, .{ .filter_intensity = @round(t * 100.0) / 100.0 }, now_ns);
+                },
+                pages.ID_DET_RESET => pushTransform(st, worker, .{ .fit = .cover, .zoom = 1.0, .offset_x = 0, .offset_y = 0, .rotation = .r0, .brightness = 1.0, .paper_filter = .none, .filter_intensity = 1.0 }),
                 pages.ID_DET_EXPANDER => st.details_expanded = !st.details_expanded,
                 pages.ID_DET_PREPARE => {
                     if (st.selectedItem()) |it| {
@@ -1520,6 +1534,8 @@ fn applyDropdownChoice(
                 st.offset_y = oc.offset_y;
                 st.rotation = oc.rotation;
                 st.brightness = oc.brightness;
+                st.paper_filter = oc.paper_filter;
+                st.filter_intensity = oc.filter_intensity;
             };
         },
         pages.ID_DET_FIT => {
@@ -1803,6 +1819,8 @@ const TransformPatch = struct {
     offset_y: ?f64 = null,
     rotation: ?core.config.Rotation = null,
     brightness: ?f64 = null,
+    paper_filter: ?core.config.PaperFilter = null,
+    filter_intensity: ?f64 = null,
 };
 fn applyTransformPatch(st: *state_mod.AppState, patch: TransformPatch) void {
     if (patch.fit) |v| st.fit = v;
@@ -1811,6 +1829,8 @@ fn applyTransformPatch(st: *state_mod.AppState, patch: TransformPatch) void {
     if (patch.offset_y) |v| st.offset_y = v;
     if (patch.rotation) |v| st.rotation = v;
     if (patch.brightness) |v| st.brightness = std.math.clamp(v, core.config.MIN_BRIGHTNESS, core.config.MAX_BRIGHTNESS);
+    if (patch.paper_filter) |v| st.paper_filter = v;
+    if (patch.filter_intensity) |v| st.filter_intensity = std.math.clamp(v, 0.0, 1.0);
 }
 fn flushPendingTransform(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker, now_ns: u64) void {
     st.transform_pending = false;
@@ -1825,8 +1845,8 @@ fn flushPendingTransform(st: *state_mod.AppState, worker: *ipc_worker.IpcWorker,
             w.writeByte(',') catch break :blk false;
         }
         w.print(
-            "\"fit\":\"{s}\",\"zoom\":{d:.2},\"offset_x\":{d:.1},\"offset_y\":{d:.1},\"rotation\":{d},\"brightness\":{d:.2}}}",
-            .{ st.fit.wire(), st.zoom, st.offset_x, st.offset_y, @backingInt(st.rotation), st.brightness },
+            "\"fit\":\"{s}\",\"zoom\":{d:.2},\"offset_x\":{d:.1},\"offset_y\":{d:.1},\"rotation\":{d},\"brightness\":{d:.2},\"paper_filter\":\"{s}\",\"filter_intensity\":{d:.2}}}",
+            .{ st.fit.wire(), st.zoom, st.offset_x, st.offset_y, @backingInt(st.rotation), st.brightness, st.paper_filter.wire(), st.filter_intensity },
         ) catch break :blk false;
         break :blk true;
     };
@@ -1859,8 +1879,8 @@ fn enqueueApplyWallpaperWithTransform(st: *const state_mod.AppState, worker: *ip
             core.config.writeJsonStr(w, o) catch break :blk false;
         }
         w.print(
-            ",\"fit\":\"{s}\",\"zoom\":{d:.2},\"offset_x\":{d:.1},\"offset_y\":{d:.1},\"rotation\":{d},\"brightness\":{d:.2}}}",
-            .{ st.fit.wire(), st.zoom, st.offset_x, st.offset_y, @backingInt(st.rotation), st.brightness },
+            ",\"fit\":\"{s}\",\"zoom\":{d:.2},\"offset_x\":{d:.1},\"offset_y\":{d:.1},\"rotation\":{d},\"brightness\":{d:.2},\"paper_filter\":\"{s}\",\"filter_intensity\":{d:.2}}}",
+            .{ st.fit.wire(), st.zoom, st.offset_x, st.offset_y, @backingInt(st.rotation), st.brightness, st.paper_filter.wire(), st.filter_intensity },
         ) catch break :blk false;
         break :blk true;
     };

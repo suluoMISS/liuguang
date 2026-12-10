@@ -851,7 +851,7 @@ const Daemon = struct {
                 const ch = &self.channels.items[ci];
                 var ok = false;
                 if (ch.mediaPath()) |mp| {
-                    if (media.decodeImageToShm(self.gpa, mp, 2560, 1600)) |img| {
+                    if (media.decodeImageToShm(self.gpa, mp, 2560, 1600, cfg.paperParamsFor(ch.transform.paper_filter, ch.transform.filter_intensity))) |img| {
                         ok = self.presentPauseImage(ch, img);
                     } else |_| {}
                 }
@@ -906,8 +906,13 @@ const Daemon = struct {
                 continue;
             };
             const dec = &ch.decoder.?;
+            dec.setPaperFilter(cfg.paperParamsFor(ch.transform.paper_filter, ch.transform.filter_intensity));
             const busy: u8 = if (ch.wl_out) |wo| wo.busyMask() else 0;
             const frame = dec.nextFrame(busy) catch |err| {
+                if (err == error.WouldBlock) {
+                    ch.next_frame_ns = now + 8 * std.time.ns_per_ms;
+                    continue;
+                }
                 if (err == error.EndOfStream) {
                     self.advanceChannel(ch);
                     continue;
@@ -1209,7 +1214,7 @@ const Daemon = struct {
         self.syncVaRuntimeFromConfig();
         vaapi.trimMemory();
         for (self.channels.items) |*ch| {
-            if (ch.kind != .video or ch.isPaused()) continue;
+            if ((ch.kind != .video and ch.kind != .web) or ch.isPaused()) continue;
             var pbuf: [4096]u8 = undefined;
             const mp = ch.mediaPath() orelse continue;
             const n = pg.copyToBuf(&pbuf, mp);
@@ -1220,6 +1225,7 @@ const Daemon = struct {
         var canon_buf: [4096]u8 = undefined;
         const canon = try self.checkPathBuf(&canon_buf, raw_path);
         const kind = pg.classifyPath(canon) orelse return error.UnsupportedMedia;
+        if (kind == .web and (!self.config.web_enabled or !media.webSupported())) return error.UnsupportedMedia;
         var tcbuf: [4096]u8 = undefined;
         var cached: ?[]const u8 = null;
         if (kind == .video) {
@@ -1258,7 +1264,7 @@ const Daemon = struct {
         const same_media = if (ch.mediaPath()) |old| std.mem.eql(u8, old, canon) else false;
         if (kind == .image) {
             if (!self.headless) {
-                var img = try media.decodeImageToShm(self.gpa, canon, 3840, 2160);
+                var img = try media.decodeImageToShm(self.gpa, canon, 3840, 2160, cfg.paperParamsFor(ch.transform.paper_filter, ch.transform.filter_intensity));
                 var presented = false;
                 if (self.drm) |dh| {
                     defer img.deinit();
@@ -1280,7 +1286,7 @@ const Daemon = struct {
                     if (presented) ch.recordPresentOk() else img.deinit();
                 }
             } else {
-                var img = try media.decodeImageToShm(self.gpa, canon, 1920, 1080);
+                var img = try media.decodeImageToShm(self.gpa, canon, 1920, 1080, .{});
                 img.deinit();
                 ch.recordPresentOk();
             }
@@ -1423,11 +1429,12 @@ const Daemon = struct {
                 w.writeAll(", \"media\": ") catch return;
                 cfg.writeJsonStr(w, m) catch return;
             }
+            const filter_bypassed = ch.transform.paper_filter != .none and ch.transform.filter_intensity > 0 and (if (ch.decoder) |*d| d.paperBypassed() else false);
             w.print(
-                ", \"fit\": \"{s}\", \"zoom\": {d:.2}, \"offset_x\": {d:.1}, \"offset_y\": {d:.1}, \"pinned\": {}, \"rotation\": {d}, \"brightness\": {d:.2}}}",
+                ", \"fit\": \"{s}\", \"zoom\": {d:.2}, \"offset_x\": {d:.1}, \"offset_y\": {d:.1}, \"pinned\": {}, \"rotation\": {d}, \"brightness\": {d:.2}, \"paper_filter\": \"{s}\", \"filter_intensity\": {d:.2}, \"filter_bypassed\": {}}}",
                 .{
-                    ch.transform.fit.wire(),            ch.transform.zoom,       ch.transform.offset_x, ch.transform.offset_y, ch.pinned,
-                    @backingInt(ch.transform.rotation), ch.transform.brightness,
+                    ch.transform.fit.wire(),            ch.transform.zoom,       ch.transform.offset_x,            ch.transform.offset_y,         ch.pinned,
+                    @backingInt(ch.transform.rotation), ch.transform.brightness, ch.transform.paper_filter.wire(), ch.transform.filter_intensity, filter_bypassed,
                 },
             ) catch return;
         }
@@ -1500,6 +1507,10 @@ const Daemon = struct {
             if (ju.getOptFloat(co, "offset_y")) |v| ch.transform.offset_y = v;
             if (parseOptRotation(co, "rotation")) |r| ch.transform.rotation = r;
             if (ju.getOptFloat(co, "brightness")) |b| ch.transform.brightness = std.math.clamp(b, cfg.MIN_BRIGHTNESS, cfg.MAX_BRIGHTNESS);
+            if (ju.getOptStr(co, "paper_filter")) |pf| if (cfg.PaperFilter.parse(pf)) |v| {
+                ch.transform.paper_filter = v;
+            };
+            if (ju.getOptFloat(co, "filter_intensity")) |v| ch.transform.filter_intensity = std.math.clamp(v, 0.0, 1.0);
             if (ch.wl_out) |wo| wo.transform = ch.transform;
             if (ch.drm_out) |dout| dout.transform = ch.transform;
             const pinned = ju.getOptBool(co, "pinned") orelse false;
@@ -2121,6 +2132,13 @@ const Daemon = struct {
                     if (!(b >= cfg.MIN_BRIGHTNESS and b <= cfg.MAX_BRIGHTNESS)) return proto.writeErrorResp(w, id, "INVALID_PARAMS", "brightness out of range");
                     ch.transform.brightness = b;
                 }
+                if (ju.getOptStr(params, "paper_filter")) |pf| {
+                    ch.transform.paper_filter = cfg.PaperFilter.parse(pf) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid paper_filter");
+                }
+                if (ju.getOptFloat(params, "filter_intensity")) |v| {
+                    if (!(v >= 0.0 and v <= 1.0)) return proto.writeErrorResp(w, id, "INVALID_PARAMS", "filter_intensity out of range");
+                    ch.transform.filter_intensity = v;
+                }
                 if (ju.getOptStr(params, "layer")) |ls| {
                     const nl = cfg.matchOneOf(ls, &.{ "bottom", "background" }) orelse return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid layer");
                     self.config.display_layer = nl;
@@ -2183,6 +2201,8 @@ const Daemon = struct {
                 if (ju.getOptFloat(params, "zoom")) |z| if (!(z > 0.0 and z <= cfg.MAX_ZOOM)) return proto.writeErrorResp(w, id, "INVALID_PARAMS", "zoom out of range");
                 if (params.get("rotation") != null and parseOptRotation(params, "rotation") == null) return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid rotation");
                 if (ju.getOptFloat(params, "brightness")) |b| if (!(b >= cfg.MIN_BRIGHTNESS and b <= cfg.MAX_BRIGHTNESS)) return proto.writeErrorResp(w, id, "INVALID_PARAMS", "brightness out of range");
+                if (ju.getOptStr(params, "paper_filter")) |pf| if (cfg.PaperFilter.parse(pf) == null) return proto.writeErrorResp(w, id, "INVALID_PARAMS", "invalid paper_filter");
+                if (ju.getOptFloat(params, "filter_intensity")) |v| if (!(v >= 0.0 and v <= 1.0)) return proto.writeErrorResp(w, id, "INVALID_PARAMS", "filter_intensity out of range");
                 const out_name = ju.getOptStr(params, "output");
                 const applyOne = struct {
                     fn f(d: *Daemon, ch: *Channel, ps: std.json.ObjectMap) void {
@@ -2194,6 +2214,11 @@ const Daemon = struct {
                         if (ju.getOptFloat(ps, "offset_y")) |v| ch.transform.offset_y = v;
                         if (parseOptRotation(ps, "rotation")) |r| ch.transform.rotation = r;
                         if (ju.getOptFloat(ps, "brightness")) |b| ch.transform.brightness = b;
+                        const paper_changed = ps.get("paper_filter") != null or ps.get("filter_intensity") != null;
+                        if (ju.getOptStr(ps, "paper_filter")) |pf| if (cfg.PaperFilter.parse(pf)) |v| {
+                            ch.transform.paper_filter = v;
+                        };
+                        if (ju.getOptFloat(ps, "filter_intensity")) |v| ch.transform.filter_intensity = std.math.clamp(v, 0.0, 1.0);
                         if (ch.wl_out) |wo| {
                             wo.transform = ch.transform;
                             if (d.wl) |host| host.applyGeometry(wo);
@@ -2204,6 +2229,9 @@ const Daemon = struct {
                                 d.setChannelMedia(ch, p, null) catch {};
                             };
                         }
+                        if (paper_changed and ch.kind == .image and ch.drm_out == null) {
+                            if (ch.mediaPath()) |p| d.setChannelMedia(ch, p, null) catch {};
+                        }
                         if (d.config.upsertOutput(d.gpa, ch.outputName())) |oc| {
                             oc.fit = ch.transform.fit;
                             oc.zoom = ch.transform.zoom;
@@ -2211,6 +2239,8 @@ const Daemon = struct {
                             oc.offset_y = ch.transform.offset_y;
                             oc.rotation = ch.transform.rotation;
                             oc.brightness = ch.transform.brightness;
+                            oc.paper_filter = ch.transform.paper_filter;
+                            oc.filter_intensity = ch.transform.filter_intensity;
                         } else |_| {}
                     }
                 }.f;
@@ -3462,7 +3492,7 @@ fn runShow(
         defer dh.deinit();
         const out = dh.findOutput(out_name) orelse return 1;
         out.transform = tr;
-        var img = media.decodeImageToShm(gpa, media_path, 3840, 2160) catch return 1;
+        var img = media.decodeImageToShm(gpa, media_path, 3840, 2160, cfg.paperParamsFor(tr.paper_filter, tr.filter_intensity)) catch return 1;
         defer img.deinit();
         Daemon.presentShmToDrm(dh, out, img) catch return 1;
         var lp = loop.Loop.init() catch return 1;
@@ -3509,7 +3539,7 @@ fn runShow(
         _ = linux.close(frame_tfd);
     };
     if (kind == .image) {
-        var img = media.decodeImageToShm(gpa, media_path, 3840, 2160) catch return 1;
+        var img = media.decodeImageToShm(gpa, media_path, 3840, 2160, cfg.paperParamsFor(tr.paper_filter, tr.filter_intensity)) catch return 1;
         defer img.deinit();
         for (targets[0..n_targets]) |o| {
             const cp = dupShmImage(img) orelse continue;
@@ -3525,6 +3555,7 @@ fn runShow(
         const allow_vk = !media.isVulkanEnvDisabled(env.get("LIUGUANG_VIDEO_VULKAN")) and !std.ascii.eqlIgnoreCase(pref, "software");
         var dec = media.VideoDecoder.open(gpa, media_path, &vk, &va, fps_lim, true, rgb_p, Daemon.compositorNeedsRgb(env), allow_vk, true, pref, wl.dmabufHints()) catch return 1;
         dec.setLoopOnEof(true);
+        dec.setPaperFilter(cfg.paperParamsFor(tr.paper_filter, tr.filter_intensity));
         vdec = dec;
         if (frame_tfd >= 0) {
             lp.add(frame_tfd, linux.EPOLL.IN, 3) catch {};

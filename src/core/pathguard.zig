@@ -27,21 +27,36 @@ pub fn copyToBuf(dst: []u8, src: []const u8) usize {
 pub const MediaKind = enum {
     image,
     video,
+    web,
 
     pub fn wire(self: MediaKind) []const u8 {
         return switch (self) {
             .image => "image",
             .video => "video",
+            .web => "web",
         };
     }
 };
+
+/// A web wallpaper package is a self-contained directory with an index.html
+/// entry point (assets live next to it; the package defines itself).
+pub fn isWebPackage(path: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return false;
+    var buf: [4096]u8 = undefined;
+    const z = fmtZ(&buf, "{s}/index.html", .{trimmed}) catch return false;
+    return linux.errno(linux.access(z.ptr, 0)) == .SUCCESS;
+}
 
 pub const image_exts = [_][]const u8{ "png", "jpg", "jpeg", "webp", "bmp", "gif" };
 pub const video_exts = [_][]const u8{ "mp4", "mkv", "webm", "mov", "m4v", "avi" };
 
 pub fn classifyPath(path: []const u8) ?MediaKind {
     const ext = std.fs.path.extension(path);
-    if (ext.len <= 1) return null;
+    if (ext.len <= 1) {
+        if (isWebPackage(path)) return .web;
+        return null;
+    }
     const bare = ext[1..];
     for (image_exts) |e| {
         if (std.ascii.eqlIgnoreCase(bare, e)) return .image;
@@ -49,6 +64,7 @@ pub fn classifyPath(path: []const u8) ?MediaKind {
     for (video_exts) |e| {
         if (std.ascii.eqlIgnoreCase(bare, e)) return .video;
     }
+    if (isWebPackage(path)) return .web;
     return null;
 }
 

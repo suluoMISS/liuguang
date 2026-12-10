@@ -1,0 +1,110 @@
+#version 450
+// NV12 -> BGRA compute conversion with optional paper-grain filter.
+// Reconstructed from the original nv12_bgra.spv (glslang, SPIR-V 1.0);
+// the conversion math is unchanged. Members 11+ of the push-constant block
+// carry core.PaperParams for the xuan/cotton/grain paper filters;
+// intensity == 0 reproduces the original conversion exactly.
+// Rebuild: glslangValidator -V nv12_bgra.comp -o nv12_bgra.spv
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(push_constant) uniform Push {
+    uint vis_w;
+    uint vis_h;
+    float inv_cw;
+    float inv_ch;
+    float y_bias;
+    float y_scale;
+    float uv_scale;
+    float r_v;
+    float g_u;
+    float g_v;
+    float b_u;
+    float tint_r;
+    float tint_g;
+    float tint_b;
+    float intensity;
+    float contrast;
+    float desat;
+    float diffusion;
+    float vignette;
+    float fiber_amp;
+    float mottle_amp;
+    float grain_amp;
+    float lift;
+    uint seed;
+    float fiber_aniso;
+} pc;
+layout(set = 0, binding = 0) uniform sampler2D y_plane;
+layout(set = 0, binding = 1) uniform sampler2D uv_plane;
+layout(set = 0, binding = 2, rgba8) writeonly uniform image2D out_img;
+
+vec3 convert(vec2 uv) {
+    float y = (textureLod(y_plane, uv, 0.0).x - pc.y_bias) * pc.y_scale;
+    vec2 c = (textureLod(uv_plane, uv, 0.0).xy - vec2(0.5)) * pc.uv_scale;
+    return vec3(y + pc.r_v * c.y, y - pc.g_u * c.x - pc.g_v * c.y, y + pc.b_u * c.x);
+}
+
+float hash12(vec2 p) {
+    uvec2 q = uvec2(ivec2(p));
+    uint h = q.x * 374761393u + q.y * 668265263u;
+    h = (h ^ (h >> 13u)) * 1274126177u;
+    return float((h ^ (h >> 16u)) & 1023u) / 1023.0;
+}
+
+float vnoise(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = p - i;
+    vec2 u = f * f * (3.0 - 2.0 * f);
+    float a = hash12(i);
+    float b = hash12(i + vec2(1.0, 0.0));
+    float c = hash12(i + vec2(0.0, 1.0));
+    float d = hash12(i + vec2(1.0, 1.0));
+    return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+}
+
+float luma(vec3 c) {
+    return dot(c, vec3(0.299, 0.587, 0.114));
+}
+
+void main() {
+    uvec2 id = gl_GlobalInvocationID.xy;
+    if (id.x >= pc.vis_w || id.y >= pc.vis_h) return;
+    vec2 uv = (vec2(id) + vec2(0.5)) * vec2(pc.inv_cw, pc.inv_ch);
+    vec3 col = convert(uv);
+    if (pc.intensity > 0.003) {
+        vec3 orig = col;
+        if (pc.diffusion > 0.003) {
+            vec2 dx = vec2(pc.inv_cw, 0.0);
+            vec2 dy = vec2(0.0, pc.inv_ch);
+            vec3 bl = convert(uv + dx) + convert(uv - dx) + convert(uv + dy) + convert(uv - dy);
+            col = mix(col, col * 0.4 + bl * 0.15, pc.diffusion);
+        }
+        col = clamp((col - 0.5) * pc.contrast + 0.5, 0.0, 1.0);
+        if (pc.lift > 0.003) {
+            col = mix(col, vec3(0.95, 0.91, 0.80), pc.lift * (1.0 - luma(col)));
+        }
+        col = mix(col, vec3(luma(col)), pc.desat);
+        col *= vec3(pc.tint_r, pc.tint_g, pc.tint_b);
+        if (pc.fiber_amp > 0.003) {
+            float f = vnoise(vec2(float(id.x) * 0.10, float(id.y) * pc.fiber_aniso * 0.10));
+            col *= 1.0 + (f - 0.5) * 2.0 * pc.fiber_amp;
+        }
+        if (pc.mottle_amp > 0.003) {
+            vec2 mp = vec2(id) * 0.004;
+            float m = vnoise(mp) * 0.6 + vnoise(mp * 2.3) * 0.4;
+            col *= 1.0 + (m - 0.5) * 2.0 * pc.mottle_amp;
+        }
+        if (pc.grain_amp > 0.003) {
+            vec2 gp = vec2(id) + vec2(float(pc.seed & 511u) * 37.0, float((pc.seed >> 9u) & 511u) * 91.0);
+            float g = hash12(floor(gp)) - 0.5;
+            col += g * pc.grain_amp * (0.35 + 0.65 * (1.0 - luma(col)));
+        }
+        if (pc.vignette > 0.003) {
+            vec2 ndc = (vec2(id) + vec2(0.5)) / vec2(float(pc.vis_w), float(pc.vis_h));
+            float d = length((ndc - vec2(0.5)) * 2.0);
+            col *= 1.0 - pc.vignette * smoothstep(0.55, 1.25, d) * 0.55;
+        }
+        col = mix(orig, col, pc.intensity);
+    }
+    vec3 clamped = clamp(col, 0.0, 1.0);
+    imageStore(out_img, ivec2(id), vec4(clamped, 1.0));
+}

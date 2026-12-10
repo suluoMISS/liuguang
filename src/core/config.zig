@@ -68,7 +68,102 @@ pub const OutputTransform = struct {
     offset_y: f64 = 0.0,
     rotation: Rotation = .r0,
     brightness: f64 = 1.0,
+    paper_filter: PaperFilter = .none,
+    filter_intensity: f64 = 1.0,
 };
+
+pub const PaperFilter = enum {
+    none,
+    xuan,
+    cotton,
+    grain,
+    pub fn wire(self: PaperFilter) []const u8 {
+        return switch (self) {
+            .none => "none",
+            .xuan => "xuan",
+            .cotton => "cotton",
+            .grain => "grain",
+        };
+    }
+    pub fn parse(s: []const u8) ?PaperFilter {
+        if (eql(s, "none")) return .none;
+        if (eql(s, "xuan")) return .xuan;
+        if (eql(s, "cotton")) return .cotton;
+        if (eql(s, "grain")) return .grain;
+        return null;
+    }
+};
+
+/// Paper-grain filter coefficients, produced by `paperParamsFor` and consumed
+/// by the VK compute shader (push constants) and the CPU image filter.
+/// `intensity == 0` is the identity: every path must short-circuit on it.
+pub const PaperParams = struct {
+    tint_r: f32 = 1.0,
+    tint_g: f32 = 1.0,
+    tint_b: f32 = 1.0,
+    intensity: f32 = 0.0,
+    contrast: f32 = 1.0,
+    desat: f32 = 0.0,
+    diffusion: f32 = 0.0,
+    vignette: f32 = 0.0,
+    fiber_amp: f32 = 0.0,
+    mottle_amp: f32 = 0.0,
+    grain_amp: f32 = 0.0,
+    lift: f32 = 0.0,
+    fiber_aniso: f32 = 1.0,
+};
+
+pub fn paperParamsFor(f: PaperFilter, intensity: f64) PaperParams {
+    const inten: f32 = @floatCast(std.math.clamp(intensity, 0.0, 1.0));
+    return switch (f) {
+        .none => .{},
+        .xuan => .{
+            .tint_r = 1.05,
+            .tint_g = 1.00,
+            .tint_b = 0.90,
+            .intensity = inten,
+            .contrast = 0.92,
+            .desat = 0.08,
+            .diffusion = 0.35,
+            .vignette = 0.22,
+            .fiber_amp = 0.10,
+            .mottle_amp = 0.06,
+            .grain_amp = 0.0,
+            .lift = 0.18,
+            .fiber_aniso = 6.0,
+        },
+        .cotton => .{
+            .tint_r = 1.03,
+            .tint_g = 1.00,
+            .tint_b = 0.95,
+            .intensity = inten,
+            .contrast = 0.96,
+            .desat = 0.04,
+            .diffusion = 0.18,
+            .vignette = 0.12,
+            .fiber_amp = 0.045,
+            .mottle_amp = 0.07,
+            .grain_amp = 0.0,
+            .lift = 0.10,
+            .fiber_aniso = 1.0,
+        },
+        .grain => .{
+            .tint_r = 1.0,
+            .tint_g = 1.0,
+            .tint_b = 1.0,
+            .intensity = inten,
+            .contrast = 1.04,
+            .desat = 0.10,
+            .diffusion = 0.05,
+            .vignette = 0.0,
+            .fiber_amp = 0.0,
+            .mottle_amp = 0.0,
+            .grain_amp = 0.14,
+            .lift = 0.0,
+            .fiber_aniso = 1.0,
+        },
+    };
+}
 
 pub fn takeOpt(argv: []const []const u8, idx: *usize, flag: []const u8) ??[]const u8 {
     const a = argv[idx.*];
@@ -91,6 +186,8 @@ pub const OutputConfig = struct {
     offset_y: f64 = 0.0,
     rotation: Rotation = .r0,
     brightness: f64 = 1.0,
+    paper_filter: PaperFilter = .none,
+    filter_intensity: f64 = 1.0,
     fallback_image: ?[]const u8 = null,
     media_directory: ?[]const u8 = null,
     interval_seconds: ?u64 = null,
@@ -103,6 +200,8 @@ pub const OutputConfig = struct {
             .offset_y = self.offset_y,
             .rotation = self.rotation,
             .brightness = self.brightness,
+            .paper_filter = self.paper_filter,
+            .filter_intensity = self.filter_intensity,
         };
     }
     pub fn deinit(_: *OutputConfig, _: std.mem.Allocator) void {}
@@ -139,6 +238,7 @@ pub const Config = struct {
     video_fps_limit: u32 = 0,
     mute: bool = true,
     refresh_matched_pacing: bool = false,
+    web_enabled: bool = true,
     software_decode_fallback: bool = true,
     video_vaapi: []const u8 = "auto",
     video_dmabuf_rgb: []const u8 = "auto",
@@ -311,6 +411,9 @@ pub const Config = struct {
             if (!std.math.isFinite(o.brightness) or o.brightness < MIN_BRIGHTNESS or o.brightness > MAX_BRIGHTNESS) {
                 return error.InvalidConfig;
             }
+            if (!std.math.isFinite(o.filter_intensity) or o.filter_intensity < 0.0 or o.filter_intensity > 1.0) {
+                return error.InvalidConfig;
+            }
             if (o.interval_seconds) |iv| if (iv == 0 or iv > 31_536_000) return error.InvalidConfig;
             if (o.order) |ord| if (!isOneOf(ord, &.{ "sequential", "shuffle", "random" })) return error.InvalidConfig;
             if (o.fallback_image) |fb| if (fb.len > 0 and !isValidAbsPath(fb)) return error.InvalidConfig;
@@ -447,7 +550,7 @@ pub const Config = struct {
                         o.fit = FitMode.parse(unquoteTrim(val)) orelse return error.InvalidConfig;
                     } else if (eql(key, "zoom")) o.zoom = try parseFloatStrict(val) else if (eql(key, "offset_x")) o.offset_x = try parseFloatStrict(val) else if (eql(key, "offset_y")) o.offset_y = try parseFloatStrict(val) else if (eql(key, "rotation")) {
                         o.rotation = Rotation.parse(unquoteTrim(val)) orelse return error.InvalidConfig;
-                    } else if (eql(key, "brightness")) o.brightness = try parseFloatStrict(val) else if (eql(key, "fallback_image")) o.fallback_image = try unescapeToml(arena, val) else if (eql(key, "media_directory")) o.media_directory = try unescapeToml(arena, val) else if (eql(key, "interval_seconds")) o.interval_seconds = try parseIntStrict(u64, val) else if (eql(key, "order")) o.order = try unescapeToml(arena, val) else return error.InvalidConfig;
+                    } else if (eql(key, "brightness")) o.brightness = try parseFloatStrict(val) else if (eql(key, "paper_filter")) o.paper_filter = PaperFilter.parse(unquoteTrim(val)) orelse return error.InvalidConfig else if (eql(key, "filter_intensity")) o.filter_intensity = try parseFloatStrict(val) else if (eql(key, "fallback_image")) o.fallback_image = try unescapeToml(arena, val) else if (eql(key, "media_directory")) o.media_directory = try unescapeToml(arena, val) else if (eql(key, "interval_seconds")) o.interval_seconds = try parseIntStrict(u64, val) else if (eql(key, "order")) o.order = try unescapeToml(arena, val) else return error.InvalidConfig;
                 },
                 .playlist => {
                     const p = &cfg.playlists.items[cfg.playlists.items.len - 1];
@@ -513,6 +616,7 @@ pub const Config = struct {
         .{ .sec = .media, .key = "video_fps_limit", .fname = "video_fps_limit" },
         .{ .sec = .media, .key = "mute", .fname = "mute" },
         .{ .sec = .media, .key = "refresh_matched_pacing", .fname = "refresh_matched_pacing" },
+        .{ .sec = .media, .key = "web_enabled", .fname = "web_enabled" },
         .{ .sec = .media, .key = "software_decode_fallback", .fname = "software_decode_fallback" },
         .{ .sec = .media, .key = "video_vaapi", .fname = "video_vaapi" },
         .{ .sec = .media, .key = "video_dmabuf_rgb", .fname = "video_dmabuf_rgb" },
@@ -705,6 +809,8 @@ pub const Config = struct {
             try w.print("zoom = {d:.2}\noffset_x = {d:.1}\noffset_y = {d:.1}\n", .{ o.zoom, o.offset_x, o.offset_y });
             try writeTomlKvStr(w, "rotation", o.rotation.wire());
             try w.print("brightness = {d:.2}\n", .{o.brightness});
+            if (o.paper_filter != .none) try writeTomlKvStr(w, "paper_filter", o.paper_filter.wire());
+            if (o.filter_intensity != 1.0) try w.print("filter_intensity = {d:.2}\n", .{o.filter_intensity});
             if (o.fallback_image) |f| try writeTomlKvStr(w, "fallback_image", f);
             if (o.media_directory) |d| try writeTomlKvStr(w, "media_directory", d);
             if (o.interval_seconds) |iv| try w.print("interval_seconds = {d}\n", .{iv});
@@ -746,10 +852,11 @@ pub const Config = struct {
         try w.print("vsync = {}\n\n[media]\n", .{self.vsync});
         try writeTomlKvStr(w, "hardware_decode", self.hardware_decode);
         try writeTomlKvStr(w, "preferred_decoder", self.preferred_decoder);
-        try w.print("video_fps_limit = {d}\nmute = {}\nrefresh_matched_pacing = {}\nsoftware_decode_fallback = {}\n", .{
+        try w.print("video_fps_limit = {d}\nmute = {}\nrefresh_matched_pacing = {}\nweb_enabled = {}\nsoftware_decode_fallback = {}\n", .{
             self.video_fps_limit,
             self.mute,
             self.refresh_matched_pacing,
+            self.web_enabled,
             self.software_decode_fallback,
         });
         try writeTomlKvStr(w, "video_vaapi", self.video_vaapi);
@@ -1315,4 +1422,44 @@ test "config defaults, brightness 1.5, strict section isolation, and path valida
     try c_legacy.validate();
 
     try std.testing.expectError(error.InvalidConfig, Config.parseToml(gpa, "[library]\nsources = [\"bad\"]\n"));
+}
+
+test "paper filter keys parse, validate, and save only when non-default" {
+    const gpa = std.testing.allocator;
+    var cfg = try Config.parseToml(gpa, "[outputs.eDP-1]\npaper_filter = \"cotton\"\nfilter_intensity = 0.5\n");
+    defer cfg.deinit(gpa);
+    try cfg.validate();
+    const out = cfg.findOutput("eDP-1").?;
+    try std.testing.expectEqual(PaperFilter.cotton, out.paper_filter);
+    try std.testing.expectApproxEqAbs(@as(f64, 0.5), out.filter_intensity, 1e-6);
+    const tr = out.toTransform();
+    try std.testing.expectEqual(PaperFilter.cotton, tr.paper_filter);
+
+    try std.testing.expectError(error.InvalidConfig, Config.parseToml(gpa, "[outputs.eDP-1]\npaper_filter = \"sepia\"\n"));
+
+    var bad = try Config.parseToml(gpa, "[outputs.eDP-1]\npaper_filter = \"grain\"\nfilter_intensity = 1.5\n");
+    defer bad.deinit(gpa);
+    try std.testing.expectError(error.InvalidConfig, bad.validate());
+
+    const params = paperParamsFor(.xuan, 1.0);
+    try std.testing.expect(params.intensity > 0.99);
+    try std.testing.expect(params.fiber_amp > params.diffusion * 0.2);
+    try std.testing.expectEqual(@as(f32, 0.0), paperParamsFor(.none, 1.0).intensity);
+
+    var pbuf: [128]u8 = undefined;
+    const tmp_path = try pg.fmtZ(&pbuf, "/tmp/lg-paper-cfg-test-{d}.toml", .{std.os.linux.getpid()});
+    defer _ = std.os.linux.unlink(tmp_path.ptr);
+    try cfg.saveAtomic(gpa, tmp_path);
+    const saved = try pg.readFileAlloc(gpa, tmp_path, 65536);
+    defer gpa.free(saved);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "paper_filter = \"cotton\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, saved, "filter_intensity = 0.50") != null);
+
+    var plain = try Config.initDefault(gpa);
+    defer plain.deinit(gpa);
+    try plain.saveAtomic(gpa, tmp_path);
+    const saved_plain = try pg.readFileAlloc(gpa, tmp_path, 65536);
+    defer gpa.free(saved_plain);
+    try std.testing.expect(std.mem.indexOf(u8, saved_plain, "paper_filter") == null);
+    try std.testing.expect(std.mem.indexOf(u8, saved_plain, "filter_intensity") == null);
 }
