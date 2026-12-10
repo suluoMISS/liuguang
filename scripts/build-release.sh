@@ -24,8 +24,10 @@ run_zig() {
 gui_flag=true
 [ "$BUILD_GUI" = "0" ] && gui_flag=false
 
-echo "==> zig build -Doptimize=ReleaseFast -Dgui=$gui_flag"
-run_zig build -Doptimize=ReleaseFast -Dgui="$gui_flag"
+web_args=()
+[ "${LIUGUANG_WEB:-0}" = "1" ] && web_args+=(-Dweb=true)
+echo "==> zig build -Doptimize=ReleaseFast -Dgui=$gui_flag ${web_args[*]:-}"
+run_zig build -Doptimize=ReleaseFast -Dgui="$gui_flag" "${web_args[@]}"
 
 status=0
 
