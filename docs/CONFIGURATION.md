@@ -156,6 +156,7 @@ sidecar 位置，留空则找 `liuguang` 同目录的兄弟文件：
 
 ```toml
 threert_binary = "/usr/bin/threert-wallpaper"   # 默认同目录兄弟文件
+- `web_interactive`（默认 `false`）：为 true 时网页壁纸接管光标区域点击（可点网页控件），代价是同层桌面控件点不到；false 时点击直达桌面。
 threert_runtime = "/usr/share/liuguang/runtime.js"  # 默认 binary 同目录 runtime.js
 ```
 
