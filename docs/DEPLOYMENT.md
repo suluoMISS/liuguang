@@ -1,4 +1,4 @@
-# 部署与安装指南（v0.4.1）
+# 部署与安装指南（v0.4.2）
 
 自 **v0.4.0** 起，**流光（Liuguang）** 使用纯 **Zig 0.17.1** 与 **ZUI + Vulkan 1.3** 构建，不再依赖 Rust、Cargo、GStreamer 或 GTK4/libadwaita。
 
@@ -36,7 +36,7 @@
 
 ```bash
 # 使用发布包安装：
-sudo pacman -U liuguang-0.4.1-1-x86_64.pkg.tar.zst liuguang-gui-0.4.1-1-x86_64.pkg.tar.zst
+sudo pacman -U liuguang-0.4.2-1-x86_64.pkg.tar.zst liuguang-gui-0.4.2-1-x86_64.pkg.tar.zst
 
 # 或从仓库本地打包（详见 packaging/arch/README.md）：
 makepkg -p packaging/arch/PKGBUILD -si

@@ -64,6 +64,9 @@ pub const MediaItem = struct {
     pub fn isWeb(self: *const MediaItem) bool {
         return std.mem.eql(u8, self.kind, "web");
     }
+    pub fn isThree(self: *const MediaItem) bool {
+        return std.mem.eql(u8, self.kind, "three");
+    }
 };
 pub const ChannelInfo = struct {
     output: []const u8,
@@ -636,8 +639,8 @@ pub const AppState = struct {
         const flt = self.prefs.filter;
         for (self.media.items, 0..) |*m, idx| {
             const long_edge = @max(m.width, m.height);
-            if (std.mem.eql(u8, flt, "image") and (m.isVideo() or m.isWeb())) continue;
-            if (std.mem.eql(u8, flt, "video") and !m.isVideo() and !m.isWeb()) continue;
+            if (std.mem.eql(u8, flt, "image") and (m.isVideo() or m.isWeb() or m.isThree())) continue;
+            if (std.mem.eql(u8, flt, "video") and !m.isVideo() and !m.isWeb() and !m.isThree()) continue;
             if (std.mem.eql(u8, flt, "fav") and !self.isFavorite(m.id)) continue;
             if (std.mem.eql(u8, flt, "1080p") and long_edge < 1920) continue;
             if (std.mem.eql(u8, flt, "1440p") and long_edge < 2560) continue;
@@ -926,8 +929,8 @@ pub fn collectPaletteEntries(self: *const AppState, query: []const u8, out: *[8]
             count = insertPaletteTop(out, count, .{
                 .action = .{ .apply_media = idx },
                 .title = m.name,
-                .subtitle = if (m.isWeb()) self.t("应用网页壁纸", "Apply web wallpaper") else if (m.isVideo()) self.t("应用视频壁纸", "Apply video wallpaper") else self.t("应用静态壁纸", "Apply image wallpaper"),
-                .badge = if (m.isWeb()) self.t("网页", "Web") else if (m.isVideo()) self.t("视频", "Video") else self.t("图片", "Image"),
+                .subtitle = if (m.isThree()) self.t("应用 3D 壁纸", "Apply 3D wallpaper") else if (m.isWeb()) self.t("应用网页壁纸", "Apply web wallpaper") else if (m.isVideo()) self.t("应用视频壁纸", "Apply video wallpaper") else self.t("应用静态壁纸", "Apply image wallpaper"),
+                .badge = if (m.isThree()) self.t("3D", "3D") else if (m.isWeb()) self.t("网页", "Web") else if (m.isVideo()) self.t("视频", "Video") else self.t("图片", "Image"),
                 .score = sc,
             });
         }

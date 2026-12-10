@@ -1,6 +1,6 @@
 // Copyright (c) 2026 Liuguang contributors
 // SPDX-License-Identifier: MIT
-pub const version = "0.4.1";
+pub const version = "0.4.2";
 pub const persona = @import("persona.zig");
 pub const config = @import("config.zig");
 pub const protocol = @import("protocol.zig");

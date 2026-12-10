@@ -1,4 +1,4 @@
-# 配置指南（v0.4.1）
+# 配置指南（v0.4.2）
 
 **流光（Liuguang）** 使用 TOML 格式配置文件。完整带注释模板位于仓库 [config/example.toml](../config/example.toml)（安装后同步在 `/usr/share/doc/liuguang/example.toml`）。
 
@@ -147,6 +147,21 @@ recursive = true
 - `[ipc].socket_path` / `[runtime].state_file`：显式覆盖控制 Socket 或状态持久化路径（支持旧版本 v0.3.x 顶层兼容键，如 `[static_wallpaper]`、`[language].locale`）。
 
 ---
+
+### ThreeRT 3D 壁纸（`[media]`）
+
+含 `scene.js` 的自包含包目录会被识别为 3D 壁纸（kind=three），由外置
+`threert-wallpaper` sidecar 呈现（流光只管启停/暂停）。两个可选键指定
+sidecar 位置，留空则找 `liuguang` 同目录的兄弟文件：
+
+```toml
+threert_binary = "/usr/bin/threert-wallpaper"   # 默认同目录兄弟文件
+threert_runtime = "/usr/share/liuguang/runtime.js"  # 默认 binary 同目录 runtime.js
+```
+
+sidecar 缺失时 3D 壁纸明确拒绝播放；打包时可用 `THREE_RT_SRC` 环境变量让
+`scripts/build-release.sh` 自动构建并捆绑 sidecar + runtime.js。
+构建期 `-Dweb=true` 的 WPE Web 壁纸与本节无关（那是 webpage 包，kind=web）。
 
 ## 环境变量速查
 

@@ -359,7 +359,8 @@ pub const Library = struct {
             const mode_type = st.mode & linux.S.IFMT;
             if (mode_type == linux.S.IFLNK) continue;
             if (mode_type == linux.S.IFDIR) {
-                if (pg.isWebPackage(full_path) and !std.mem.eql(u8, source_kind, "image")) {
+                const pkg_kind: ?pg.MediaKind = if (pg.isThreePackage(full_path)) .three else if (pg.isWebPackage(full_path)) .web else null;
+                if (pkg_kind != null and !std.mem.eql(u8, source_kind, "image")) {
                     var wbuf: [4096]u8 = undefined;
                     const wcanon = pg.canonicalizeBuf(&wbuf, full_path) catch full_path;
                     if (pg.isWithinRoot(wcanon, root_canon) and !seen.contains(wcanon)) {
@@ -378,7 +379,7 @@ pub const Library = struct {
                                 .source_id = source_id,
                                 .name = std.fs.path.basename(stored),
                                 .path = stored,
-                                .kind = .web,
+                                .kind = pkg_kind.?,
                                 .size_bytes = st.size,
                                 .modified_unix = st.mtime.sec,
                                 .probe = .{},
@@ -454,7 +455,7 @@ pub const Library = struct {
 };
 pub fn classifyCompat(kind: pg.MediaKind, p: media.ProbeInfo, va_caps: vaapi.VaCaps) []const u8 {
     _ = va_caps;
-    if (kind == .image or kind == .web) return "playable";
+    if (kind == .image or kind == .web or kind == .three) return "playable";
     if (p.width == 0 or p.height == 0) return "unsupported";
     if (p.is_hdr) return "needs_conversion";
     const pf = p.pixFmtSlice();

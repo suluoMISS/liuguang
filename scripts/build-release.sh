@@ -48,6 +48,20 @@ check_binary() {
   fi
 }
 
+# Optional ThreeRT sidecar bundle: set THREE_RT_SRC=<ThreeRT checkout> to build
+# threert-wallpaper + runtime.js into zig-out/bin/ next to liuguang (the daemon
+# looks up threert-wallpaper as a sibling binary, runtime.js beside it).
+if [ -n "${THREE_RT_SRC:-}" ]; then
+  echo "==> building ThreeRT sidecar from $THREE_RT_SRC"
+  (cd "$THREE_RT_SRC" && cargo build --release -p threert-wallpaper && node tools/build.ts --renderer webgpu) \
+    || { echo "❌ ThreeRT sidecar 构建失败"; exit 1; }
+  cp "$THREE_RT_SRC/webgpu/wallpaper/target/release/threert-wallpaper" zig-out/bin/
+  cp "$THREE_RT_SRC/out/webgpu/runtime.js" zig-out/bin/
+  echo "    bundled: zig-out/bin/threert-wallpaper + zig-out/bin/runtime.js"
+else
+  echo "==> THREE_RT_SRC 未设置，跳过 ThreeRT sidecar 打包（three 壁纸需手动放 threert-wallpaper + runtime.js 到二进制同目录，或用 threert_binary/threert_runtime 配置项）"
+fi
+
 check_binary zig-out/bin/liuguang
 check_binary zig-out/bin/liuguangctl
 if [ "$BUILD_GUI" != "0" ]; then

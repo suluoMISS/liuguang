@@ -219,6 +219,9 @@ const Channel = struct {
     paused_since_ns: u64 = 0,
     unloaded_while_paused: bool = false,
     decoder: ?media.VideoDecoder = null,
+    sidecar_pid: i32 = 0,
+    sidecar_stopped: bool = false,
+    three_fail_streak: u8 = 0,
     transform: wayland.OutputTransform = .{},
     present_ok: u64 = 0,
     present_failures: u64 = 0,
@@ -256,9 +259,38 @@ const Channel = struct {
         self.media_len = pg.copyToBuf(&self.media_buf, path);
     }
     fn deinit(self: *Channel) void {
+        self.stopSidecar();
         if (self.decoder) |*d| d.deinit();
         self.decoder = null;
         self.media_len = 0;
+    }
+    fn stopSidecar(self: *Channel) void {
+        if (self.sidecar_pid <= 0) return;
+        core.proc.killPid(self.sidecar_pid, linux.SIG.TERM);
+        var reaped = false;
+        var i: usize = 0;
+        while (i < 20) : (i += 1) {
+            if (core.proc.reapChild(self.sidecar_pid) != null) {
+                reaped = true;
+                break;
+            }
+            var ts: linux.timespec = .{ .sec = 0, .nsec = 10 * std.time.ns_per_ms };
+            _ = linux.nanosleep(&ts, null);
+        }
+        if (!reaped) {
+            core.proc.killPid(self.sidecar_pid, linux.SIG.KILL);
+            _ = core.proc.reapChild(self.sidecar_pid);
+        }
+        self.sidecar_pid = 0;
+        self.sidecar_stopped = false;
+    }
+    fn syncSidecarPause(self: *Channel) void {
+        if (self.sidecar_pid <= 0) return;
+        const want_stop = self.isPaused();
+        if (want_stop != self.sidecar_stopped) {
+            core.proc.killPid(self.sidecar_pid, (if (want_stop) linux.SIG.STOP else linux.SIG.CONT));
+            self.sidecar_stopped = want_stop;
+        }
     }
     fn isPaused(self: *const Channel) bool {
         return self.manual_paused or self.policy_paused;
@@ -266,10 +298,12 @@ const Channel = struct {
     fn stateName(self: *const Channel) []const u8 {
         if (self.media_len == 0) return "Idle";
         if (self.isPaused()) return "Paused";
+        if (self.kind == .three) return "ThreePlaying";
         return if (self.kind == .video) "VideoPlaying" else "ImageStatic";
     }
     fn decoderName(self: *const Channel) []const u8 {
         if (self.decoder) |*d| return d.decoderLabel();
+        if (self.kind == .three) return "threert(sidecar)";
         return if (self.kind == .image) "ffmpeg:image(shm)" else "idle";
     }
 };
@@ -625,6 +659,13 @@ const Daemon = struct {
             if (self.findChannel(name)) |existing| {
                 existing.wl_out = o;
                 o.transform = existing.transform;
+                if (existing.kind == .three and existing.sidecar_pid <= 0 and !existing.isPaused() and existing.three_fail_streak < 3) {
+                    if (existing.mediaPath()) |mp| {
+                        var mp_buf: [4096]u8 = undefined;
+                        const mp_len = pg.copyToBuf(&mp_buf, mp);
+                        self.setChannelMedia(existing, mp_buf[0..mp_len], null) catch {};
+                    }
+                }
                 continue;
             }
             var ch = Channel.initName(name);
@@ -716,11 +757,13 @@ const Daemon = struct {
         var any_video_present = false;
         var any_policy_paused = false;
         var any_paused_loaded = false;
+        var any_sidecar = false;
         var slide_soonest_ns: ?u64 = null;
         for (self.channels.items) |*ch| {
             if (ch.kind == .video) any_video_present = true;
             if (ch.policy_paused) any_policy_paused = true;
             if (ch.isPaused() and ch.decoder != null) any_paused_loaded = true;
+            if (ch.sidecar_pid > 0) any_sidecar = true;
             if (self.channelSlideIntervalSec(ch)) |iv_s| {
                 const iv_ns = iv_s * std.time.ns_per_s;
                 const elapsed = now -| ch.last_slide_ns;
@@ -742,7 +785,7 @@ const Daemon = struct {
         } else {
             loop.timerDisarm(self.frame_tfd);
         }
-        const need_policy = any_video_active or any_policy_paused or any_paused_loaded or self.transcoder.hasActive() or
+        const need_policy = any_video_active or any_policy_paused or any_paused_loaded or any_sidecar or self.transcoder.hasActive() or
             (self.config.pause_when_display_off and any_video_present) or
             (self.backend_kind == .wayland and self.wl == null) or
             (self.backend_kind == .drm and (self.drm == null or self.drm.?.master.state != .yes));
@@ -778,6 +821,7 @@ const Daemon = struct {
                 if (!ch.isPaused()) ch.paused_since_ns = 0;
                 changed = true;
             }
+            ch.syncSidecarPause();
         }
         self.maybeResumeUnloadedChannels();
         self.maybeUnloadPausedChannels(now);
@@ -811,9 +855,21 @@ const Daemon = struct {
         var need_cpu_fallback: [16]usize = undefined;
         var fallback_cnt: usize = 0;
         for (self.channels.items, 0..) |*ch, ci| {
-            if (!ch.isPaused() or ch.decoder == null) continue;
+            const has_sidecar = ch.sidecar_pid > 0;
+            if (!ch.isPaused() or (ch.decoder == null and !has_sidecar)) continue;
             if (ch.paused_since_ns == 0) ch.paused_since_ns = now;
             if (now -| ch.paused_since_ns < pauseUnloadDelayNs(ch.pause_reason)) continue;
+            if (has_sidecar) {
+                ch.stopSidecar();
+                ch.unloaded_while_paused = true;
+                unloaded_any = true;
+                if (self.wl) |w| if (ch.wl_out) |wo| {
+                    w.setExternal(wo, false);
+                    w.presentBlack(wo);
+                    w.flush();
+                };
+                continue;
+            }
             const need_snapshot = ch.is_dmabuf or ch.present_ok == 0;
             var snap_ok = false;
             if (need_snapshot) {
@@ -868,12 +924,29 @@ const Daemon = struct {
     fn maybeResumeUnloadedChannels(self: *Daemon) void {
         for (self.channels.items) |*ch| {
             if (ch.isPaused() or !ch.unloaded_while_paused) continue;
+            if (ch.kind == .three and ch.three_fail_streak >= 3) continue;
             ch.unloaded_while_paused = false;
             const p = ch.mediaPath() orelse continue;
             self.setChannelMedia(ch, p, null) catch {};
         }
     }
     fn stepFrames(self: *Daemon, now: u64) void {
+        for (self.channels.items) |*ch| {
+            if (ch.sidecar_pid > 0 and core.proc.reapChild(ch.sidecar_pid) != null) {
+                ch.sidecar_pid = 0;
+                ch.sidecar_stopped = false;
+                if (ch.three_fail_streak < 255) ch.three_fail_streak += 1;
+                if (self.wl) |w| if (ch.wl_out) |wo| w.setExternal(wo, false);
+                self.broadcastStateChanged();
+                if (ch.kind == .three and ch.three_fail_streak < 3 and !ch.isPaused()) {
+                    if (ch.mediaPath()) |mp| {
+                        var mp_buf: [4096]u8 = undefined;
+                        const n = pg.copyToBuf(&mp_buf, mp);
+                        self.setChannelMedia(ch, mp_buf[0..n], null) catch {};
+                    }
+                }
+            }
+        }
         for (self.channels.items) |*ch| {
             if (ch.trans_duration_ms > 0) {
                 const elapsed_ms = (now -| ch.trans_start_ns) / std.time.ns_per_ms;
@@ -1221,11 +1294,47 @@ const Daemon = struct {
             if (n > 0) self.setChannelMedia(ch, pbuf[0..n], null) catch {};
         }
     }
+    fn threeSidecarPaths(self: *Daemon, bin_buf: *[4096]u8, rt_buf: *[4096]u8) ?struct { bin: [:0]const u8, rt: [:0]const u8 } {
+        const bin: [:0]const u8 = blk: {
+            if (self.config.threert_binary.len > 0) {
+                break :blk pg.toZ(bin_buf, self.config.threert_binary) catch return null;
+            }
+            var sib_buf: [512]u8 = undefined;
+            const sib = core.proc.siblingBinBuf(&sib_buf, "threert-wallpaper") orelse return null;
+            break :blk pg.toZ(bin_buf, sib) catch return null;
+        };
+        if (linux.errno(linux.access(bin.ptr, 0)) != .SUCCESS) return null;
+        const rt: [:0]const u8 = blk: {
+            if (self.config.threert_runtime.len > 0) {
+                break :blk pg.toZ(rt_buf, self.config.threert_runtime) catch return null;
+            }
+            const dir = std.fs.path.dirname(bin) orelse return null;
+            break :blk pg.fmtZ(rt_buf, "{s}/runtime.js", .{dir}) catch return null;
+        };
+        if (linux.errno(linux.access(rt.ptr, 0)) != .SUCCESS) return null;
+        return .{ .bin = bin, .rt = rt };
+    }
+    fn sidecarLogPath(self: *Daemon, buf: *[4096]u8, output_name: []const u8) ?[]const u8 {
+        const dir = std.fs.path.dirname(self.state_path) orelse return null;
+        var dbuf: [1024]u8 = undefined;
+        const log_dir = std.fmt.bufPrint(&dbuf, "{s}/logs", .{dir}) catch return null;
+        pg.mkdirAll(log_dir) catch {};
+        var name_buf: [128]u8 = undefined;
+        var nlen: usize = 0;
+        for (output_name) |byte| {
+            if (nlen >= name_buf.len) break;
+            const ok = (byte >= 'a' and byte <= 'z') or (byte >= 'A' and byte <= 'Z') or (byte >= '0' and byte <= '9') or byte == '-' or byte == '_';
+            name_buf[nlen] = if (ok) byte else '_';
+            nlen += 1;
+        }
+        return std.fmt.bufPrint(buf, "{s}/logs/threert-{s}.log", .{ dir, name_buf[0..nlen] }) catch null;
+    }
     fn setChannelMedia(self: *Daemon, ch: *Channel, raw_path: []const u8, pinned_opt: ?bool) !void {
         var canon_buf: [4096]u8 = undefined;
         const canon = try self.checkPathBuf(&canon_buf, raw_path);
         const kind = pg.classifyPath(canon) orelse return error.UnsupportedMedia;
         if (kind == .web and (!self.config.web_enabled or !media.webSupported())) return error.UnsupportedMedia;
+        if (kind == .three and (self.headless or self.backend_kind != .wayland)) return error.UnsupportedMedia;
         var tcbuf: [4096]u8 = undefined;
         var cached: ?[]const u8 = null;
         if (kind == .video) {
@@ -1253,7 +1362,11 @@ const Daemon = struct {
                 }
             }
         }
-        if (self.wl) |w| if (ch.wl_out) |wo| w.clearPersistentBuffers(wo);
+        ch.stopSidecar();
+        if (self.wl) |w| if (ch.wl_out) |wo| {
+            w.setExternal(wo, false);
+            w.clearPersistentBuffers(wo);
+        };
         if (ch.decoder) |*old| old.deinit();
         ch.decoder = null;
         ch.unloaded_while_paused = false;
@@ -1299,6 +1412,23 @@ const Daemon = struct {
                 self.va.unload();
             }
             vaapi.trimMemory();
+        } else if (kind == .three) {
+            var bin_buf: [4096]u8 = undefined;
+            var rt_buf: [4096]u8 = undefined;
+            const paths = self.threeSidecarPaths(&bin_buf, &rt_buf) orelse return error.UnsupportedMedia;
+            const wo = ch.wl_out orelse return error.UnsupportedMedia;
+            var script_buf: [4096]u8 = undefined;
+            const script = pg.fmtZ(&script_buf, "{s}/scene.js", .{canon}) catch return error.UnsupportedMedia;
+            var assets_buf: [4096]u8 = undefined;
+            const assets = pg.fmtZ(&assets_buf, "{s}/assets", .{canon}) catch return error.UnsupportedMedia;
+            var log_buf: [4096]u8 = undefined;
+            const log_path = self.sidecarLogPath(&log_buf, ch.outputName());
+            const pid = core.proc.spawnTracked(&.{ paths.bin, "--runtime", paths.rt, "--script", script, "--assets", assets, "--output", wo.nameSlice(), "--layer", self.config.display_layer, "--no-occlusion-pause" }, log_path) orelse return error.UnsupportedMedia;
+            ch.sidecar_pid = pid;
+            ch.sidecar_stopped = false;
+            if (self.wl) |w| w.setExternal(wo, true);
+            ch.recordPresentOk();
+            ch.syncSidecarPause();
         } else {
             const rgb_policy = vaapi.RgbPolicy.parse(self.config.video_dmabuf_rgb);
             const force_rgb_comp = compositorNeedsRgb(self.env);
@@ -2075,6 +2205,7 @@ const Daemon = struct {
                         ch.pause_reason = "user";
                     }
                 }
+                for (self.channels.items) |*ch| ch.syncSidecarPause();
                 self.broadcastStateChanged();
                 try proto.writeAcceptedResp(w, id);
             },
@@ -2092,6 +2223,7 @@ const Daemon = struct {
                     }
                 }
                 self.maybeResumeUnloadedChannels();
+                for (self.channels.items) |*ch| ch.syncSidecarPause();
                 self.broadcastStateChanged();
                 try proto.writeAcceptedResp(w, id);
             },
@@ -2145,6 +2277,7 @@ const Daemon = struct {
                     if (self.wl) |host| host.setLayer(nl);
                 }
                 const pin_opt = ju.getOptBool(params, "pin") orelse ju.getOptBool(params, "pinned");
+                ch.three_fail_streak = 0;
                 self.setChannelMedia(ch, path, pin_opt) catch |err| {
                     if (err == error.NeedsPreparation) {
                         return proto.writeErrorRespDetail(w, id, "NEEDS_PREPARATION", "NEEDS_PREPARATION", "media needs preparation");

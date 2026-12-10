@@ -28,12 +28,14 @@ pub const MediaKind = enum {
     image,
     video,
     web,
+    three,
 
     pub fn wire(self: MediaKind) []const u8 {
         return switch (self) {
             .image => "image",
             .video => "video",
             .web => "web",
+            .three => "three",
         };
     }
 };
@@ -48,12 +50,23 @@ pub fn isWebPackage(path: []const u8) bool {
     return linux.errno(linux.access(z.ptr, 0)) == .SUCCESS;
 }
 
+/// A ThreeRT 3D wallpaper package is a directory with a bundled three.js
+/// scene entry (transpiled scene.js; assets/ sits next to it).
+pub fn isThreePackage(path: []const u8) bool {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return false;
+    var buf: [4096]u8 = undefined;
+    const z = fmtZ(&buf, "{s}/scene.js", .{trimmed}) catch return false;
+    return linux.errno(linux.access(z.ptr, 0)) == .SUCCESS;
+}
+
 pub const image_exts = [_][]const u8{ "png", "jpg", "jpeg", "webp", "bmp", "gif" };
 pub const video_exts = [_][]const u8{ "mp4", "mkv", "webm", "mov", "m4v", "avi" };
 
 pub fn classifyPath(path: []const u8) ?MediaKind {
     const ext = std.fs.path.extension(path);
     if (ext.len <= 1) {
+        if (isThreePackage(path)) return .three;
         if (isWebPackage(path)) return .web;
         return null;
     }
@@ -64,6 +77,7 @@ pub fn classifyPath(path: []const u8) ?MediaKind {
     for (video_exts) |e| {
         if (std.ascii.eqlIgnoreCase(bare, e)) return .video;
     }
+    if (isThreePackage(path)) return .three;
     if (isWebPackage(path)) return .web;
     return null;
 }

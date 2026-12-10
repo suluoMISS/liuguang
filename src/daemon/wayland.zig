@@ -46,6 +46,7 @@ pub const WlOutput = struct {
     logical_h: i32 = 1080,
     scale_120: u32 = 120,
     configured: bool = false,
+    external: bool = false,
     dpms_on: bool = true,
     parent_surface: ?*c.wl_surface = null,
     parent_viewport: ?*c.wp_viewport = null,
@@ -228,6 +229,7 @@ pub const WaylandHost = struct {
                 if (out.layer_surface) |old| c.zwlr_layer_surface_v1_destroy(old);
                 out.layer_surface = null;
                 self.attachLayerSurface(out, ls, ps);
+                c.wl_surface_attach(ps, null, 0, 0);
                 c.wl_surface_commit(ps);
             }
         }
@@ -352,6 +354,7 @@ pub const WaylandHost = struct {
     fn attachLayerSurface(self: *WaylandHost, out: *WlOutput, ls: *c.zwlr_layer_shell_v1, surf: *c.wl_surface) void {
         const lsurf = c.zwlr_layer_shell_v1_get_layer_surface(ls, surf, out.wl_output, self.layer, self.namespaceZ()) orelse return;
         out.layer_surface = lsurf;
+        out.configured = false;
         c.zwlr_layer_surface_v1_set_anchor(
             lsurf,
             c.ZWLR_LAYER_SURFACE_V1_ANCHOR_TOP | c.ZWLR_LAYER_SURFACE_V1_ANCHOR_BOTTOM |
@@ -413,6 +416,31 @@ pub const WaylandHost = struct {
         }
         c.wl_surface_commit(surf);
     }
+    /// Hands the output to an external sidecar client (ThreeRT): destroys our
+    /// layer surface so the sidecar is the only presenter. Restoring reattaches
+    /// a fresh layer surface (same pattern as setLayer's recreate path).
+    pub fn setExternal(self: *WaylandHost, out: *WlOutput, on: bool) void {
+        if (on == out.external) return;
+        out.external = on;
+        if (on) {
+            self.clearPersistentBuffers(out);
+            self.endTransition(out);
+            if (out.layer_surface) |ls| {
+                c.zwlr_layer_surface_v1_destroy(ls);
+                out.layer_surface = null;
+            }
+            if (out.parent_surface) |ps| c.wl_surface_commit(ps);
+        } else {
+            if (out.layer_surface == null) {
+                if (self.layer_shell) |ls| if (out.parent_surface) |ps| {
+                    self.attachLayerSurface(out, ls, ps);
+                    c.wl_surface_attach(ps, null, 0, 0);
+                };
+            }
+            if (out.parent_surface) |ps| c.wl_surface_commit(ps);
+        }
+        self.flush();
+    }
     pub fn beginTransition(self: *WaylandHost, out: *WlOutput, effect: []const u8, dir: []const u8) void {
         _ = self;
         out.transition_effect = effect;
@@ -424,7 +452,7 @@ pub const WaylandHost = struct {
             std.mem.swap(?*c.wp_alpha_modifier_surface_v1, &out.sub_alpha, &out.prev_alpha);
             if (out.sub_obj != null and out.prev_surface != null) {
                 c.wl_subsurface_place_above(out.sub_obj.?, out.prev_surface.?);
-                if (out.parent_surface) |ps| if (out.parent_committed_w > 0) {
+                if (out.configured) if (out.parent_surface) |ps| if (out.parent_committed_w > 0) {
                     c.wl_surface_commit(ps);
                 };
             }
@@ -641,6 +669,7 @@ pub const WaylandHost = struct {
         out.vk_h = 0;
     }
     pub fn presentBlack(self: *WaylandHost, out: *WlOutput) void {
+        if (out.external) return;
         const sub_s = out.sub_surface orelse return;
         const bb = self.black_buf orelse return;
         out.src_w = 1;
@@ -653,6 +682,7 @@ pub const WaylandHost = struct {
         self.flush();
     }
     pub fn presentExportSlot(self: *WaylandHost, out: *WlOutput, info: vk_video.ExportSlotInfo) bool {
+        if (out.external) return false;
         const dmabuf = self.dmabuf orelse return false;
         const sub_s = out.sub_surface orelse return false;
         if (info.slot >= vk_video.EXPORT_SLOTS) return false;
@@ -698,6 +728,7 @@ pub const WaylandHost = struct {
         return true;
     }
     pub fn presentShm(self: *WaylandHost, out: *WlOutput, img: media.ShmImage) bool {
+        if (out.external) return false;
         const shm = self.shm orelse return false;
         const sub_s = out.sub_surface orelse return false;
         const pool = c.wl_shm_create_pool(shm, img.fd, @intCast(img.size)) orelse return false;
@@ -739,6 +770,7 @@ pub const WaylandHost = struct {
         visible_w: u32,
         visible_h: u32,
     ) bool {
+        if (out.external) return false;
         var desc = desc_in;
         defer desc.closeFds();
         const dmabuf = self.dmabuf orelse {
@@ -987,6 +1019,8 @@ fn onLayerConfigure(data: ?*anyopaque, lsurf: ?*c.zwlr_layer_surface_v1, serial:
     if (h > 0) out.logical_h = @intCast(h);
     out.configured = true;
     out.applied_geom = null;
+    out.parent_committed_w = 0;
+    out.parent_committed_h = 0;
     out.parent.applyGeometry(out);
 }
 fn onLayerClosed(_: ?*anyopaque, _: ?*c.zwlr_layer_surface_v1) callconv(.c) void {}
