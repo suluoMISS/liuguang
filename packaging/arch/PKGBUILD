@@ -23,7 +23,7 @@
 pkgbase=liuguang
 pkgname=liuguang
 pkgver=0.4.2
-pkgrel=1
+pkgrel=2
 pkgdesc='Linux 动态壁纸（桌面 Wayland 壁纸层 / 无头 DRM-KMS，Zig 零拷贝引擎）'
 arch=('x86_64' 'aarch64')
 url='https://github.com/suluoMISS/liuguang'
@@ -40,6 +40,7 @@ depends=(
   'ffmpeg'             # dlopen libavcodec/libavformat/libavutil/libswscale & 缩略图/转码
   'libva'              # VA-API 硬件解码与 DMA-BUF 导出
   'vulkan-icd-loader'  # Vulkan Video (VK_KHR_video_decode_*) 硬件解码
+  'wpewebkit'          # Web 壁纸 (-Dweb=true 的 WPE 离屏渲染)
 )
 backup=('etc/liuguang/config.toml')
 makedepends=(
@@ -69,7 +70,8 @@ build() {
     --cache-dir "$srcdir/zig-cache" \
     --prefix "$srcdir/out" \
     -Doptimize=ReleaseFast \
-    -Dgui=false
+    -Dgui=false \
+    -Dweb=true
 
   # Optional ThreeRT sidecar: THREE_RT_SRC=<checkout> builds threert-wallpaper
   # + runtime.js into out/bin; package() installs them beside liuguang.
