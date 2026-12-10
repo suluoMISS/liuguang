@@ -475,6 +475,8 @@ const Daemon = struct {
         if (bkind == .wayland) {
             if (wayland.WaylandHost.initWith(gpa, self.config.display_layer, ns_ov orelse "liuguang")) |host| {
                 host.vsync_enabled = self.config.vsync;
+                host.pointer_cb = &onWebPointer;
+                host.pointer_ctx = self;
                 self.wl = host;
                 try self.lp.add(host.fd(), linux.EPOLL.IN, TAG_WAYLAND);
                 for (host.outputs.items) |o| {
@@ -681,6 +683,8 @@ const Daemon = struct {
     fn tryReconnectWayland(self: *Daemon) void {
         if (wayland.WaylandHost.init(self.gpa)) |host| {
             host.vsync_enabled = self.config.vsync;
+            host.pointer_cb = &onWebPointer;
+            host.pointer_ctx = self;
             self.wl = host;
             self.lp.add(host.fd(), linux.EPOLL.IN, TAG_WAYLAND) catch {};
             host.outputs_dirty = true;
@@ -806,6 +810,13 @@ const Daemon = struct {
             loop.timerDisarm(self.slide_tfd);
         }
     }
+    fn syncChannelInput(self: *Daemon, ch: *Channel) void {
+        const w = self.wl orelse return;
+        const wo = ch.wl_out orelse return;
+        const on = self.config.web_interactive and ch.kind == .web and ch.decoder != null and !ch.isPaused() and !wo.external;
+        w.setInputInteractive(wo, on);
+    }
+
     fn applyPolicyState(self: *Daemon) void {
         const now = loop.monoNs();
         var changed = false;
@@ -822,6 +833,7 @@ const Daemon = struct {
                 changed = true;
             }
             ch.syncSidecarPause();
+            self.syncChannelInput(ch);
         }
         self.maybeResumeUnloadedChannels();
         self.maybeUnloadPausedChannels(now);
@@ -1364,6 +1376,7 @@ const Daemon = struct {
         }
         ch.stopSidecar();
         if (self.wl) |w| if (ch.wl_out) |wo| {
+            w.setInputInteractive(wo, false);
             w.setExternal(wo, false);
             w.clearPersistentBuffers(wo);
         };
@@ -1439,14 +1452,16 @@ const Daemon = struct {
             const allow_vk = !hw_disabled and !std.ascii.eqlIgnoreCase(self.config.preferred_decoder, "software") and
                 !media.isVulkanEnvDisabled(self.env.get("LIUGUANG_VIDEO_VULKAN"));
             const hints = if (self.wl) |w| w.dmabufHints() else if (self.drm) |dh| dh.dmabufHints() else vk_video.DmabufHints{};
+            const web_w: u32 = if (ch.wl_out) |w| @intCast(@max(w.logical_w, 1)) else 0;
+            const web_h: u32 = if (ch.wl_out) |w| @intCast(@max(w.logical_h, 1)) else 0;
             const allow_dmabuf = !self.headless and (self.backend_kind == .wayland or self.backend_kind == .drm);
             var used_cache = cached != null;
-            var dec = media.VideoDecoder.open(self.gpa, cached orelse canon, &self.vk, &self.va, self.config.video_fps_limit, allow_sw, rgb_policy, force_rgb_comp, allow_vk, allow_dmabuf, self.config.preferred_decoder, hints) catch |err| blk: {
+            var dec = media.VideoDecoder.open(self.gpa, cached orelse canon, &self.vk, &self.va, self.config.video_fps_limit, allow_sw, rgb_policy, force_rgb_comp, allow_vk, allow_dmabuf, self.config.preferred_decoder, hints, web_w, web_h) catch |err| blk: {
                 if (cached) |cp| {
                     var uzbuf: [4096]u8 = undefined;
                     if (pg.toZ(&uzbuf, cp)) |z| _ = linux.unlink(z.ptr) else |_| {}
                     used_cache = false;
-                    break :blk try media.VideoDecoder.open(self.gpa, canon, &self.vk, &self.va, self.config.video_fps_limit, allow_sw, rgb_policy, force_rgb_comp, allow_vk, allow_dmabuf, self.config.preferred_decoder, hints);
+                    break :blk try media.VideoDecoder.open(self.gpa, canon, &self.vk, &self.va, self.config.video_fps_limit, allow_sw, rgb_policy, force_rgb_comp, allow_vk, allow_dmabuf, self.config.preferred_decoder, hints, web_w, web_h);
                 }
                 if (!std.ascii.eqlIgnoreCase(self.config.transcode, "off")) {
                     const po: ?media.ProbeInfo = if (self.lib.findById(canon)) |e| e.probe else null;
@@ -1483,6 +1498,7 @@ const Daemon = struct {
         self.saveState();
         self.broadcastMediaChanged(ch.outputName(), canon, kind.wire());
         self.maybePreloadNext(ch);
+        self.syncChannelInput(ch);
     }
     fn maybePreloadNext(self: *Daemon, ch: *const Channel) void {
         if (self.pol.cpu_pressure) return;
@@ -2205,7 +2221,10 @@ const Daemon = struct {
                         ch.pause_reason = "user";
                     }
                 }
-                for (self.channels.items) |*ch| ch.syncSidecarPause();
+                for (self.channels.items) |*ch| {
+                    ch.syncSidecarPause();
+                    self.syncChannelInput(ch);
+                }
                 self.broadcastStateChanged();
                 try proto.writeAcceptedResp(w, id);
             },
@@ -2223,7 +2242,10 @@ const Daemon = struct {
                     }
                 }
                 self.maybeResumeUnloadedChannels();
-                for (self.channels.items) |*ch| ch.syncSidecarPause();
+                for (self.channels.items) |*ch| {
+                    ch.syncSidecarPause();
+                    self.syncChannelInput(ch);
+                }
                 self.broadcastStateChanged();
                 try proto.writeAcceptedResp(w, id);
             },
@@ -3548,6 +3570,14 @@ fn presentFrameShow(wl: *wayland.WaylandHost, outs: []*wayland.WlOutput, frame: 
     }
 }
 
+fn onWebPointer(ctx: ?*anyopaque, out: *wayland.WlOutput, kind: u8, x: f64, y: f64, button: u32, time_ms: u32, dx: f64, dy: f64) callconv(.c) void {
+    const self: *Daemon = @ptrCast(@alignCast(ctx orelse return));
+    for (self.channels.items) |*ch| {
+        if (ch.wl_out != out or ch.kind != .web) continue;
+        if (ch.decoder) |*dec| dec.sendPointer(kind, x, y, button, time_ms, dx, dy);
+    }
+}
+
 fn runShow(
     gpa: std.mem.Allocator,
     env: *const std.process.Environ.Map,
@@ -3691,7 +3721,7 @@ fn runShow(
         const rgb_p = if (loaded_cfg) |*lc| vaapi.RgbPolicy.parse(lc.video_dmabuf_rgb) else .auto;
         const fps_lim: u32 = if (loaded_cfg) |*lc| lc.video_fps_limit else 0;
         const allow_vk = !media.isVulkanEnvDisabled(env.get("LIUGUANG_VIDEO_VULKAN")) and !std.ascii.eqlIgnoreCase(pref, "software");
-        var dec = media.VideoDecoder.open(gpa, media_path, &vk, &va, fps_lim, true, rgb_p, Daemon.compositorNeedsRgb(env), allow_vk, true, pref, wl.dmabufHints()) catch return 1;
+        var dec = media.VideoDecoder.open(gpa, media_path, &vk, &va, fps_lim, true, rgb_p, Daemon.compositorNeedsRgb(env), allow_vk, true, pref, wl.dmabufHints(), 0, 0) catch return 1;
         dec.setLoopOnEof(true);
         dec.setPaperFilter(cfg.paperParamsFor(tr.paper_filter, tr.filter_intensity));
         vdec = dec;

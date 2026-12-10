@@ -114,6 +114,8 @@ pub const WlOutput = struct {
         return std.fmt.bufPrint(buf, "{d}x{d}@{d:.3}", .{ self.phys_w, self.phys_h, hz }) catch "preferred";
     }
 };
+pub const PointerCallback = *const fn (ctx: ?*anyopaque, out: *WlOutput, kind: u8, x: f64, y: f64, button: u32, time_ms: u32, dx: f64, dy: f64) callconv(.c) void;
+
 pub const WaylandHost = struct {
     gpa: std.mem.Allocator,
     display: *c.wl_display,
@@ -156,6 +158,15 @@ pub const WaylandHost = struct {
     dmabuf_nv12_mods: [64]u64 = @splat(0),
     dmabuf_nv12_cnt: usize = 0,
     dmabuf_warned_reject: bool = false,
+    seat: ?*c.wl_seat = null,
+    seat_global_name: u32 = 0,
+    seat_version: u32 = 0,
+    pointer: ?*c.wl_pointer = null,
+    ptr_surface: ?*c.wl_surface = null,
+    ptr_x: f64 = 0,
+    ptr_y: f64 = 0,
+    pointer_cb: ?PointerCallback = null,
+    pointer_ctx: ?*anyopaque = null,
     pub fn dmabufHints(self: *const WaylandHost) vk_video.DmabufHints {
         return .{
             .main_dev = self.dmabuf_main_dev,
@@ -318,6 +329,27 @@ pub const WaylandHost = struct {
         c.wl_display_disconnect(self.display);
         self.gpa.destroy(self);
     }
+    pub fn setInputInteractive(self: *WaylandHost, out: *WlOutput, on: bool) void {
+        const comp = self.compositor orelse return;
+        const surf = out.parent_surface orelse return;
+        const reg = c.wl_compositor_create_region(comp) orelse return;
+        defer c.wl_region_destroy(reg);
+        if (on) _ = c.wl_region_add(reg, 0, 0, out.logical_w, out.logical_h);
+        c.wl_surface_set_input_region(surf, reg);
+    }
+
+    pub fn ptrFire(self: *WaylandHost, kind: u8, x: f64, y: f64, button: u32, time_ms: u32, dx: f64, dy: f64) void {
+        const cb = self.pointer_cb orelse return;
+        const out = self.outputForSurface(self.ptr_surface) orelse return;
+        cb(self.pointer_ctx, out, kind, x, y, button, time_ms, dx, dy);
+    }
+
+    pub fn outputForSurface(self: *WaylandHost, surf: ?*c.wl_surface) ?*WlOutput {
+        const s = surf orelse return null;
+        for (self.outputs.items) |o| if (o.parent_surface == s) return o;
+        return null;
+    }
+
     pub fn fd(self: *const WaylandHost) i32 {
         return c.wl_display_get_fd(self.display);
     }
@@ -1075,6 +1107,12 @@ fn onRegistryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface_c:
         if (self.toplevel_mgr) |tm| _ = c.zwlr_foreign_toplevel_manager_v1_add_listener(tm, &toplevel_mgr_listener, self);
     } else if (std.mem.eql(u8, iface, "zwlr_output_power_manager_v1")) {
         self.power_mgr = @ptrCast(c.wl_registry_bind(reg, name, &c.zwlr_output_power_manager_v1_interface, 1));
+    } else if (std.mem.eql(u8, iface, "wl_seat")) {
+        const bv = @min(ver, 9);
+        self.seat = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_seat_interface, bv));
+        self.seat_global_name = name;
+        self.seat_version = bv;
+        if (self.seat) |st| _ = c.wl_seat_add_listener(st, &seat_listener, self);
     } else if (std.mem.eql(u8, iface, "wl_output")) {
         const wlo: *c.wl_output = @ptrCast(c.wl_registry_bind(reg, name, &c.wl_output_interface, @min(ver, 4)) orelse return);
         const out = self.gpa.create(WlOutput) catch return;
@@ -1093,6 +1131,16 @@ fn onRegistryGlobal(data: ?*anyopaque, reg: ?*c.wl_registry, name: u32, iface_c:
 
 fn onRegistryRemove(data: ?*anyopaque, _: ?*c.wl_registry, name: u32) callconv(.c) void {
     const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (name == self.seat_global_name and self.seat != null) {
+        if (self.pointer) |p| {
+            if (self.seat_version >= 3) c.wl_pointer_release(p);
+            self.pointer = null;
+            self.ptr_surface = null;
+        }
+        if (self.seat_version >= 2) c.wl_seat_release(self.seat.?);
+        self.seat = null;
+        self.seat_global_name = 0;
+    }
     for (self.outputs.items, 0..) |out, idx| {
         if (out.wl_global_name != name) continue;
         self.destroyOutput(self.outputs.orderedRemove(idx));
@@ -1231,6 +1279,109 @@ pub fn probeCaps() !CapsReport {
     _ = c.wl_display_roundtrip(dpy);
     return rep;
 }
+
+fn onSeatCaps(data: ?*anyopaque, seat: ?*c.wl_seat, caps: u32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    const has_ptr = (caps & 1) != 0; // WL_SEAT_CAPABILITY_POINTER
+    if (has_ptr and self.pointer == null) {
+        if (c.wl_seat_get_pointer(seat.?)) |p| {
+            self.pointer = p;
+            _ = c.wl_pointer_add_listener(p, &pointer_listener, self);
+        }
+    } else if (!has_ptr and self.pointer != null) {
+        if (self.seat_version >= 3) c.wl_pointer_release(self.pointer.?);
+        self.pointer = null;
+        self.ptr_surface = null;
+    }
+}
+fn onSeatName(_: ?*anyopaque, _: ?*c.wl_seat, _: [*c]const u8) callconv(.c) void {}
+const seat_listener: c.wl_seat_listener = .{ .capabilities = onSeatCaps, .name = onSeatName };
+
+fn fixedToF64(v: i32) f64 {
+    return @as(f64, @floatFromInt(v)) / 256.0;
+}
+fn onPtrEnter(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, surface: ?*c.wl_surface, sx_i: i32, sy_i: i32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    const sx = fixedToF64(sx_i);
+    const sy = fixedToF64(sy_i);
+    self.ptr_surface = surface;
+    self.ptr_x = sx;
+    self.ptr_y = sy;
+    self.ptrFire(0, sx, sy, 0, 0, 0, 0);
+}
+fn onPtrLeave(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, surface: ?*c.wl_surface) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (surface == self.ptr_surface) {
+        self.ptrFire(1, self.ptr_x, self.ptr_y, 0, 0, 0, 0);
+        self.ptr_surface = null;
+    }
+}
+fn onPtrMotion(data: ?*anyopaque, _: ?*c.wl_pointer, time: u32, sx_i: i32, sy_i: i32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (self.ptr_surface == null) return;
+    const sx = fixedToF64(sx_i);
+    const sy = fixedToF64(sy_i);
+    const dx = sx - self.ptr_x;
+    const dy = sy - self.ptr_y;
+    self.ptr_x = sx;
+    self.ptr_y = sy;
+    self.ptrFire(2, sx, sy, 0, time, dx, dy);
+}
+fn onPtrButton(data: ?*anyopaque, _: ?*c.wl_pointer, _: u32, time: u32, button: u32, state: u32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (self.ptr_surface == null) return;
+    // wl BTN_LEFT(272)->WPE 1, BTN_RIGHT(273)->3, BTN_MIDDLE(274)->2
+    const wb: u32 = switch (button) {
+        272 => 1,
+        273 => 3,
+        274 => 2,
+        else => 1,
+    };
+    self.ptrFire(if (state == 1) @as(u8, 3) else 4, self.ptr_x, self.ptr_y, wb, time, 0, 0); // PRESSED=1
+}
+fn onPtrAxis(data: ?*anyopaque, _: ?*c.wl_pointer, time: u32, axis: u32, value_i: i32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (self.ptr_surface == null or self.seat_version >= 8) return; // >=8 uses axis_value120
+    const value = fixedToF64(value_i);
+    if (axis == 0) self.ptrFire(5, self.ptr_x, self.ptr_y, 0, time, 0, value) else self.ptrFire(5, self.ptr_x, self.ptr_y, 0, time, value, 0);
+}
+fn onPtrAxis120(data: ?*anyopaque, _: ?*c.wl_pointer, axis: u32, value120: i32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (self.ptr_surface == null) return;
+    const d: f64 = @floatFromInt(value120);
+    const dv = d / 120.0;
+    if (axis == 0) self.ptrFire(5, self.ptr_x, self.ptr_y, 0, 0, 0, dv) else self.ptrFire(5, self.ptr_x, self.ptr_y, 0, 0, dv, 0);
+}
+fn onPtrFrame(_: ?*anyopaque, _: ?*c.wl_pointer) callconv(.c) void {}
+fn onPtrAxisSrcFn(_: ?*anyopaque, _: ?*c.wl_pointer, _: u32) callconv(.c) void {}
+fn onPtrAxisStopFn(_: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32) callconv(.c) void {}
+fn onPtrAxisDiscreteFn(_: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: i32) callconv(.c) void {}
+fn onPtrAxisRelDirFn(_: ?*anyopaque, _: ?*c.wl_pointer, _: u32, _: u32) callconv(.c) void {}
+fn onPtrWarp(data: ?*anyopaque, _: ?*c.wl_pointer, sx_i: i32, sy_i: i32) callconv(.c) void {
+    const self: *WaylandHost = @ptrCast(@alignCast(data orelse return));
+    if (self.ptr_surface == null) return;
+    const sx = fixedToF64(sx_i);
+    const sy = fixedToF64(sy_i);
+    const dx = sx - self.ptr_x;
+    const dy = sy - self.ptr_y;
+    self.ptr_x = sx;
+    self.ptr_y = sy;
+    self.ptrFire(2, sx, sy, 0, 0, dx, dy);
+}
+const pointer_listener: c.wl_pointer_listener = .{
+    .enter = onPtrEnter,
+    .leave = onPtrLeave,
+    .motion = onPtrMotion,
+    .button = onPtrButton,
+    .axis = onPtrAxis,
+    .frame = onPtrFrame,
+    .axis_source = onPtrAxisSrcFn,
+    .axis_stop = onPtrAxisStopFn,
+    .axis_discrete = onPtrAxisDiscreteFn,
+    .axis_value120 = onPtrAxis120,
+    .axis_relative_direction = onPtrAxisRelDirFn,
+    .warp = onPtrWarp,
+};
 
 const registry_listener: c.wl_registry_listener = .{
     .global = onRegistryGlobal,

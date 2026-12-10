@@ -1113,6 +1113,11 @@ pub const WebDecoder = struct {
         self.gpa.destroy(self);
     }
 
+    pub fn sendPointer(self: *WebDecoder, kind: u8, x: f64, y: f64, button: u32, time_ms: u32, dx: f64, dy: f64) void {
+        if (!web_enabled) return;
+        WebImpl.enqueuePointer(self, kind, x, y, button, time_ms, dx, dy);
+    }
+
     pub fn nextFrame(self: *WebDecoder) !DecodedFrame {
         self.lock();
         defer self.unlock();
@@ -1192,6 +1197,62 @@ const WebImpl = if (web_enabled) struct {
 
     pub fn quitLoop(loop: *anyopaque) void {
         wc.g_main_loop_quit(@ptrCast(@alignCast(loop)));
+    }
+
+    const PointerEvent = struct {
+        dec: *WebDecoder,
+        kind: u8,
+        x: f64,
+        y: f64,
+        button: u32,
+        time_ms: u32,
+        dx: f64,
+        dy: f64,
+    };
+
+    pub fn enqueuePointer(self: *WebDecoder, kind: u8, x: f64, y: f64, button: u32, time_ms: u32, dx: f64, dy: f64) void {
+        self.lock();
+        const lp = self.loop;
+        self.unlock();
+        const loop = lp orelse return;
+        const ev = self.gpa.create(PointerEvent) catch return;
+        ev.* = .{ .dec = self, .kind = kind, .x = x, .y = y, .button = button, .time_ms = time_ms, .dx = dx, .dy = dy };
+        const ctx = wc.g_main_loop_get_context(@ptrCast(@alignCast(loop)));
+        wc.g_main_context_invoke(ctx, &dispatchPointer, ev);
+    }
+
+    fn dispatchPointer(ptr: ?*anyopaque) callconv(.c) wc.gboolean {
+        const raw = ptr orelse return 0;
+        const ev: *PointerEvent = @ptrCast(@alignCast(raw));
+        const self = ev.dec;
+        defer self.gpa.destroy(ev);
+        self.lock();
+        const view = self.view;
+        self.unlock();
+        const v = view orelse return 0;
+        const wv = wc.webkit_web_view_get_wpe_view(@ptrCast(@alignCast(v))) orelse return 0;
+        const src = wc.WPE_INPUT_SOURCE_MOUSE;
+        switch (ev.kind) {
+            0, 1, 2 => {
+                const t: c_uint = @intCast(switch (ev.kind) {
+                    0 => wc.WPE_EVENT_POINTER_ENTER,
+                    1 => wc.WPE_EVENT_POINTER_LEAVE,
+                    else => wc.WPE_EVENT_POINTER_MOVE,
+                });
+                if (wc.wpe_event_pointer_move_new(t, wv, src, ev.time_ms, 0, ev.x, ev.y, ev.dx, ev.dy)) |e| wc.wpe_view_event(wv, e);
+            },
+            3, 4 => {
+                const t: c_uint = @intCast(if (ev.kind == 3) wc.WPE_EVENT_POINTER_DOWN else wc.WPE_EVENT_POINTER_UP);
+                var pc: c_uint = 0;
+                if (ev.kind == 3) pc = wc.wpe_view_compute_press_count(wv, ev.x, ev.y, ev.button, ev.time_ms);
+                if (wc.wpe_event_pointer_button_new(t, wv, src, ev.time_ms, 0, ev.button, ev.x, ev.y, pc)) |e| wc.wpe_view_event(wv, e);
+            },
+            5 => {
+                if (wc.wpe_event_scroll_new(wv, src, ev.time_ms, 0, ev.dx, ev.dy, 0, 0, ev.x, ev.y)) |e| wc.wpe_view_event(wv, e);
+            },
+            else => {},
+        }
+        return 0;
     }
 
     fn failStart(self: *WebDecoder) void {
@@ -1346,6 +1407,7 @@ const WebImpl = if (web_enabled) struct {
     }
 } else struct {
     pub fn quitLoop(_: *anyopaque) void {}
+    pub fn enqueuePointer(_: *WebDecoder, _: u8, _: f64, _: f64, _: u32, _: u32, _: f64, _: f64) void {}
     pub fn threadMain(self: *WebDecoder) void {
         self.markState(false, true);
     }
@@ -1368,9 +1430,11 @@ pub const VideoDecoder = union(enum) {
         allow_dmabuf: bool,
         pref_dec: []const u8,
         hints: vk_video.DmabufHints,
+        web_w: u32,
+        web_h: u32,
     ) !VideoDecoder {
         if (pg.isWebPackage(path)) {
-            return .{ .web = try WebDecoder.open(gpa, path, 1920, 1080) };
+            return .{ .web = try WebDecoder.open(gpa, path, web_w, web_h) };
         }
         const force_cuda = std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec");
         const target_vendor = vk_video.resolveTargetVendorId(if (va.explicit_node) va.nodeSlice() else "", hints.main_dev, va.vendor_id);
@@ -1385,6 +1449,13 @@ pub const VideoDecoder = union(enum) {
         }
         return .{ .ffmpeg = try FfmpegVideo.open(gpa, path, vk, va, fps_limit, allow_sw, rgb_policy, force_rgb_compositor, allow_vk, allow_dmabuf, pref_dec, hints, false, target_vendor) };
     }
+    pub fn sendPointer(self: *VideoDecoder, kind: u8, x: f64, y: f64, button: u32, time_ms: u32, dx: f64, dy: f64) void {
+        switch (self.*) {
+            .web => |d| d.sendPointer(kind, x, y, button, time_ms, dx, dy),
+            else => {},
+        }
+    }
+
     pub fn readbackVkFrame(self: *VideoDecoder) ?[]const u8 {
         return switch (self.*) {
             .vk_h264 => |v| v.readbackLastFrame(),

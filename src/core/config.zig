@@ -239,6 +239,7 @@ pub const Config = struct {
     mute: bool = true,
     refresh_matched_pacing: bool = false,
     web_enabled: bool = true,
+    web_interactive: bool = true,
     threert_binary: []const u8 = "",
     threert_runtime: []const u8 = "",
     software_decode_fallback: bool = true,
@@ -619,6 +620,7 @@ pub const Config = struct {
         .{ .sec = .media, .key = "mute", .fname = "mute" },
         .{ .sec = .media, .key = "refresh_matched_pacing", .fname = "refresh_matched_pacing" },
         .{ .sec = .media, .key = "web_enabled", .fname = "web_enabled" },
+        .{ .sec = .media, .key = "web_interactive", .fname = "web_interactive" },
         .{ .sec = .media, .key = "threert_binary", .fname = "threert_binary" },
         .{ .sec = .media, .key = "threert_runtime", .fname = "threert_runtime" },
         .{ .sec = .media, .key = "software_decode_fallback", .fname = "software_decode_fallback" },
@@ -856,11 +858,12 @@ pub const Config = struct {
         try w.print("vsync = {}\n\n[media]\n", .{self.vsync});
         try writeTomlKvStr(w, "hardware_decode", self.hardware_decode);
         try writeTomlKvStr(w, "preferred_decoder", self.preferred_decoder);
-        try w.print("video_fps_limit = {d}\nmute = {}\nrefresh_matched_pacing = {}\nweb_enabled = {}\nsoftware_decode_fallback = {}\n", .{
+        try w.print("video_fps_limit = {d}\nmute = {}\nrefresh_matched_pacing = {}\nweb_enabled = {}\nweb_interactive = {}\nsoftware_decode_fallback = {}\n", .{
             self.video_fps_limit,
             self.mute,
             self.refresh_matched_pacing,
             self.web_enabled,
+            self.web_interactive,
             self.software_decode_fallback,
         });
         try writeTomlKvStr(w, "video_vaapi", self.video_vaapi);
