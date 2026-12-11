@@ -60,7 +60,7 @@
 |---|---|---|
 | `status` | `{}` | 返回守护进程全局状态、后端、主输出、各通道 `channels[]` 帧率/丢帧/`is_dmabuf`/解码路径与暂停原因 |
 | `outputs` | `{}` | 枚举全部输出设备、`connected`、分辨率模式与所属频道状态 |
-| `set_wallpaper` | `path`, `output?`, `fit?`, `zoom?`, `offset_x?`, `offset_y?`, `rotation?`, `brightness?`, `layer?`, `pin?`, `clear_static?` | 在单路或全部输出上立即应用壁纸（可附带 `layer` 热切换 `bottom`/`background`） |
+| `set_wallpaper` | `path`, `output?`, `fit?`, `zoom?`, `offset_x?`, `offset_y?`, `rotation?`, `brightness?`, `paper_filter?`, `filter_intensity?`, `layer?`, `pin?`, `clear_static?` | 在单路或全部输出上立即应用壁纸（可附带 `layer` 热切换 `bottom`/`background` 及纸质滤镜参数） |
 | `next` | `output?` | 切换到播放列表或目录中的下一项 |
 | `pause` | `output?` | 暂停壁纸播放 |
 | `resume` | `output?` | 恢复壁纸播放（Zig 枚举名 `resume_play`，线上传输名 `"resume"`） |
@@ -97,7 +97,7 @@
 
 | 方法 | 主要参数 | 说明 |
 |---|---|---|
-| `set_output_transform` | `output`, `fit?`, `zoom?`, `offset_x?`, `offset_y?`, `rotation?`, `brightness?` | 实时调整单个显示器的适配、旋转与亮度（即刻生效于渲染线程） |
+| `set_output_transform` | `output`, `fit?`, `zoom?`, `offset_x?`, `offset_y?`, `rotation?`, `brightness?`, `paper_filter?`, `filter_intensity?` | 实时调整单个显示器的适配、旋转、亮度与纸质滤镜（即刻生效于渲染线程） |
 | `save_config` | `{}` | 以保留注释的方式将运行期全部变更原子写入 `config.toml` |
 | `get_media_options` | `id` 或 `path` | 查询单条媒体的独立播放设置覆盖 |
 | `set_media_options` | `id` 或 `path`, `fit?`, `zoom?`, ... | 保存单条媒体的独立适配参数 |

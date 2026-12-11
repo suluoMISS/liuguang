@@ -99,7 +99,7 @@ liuguang wayland-caps
 
 # 2. 准备个人配置
 mkdir -p ~/.config/liuguang
-cp /usr/share/doc/liuguang/example.toml ~/.config/liuguang/config.toml
+cp /etc/liuguang/config.toml ~/.config/liuguang/config.toml
 liuguang check-config ~/.config/liuguang/config.toml
 
 # 3. 启用用户级 systemd 服务
@@ -119,7 +119,7 @@ systemctl --user status liuguang.service
 sudo cp config/example.toml /etc/liuguang/config.toml
 sudo liuguang check-config /etc/liuguang/config.toml
 
-# 2. 启用系统级 systemd 服务（systemd/system/liuguang.service）
+# 2. 启用系统级 systemd 服务（packaging/liuguang.service，安装包会自动安装至 /usr/lib/systemd/system/liuguang.service）
 sudo systemctl daemon-reload
 sudo systemctl enable --now liuguang.service
 ```

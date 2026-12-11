@@ -1,4 +1,4 @@
-# 命令行使用手册（v0.4.1）
+# 命令行使用手册（v0.4.2）
 
 **流光（Liuguang）** 安装后包含三个纯 Zig 静态构建的核心可执行文件：
 1. `liuguang` — 后台动态壁纸守护进程与配置检查工具
@@ -28,7 +28,7 @@
 # 查看当前 Wayland 合成器对 wlr-layer-shell / dma-buf / fractional-scale / foreign-toplevel 的支持度
 liuguang wayland-caps
 
-# 校验证书与配置文件语法及路径越界守卫
+# 校验配置文件语法、字段范围与路径越界守卫
 liuguang check-config ~/.config/liuguang/config.toml
 
 # 独立 CLI 直出图片或视频到指定输出（不依赖/不冲突后台守护进程，可多实例并存）
@@ -66,7 +66,7 @@ liuguang --backend mock --headless --socket /tmp/liuguang.sock
 | `lang` | `liuguangctl lang [get\|system\|zh-Hans\|en-US]` | 查看或设置 CLI / TUI / GUI / Daemon 全局语言偏好（写入 `prefs.toml`） |
 | `tui` | `liuguangctl tui` / `liuguangctl tui --dump 120x36` | 打开原生 ANSI/SGR 交互控制台 |
 
-### `status` 典型输出示例（v0.4.1 Vulkan Video 零拷贝）
+### `status` 典型输出示例（v0.4.2 Vulkan Video 零拷贝）
 
 ```text
 状态:       Playing (来源: playlist, 后端: wayland, 解码: vulkan:h264(dmabuf-xrgb))
@@ -88,8 +88,9 @@ liuguang-gui
 liuguang-gui --open-page settings
 liuguang-gui --show-shortcuts
 
-# 关闭合成器毛玻璃（若部分驱动存在视觉兼容问题）
-liuguang-gui --no-frosted-glass
+# 切换液态玻璃或合成器毛玻璃（liquid_glass 默认开启，frosted_glass 默认关闭）
+liuguang-gui --no-liquid-glass
+liuguang-gui --frosted-glass
 ```
 
 全部图形界面命令行开关与快捷键参见 [docs/GUI.md](GUI.md)。

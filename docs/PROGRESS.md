@@ -12,6 +12,15 @@
 
 ---
 
+## v0.4.2 更新清单
+
+- **纸质滤镜（宣纸 / 棉纸 / 细颗粒）与强度调节**：新增输出级 `paper_filter`（`none` / `xuan` / `cotton` / `grain`）与 `filter_intensity`（`0.0..=1.0`），提供 Vulkan `nv12_bgra.comp` 计算着色器与 CPU 静态图双路径（VA-API/软解路径无法运行时显式置 `filter_bypassed` 标记），GUI 详情页新增四档选项片与强度滑杆，IPC `set_wallpaper` / `set_output_transform` 支持下发并持久化。
+- **WPE 网页壁纸与点击交互（`-Dweb=true`）**：含 `index.html` 的目录包扫描为单条 `kind=web` 条目，由 `zui-kit` WPE 离屏渲染直出 DMA-BUF；支持原生输出分辨率呈现、指针点击交互（`[media].web_interactive`）与 systemd 加固沙箱兼容。
+- **ThreeRT 3D 壁纸（外置 sidecar）**：含 `scene.js` 的目录包识别为 `kind=three`，按需拉起外置 `threert-wallpaper` sidecar 独占输出渲染并联动暂停/恢复/超时卸载（`SIGSTOP`/`SIGCONT`/`SIGTERM`）与自动回收重启；打包时可通过 `THREE_RT_SRC` 一并构建捆绑。
+- **GUI 动效与安全加固**：新增页面转场、媒体库卡片错峰入场与 hover/press 微交互（`Prefs.animations` 默认开启、设置页可关闭）；收紧 IPC Socket 权限至 `0600` 并加固原子写入与图像尺寸边界校验；同步产出 Arch / DEB / RPM / 源码与通用二进制 tarball 全量发行版资产。
+
+---
+
 ## v0.4.1 更新清单
 
 - **GUI 设置实时生效与布局重构**：移除"保存 / 重新读取配置 / 应用设置"按钮行，所有开关、步进、下拉与输入框失焦/回车即刻下发并原子写回配置；将宽文本 `VA-API 节点` 输入框重构为自动扫描 `/dev/dri/renderD*` 与 GPU 厂商标签的对齐下拉框。
@@ -51,14 +60,3 @@
 1. **Vulkan Video HEVC / AV1 原生直解路径**：在现有 `vk_video.zig` 管线基础上进一步为 HEVC 与 AV1 接入纯 Zig 解析与硬件直解，摆脱高编码格式的 FFmpeg `AVVkFrame` 中转。
 2. **多屏异步独立转场**：进一步优化跨异构刷新率（如 165Hz 内屏 + 60Hz 外屏）并发转场时的零阻塞帧时钟隔离。
 3. **动态交互与音频频谱插件扩展**：在不增加守护进程基准显存的前提下，探讨可选低开销着色器预设与媒体元信息增强。
-
-## 0.4.1 增量：纸质滤镜 / Web 壁纸 / GUI 动效
-
-- 纸质滤镜三档（宣纸/棉纸/细颗粒）+ 强度，Vulkan 着色器与 CPU 静态图双路径，
-  每输出持久化，VA-API/软件路径显式 bypass 标记。
-- Web 壁纸薄桥（`-Dweb=true` 可选构建）：目录包（index.html）→ WPE 离屏渲染 →
-  dmabuf 呈现；虚拟屏实测动画包 ~60fps、静态包正确。
-- GUI 动效全套（页面转场 + 卡片入场 stagger + hover/press 微交互），
-  `Prefs.animations` 默认开、设置页可关。
-- 门禁 `scripts/ci.sh` 全绿（fmt + zero-copy lint + 全模块测试 + 四构型矩阵）；
-  Web 构型另以 `-Dweb=true` 单独构建测试通过。

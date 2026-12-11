@@ -1,6 +1,6 @@
 # 配置指南（v0.4.2）
 
-**流光（Liuguang）** 使用 TOML 格式配置文件。完整带注释模板位于仓库 [config/example.toml](../config/example.toml)（安装后同步在 `/usr/share/doc/liuguang/example.toml`）。
+**流光（Liuguang）** 使用 TOML 格式配置文件。完整带注释模板位于仓库 [config/example.toml](../config/example.toml)（安装后默认部署至 `/etc/liuguang/config.toml`）。
 
 ## 配置文件路径与优先级
 
@@ -63,6 +63,10 @@ scripts/gen-outputs-config.sh
 | `hdr_peak_nits` | `u32` | `1000` | HDR 母版峰值亮度参考（`100..=10000`） |
 | `hdr_reference_white_nits` | `u32` | `100` | SDR 白点映射亮度（`50..=500`） |
 | `hdr_desaturation` | `f64` | `1.0` | 高光去饱和强度（`0.0..=2.0`） |
+| `web_enabled` | `bool` | `true` | 是否允许播放 `kind=web` 网页壁纸包（需以 `-Dweb=true` 构建） |
+| `web_interactive` | `bool` | `true` | 是否允许网页壁纸在光标区域接管点击交互（见下文说明） |
+| `threert_binary` | `string` | `""` | 外置 `threert-wallpaper` 可执行文件路径（留空则查找同目录兄弟文件） |
+| `threert_runtime` | `string` | `""` | ThreeRT `runtime.js` 路径（留空则查找 sidecar 同目录 `runtime.js`） |
 | `allowed_roots` | `[]string` | `[]` | IPC `set_wallpaper` 允许访问的额外根目录白名单 |
 
 ### `[performance]` — 缓存与 7 维让路策略
@@ -136,6 +140,8 @@ recursive = true
 | `offset_x` / `offset_y` | `f64` | `0.0` | 像素偏移 |
 | `rotation` | `string` | `"0"` | 顺时针旋转角度：`"0"` \| `"90"` \| `"180"` \| `"270"`（兼容无引号数字） |
 | `brightness` | `f64` | `1.0` | 画面亮度倍率（`0.1..=1.5`，支持实时热更新） |
+| `paper_filter` | `string` | `"none"` | 纸质滤镜：`none` \| `xuan`（宣纸）\| `cotton`（棉纸）\| `grain`（细颗粒） |
+| `filter_intensity` | `f64` | `1.0` | 纸质滤镜强度缩放（`0.0..=1.0`） |
 | `fallback_image` | `string` | - | 无播放源或失败时的静态兜底图片 |
 | `media_directory` | `string` | - | 覆盖该输出独立的轮换目录 |
 | `interval_seconds` | `u64` | - | 覆盖该输出独立轮换间隔 |
@@ -167,7 +173,7 @@ sidecar 缺失时 3D 壁纸明确拒绝播放；打包时可用 `THREE_RT_SRC` �
 
 - `web_enabled`（默认 `true`）：关闭后拒绝 kind=web 网页包。
 - `web_interactive`（默认 `true`）：为 true 时网页壁纸接管光标区域点击（可点网页控件），代价是同层下方桌面控件点不到；false 时点击直达桌面。在 niri 上背景层按其 backdrop 规则不可点击，请使用 bottom 层。
-- `paper_filter`（默认 `none`）：纸质滤镜，设在对应输出的 `[[outputs]]` 条目中（或经 GUI 详情页 / IPC `set_output_transform`）。取值 `none` / `xuan`（宣纸）/ `cotton`（棉纸）/ `grain`（细颗粒）。
+- `paper_filter`（默认 `none`）：纸质滤镜，设在对应输出的 `[outputs."<输出名>"]` 段中（或经 GUI 详情页 / IPC `set_output_transform`）。取值 `none` / `xuan`（宣纸）/ `cotton`（棉纸）/ `grain`（细颗粒）。
 - `filter_intensity`（默认 `1.0`）：纸滤镜强度缩放，范围 0.0–1.0。
 
 ## 环境变量速查

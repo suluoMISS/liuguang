@@ -64,7 +64,7 @@ RPM_TOPDIR=/var/tmp/rpm bash scripts/rpm-build.sh   # 指定 _topdir
 
 ### 2.3 构建结构说明（几个不明显但重要的点）
 
-- **`%build` 使用 `zig build -Doptimize=ReleaseFast -Dgui=false`**：无需 Cargo/网络拉取外部 crate，构建过程离线可复现。
+- **`%build` 使用 `zig build -Doptimize=ReleaseFast -Dgui=true`（默认同时附带 `-Dweb=true`，通过 `%bcond_without web` 控制）**：无需 Cargo/网络拉取外部 crate，构建过程离线可复现。
 - **入包内容是白名单**，不是黑名单。仓库里有 `视频/`（2.1 GB 素材）、`.zig-cache/`、`zig-out/`、
   `.audit/`、`.git/` —— 黑名单漏一个就是几个 GB。
 - **`vendor/` 是 npm 方案放的预编译二进制**，与 RPM 构建互不干扰。
@@ -204,6 +204,7 @@ RPM_TOPDIR=/somewhere bash scripts/rpm-build.sh    # 指定 _topdir
 ```
 ~/rpmbuild/RPMS/x86_64/liuguang-0.4.2-1.fc44.x86_64.rpm
 ~/rpmbuild/RPMS/x86_64/liuguangctl-0.4.2-1.fc44.x86_64.rpm
+~/rpmbuild/RPMS/x86_64/liuguang-gui-0.4.2-1.fc44.x86_64.rpm
 ~/rpmbuild/SRPMS/liuguang-0.4.2-1.fc44.src.rpm
 ```
 
@@ -232,7 +233,7 @@ p=$(systemctl show liuguang -p MainPID --value); sha256sum /proc/$p/exe
 
 # 硬解 + 零拷贝
 liuguangctl status | grep -E 'decoder|state'
-#   decoder:    vaapi:vah264dec(dmabuf)
+#   decoder:    vulkan:h264(dmabuf-xrgb)   # 或 vaapi:h264(dmabuf)
 
 # 平面几何（cover 满屏）
 sudo grep -E 'crtc-pos=|src-pos=' /sys/kernel/debug/dri/1/state | head -2

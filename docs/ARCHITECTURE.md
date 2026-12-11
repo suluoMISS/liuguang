@@ -9,7 +9,7 @@
 ```text
 liuguang/
 ├── build.zig / build.zig.zon    # Zig 0.17.1 构建脚本与产物定义（liuguang / liuguangctl / liuguang-gui）
-├── deps/zui/                    #  vendored ZUI + Vulkan 1.3 渲染与 Wayland 窗口基座（只读依赖）
+├── deps/{zui,zui-kit}/           # vendored ZUI + zui-kit（Vulkan 1.3 / Liquid Glass / WPE WebView，只读依赖）
 ├── protocols/{wayland,wlr}/     # Wayland 与 wlr-layer-shell / foreign-toplevel / output-power 协议 XML
 └── src/
     ├── core/                    # 共享基础库（无图形与解码依赖）
@@ -40,7 +40,7 @@ liuguang/
     │   └── tui.zig              # 纯 Zig 原生 ANSI/SGR 5 页终端交互台（无 ncurses/Ratatui 依赖）
     └── gui/                     # 图形控制面板（liuguang-gui）
         ├── main.zig             # ZUI/Vulkan 入口、单实例 flock、ICD 过滤、epoll+eventfd 主循环
-        ├── window.zig           # 窗口事件桥接、字体缩放与合成器毛玻璃（ext-background-effect-v1）
+        ├── window.zig           # 窗口事件桥接、分数缩放（wp_fractional_scale_v1）与合成器毛玻璃（ext-background-effect-v1）
         ├── ui.zig / pages.zig   # Obsidian Crystal 主题渲染与 5 页 UI 布局
         ├── grid.zig / virtual.zig # Mondrian 4/6 列响应网格与 GPU 平滑惯性滚动
         ├── icons.zig / text.zig # 内置矢量图标 + libpng16 + FreeType/HarfBuzz/Fontconfig 文本排印
@@ -122,13 +122,12 @@ v0.4.0 默认（`preferred_decoder = "auto"`）在支持 Vulkan Video 的显卡�
 - **GUI 可见优先调度（`src/gui/pages.zig` + `ipc_worker.zig`）**：滚动媒体库时先将可视区域卡片反向压入 LIFO 队列，再补充前后缓冲区，确保视口左上角首选卡片优先显示；超时或失败自动标记 `.thumb_failed` 并在约 `1.2s` 后触发退避重试。
 - **零唤醒空闲**：`liuguang-gui` 与 `liuguang` 均基于 `core.loop` 的 `epoll + eventfd + signalfd` 构建，在静止显示或待机界面下 CPU 占用稳定接近 **0%**。
 
-## 纸质滤镜、Web 壁纸与界面动画（0.4.1 增量）
+## 6. 纸质滤镜、Web 壁纸与界面动画（v0.4.2）
 
 - **纸质滤镜**（`paper_filter = none|xuan|cotton|grain` + `filter_intensity`，每输出独立）：
   参数表在 `src/core/config.zig`（`PaperParams`/`paperParamsFor`）。Vulkan 路径在
   `nv12_bgra.comp` 着色器内完成（push 常量扩展，intensity≈0 与原始转换一致）；
   静态图走 CPU 镜像 `applyPaperFilterBgr0`（`src/daemon/media.zig`，两行环形缓冲，
-
   零拷贝 lint 约束下不做整图拷贝）。VA-API/软件视频路径无法跑滤镜时置
   `paperBypassed` 标记而非静默假装。GUI 详情页有四档选项片 + 强度滑杆，
   IPC `set_wallpaper`/`set_output_transform` 接受两键并持久化。
@@ -141,7 +140,8 @@ v0.4.0 默认（`preferred_decoder = "auto"`）在支持 Vulkan Video 的显卡�
 - **GUI 动效**：`Prefs.animations`（默认开、设置页可关）驱动页面转场
   （tag 900 组 translation+opacity）、库卡片入场 stagger/hover lift/press tone，
   全部复用 zui `Scene.animate`（同滚动 glide 机制），关闭时不建组不建轨道。
-## ThreeRT 3D 壁纸（0.4.2 增量，sidecar）
+
+## 7. ThreeRT 3D 壁纸（v0.4.2，sidecar）
 
 ThreeRT（three.js WebGPU 离线运行时）以**外置 sidecar 进程**集成：流光不链接其库、
 不跑它的 JS，只负责启停与暂停。含 `scene.js` 的自包含包目录在扫描期发为单条

@@ -10,15 +10,14 @@ src/
 ├── daemon/      # 守护进程：Vulkan Video H.264 硬解、SPIR-V 计算、DMA-BUF、VA-API/FFmpeg、Wayland/DRM-KMS、7 维策略
 ├── ctl/         # liuguangctl CLI 与原生 ANSI/SGR 5 页 TUI
 └── gui/         # ZUI + Vulkan 1.3 Obsidian Crystal 控制面板
-deps/zui/        # 内嵌 ZUI GUI 框架（请勿直接修改）
-protocols/       # Wayland 与 wlr 协议 XML 声明
-config/          # config/example.toml 示例配置
-systemd/         # user 与 system 人格 systemd unit 模板
-packaging/       # Arch PKGBUILD、Debian 脚本、RPM spec、Nix flake 与图标资源
+deps/{zui,zui-kit}/ # 内嵌 ZUI / zui-kit GUI 与 WPE 图形基座（请勿直接修改）
+protocols/          # Wayland 与 wlr 协议 XML 声明
+config/             # config/example.toml 示例配置
+packaging/          # systemd 单元模板（liuguang.service / liuguang-user.service）、Arch PKGBUILD、Debian 脚本、RPM spec、Nix flake 与图标资源
 scripts/         # CI 门禁、发布自检、E2E 与输出配置生成器
 ```
 
-> ⚠️ **重要约定**：`deps/zui/` 为上游同步的内置图形库目录，常规业务 PR 与功能开发请勿直接修改 `deps/zui/`；确需改动 UI 框架请单独说明原因。
+> ⚠️ **重要约定**：`deps/zui/` 与 `deps/zui-kit/` 为上游同步的内置图形库目录，常规业务 PR 与功能开发请勿直接修改；确需改动 UI 框架请单独说明原因。
 
 ## 提交前必检门禁
 
@@ -46,7 +45,7 @@ bash scripts/build-release.sh
    - 保持视频帧从硬解池直接进入 DMA-BUF 导出，禁止在热路径引入整帧 CPU `memcpy` 或大对象高频堆分配；
    - 新增代码必须通过 `zig build check` 中内置的零拷贝 AST 静态检查。
 2. **显式错误处理与路径安全**：
-   - IPC 输入的文件路径必须经过 `src/core/pathguard.zig` 与 `[[library]]` / `allowed_roots` 校验边界；
+   - IPC 输入的文件路径必须经过 `src/core/pathguard.zig` 与 `[library]` / `allowed_roots` 校验边界；
    - 避免未检查的 `catch unreachable`，确保异常硬件或合成器能力缺失时优雅降级（如 Vulkan Video → VA-API → FFmpeg 软解）。
 3. **双语国际化和用户配置保护**：
    - 所有面向用户的新增 CLI/TUI/GUI 文案应通过 `src/core/locale.zig` 提供 **简体中文（`zh-Hans`）** 与 **英文（`en-US`）** 双语词条；

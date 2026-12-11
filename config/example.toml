@@ -43,6 +43,10 @@ hdr_tonemap = "auto"               # 生效：HDR10/HLG 转 SDR 的曲线 auto|h
 hdr_peak_nits = 1000               # 生效：素材母版峰值亮度（100..=10000）；越大高光压得越多
 hdr_reference_white_nits = 100     # 生效：SDR 白点对应的 HDR 亮度（50..=500）；100 = BT.2408 推荐
 hdr_desaturation = 1.0             # 生效：高光去饱和强度（0.0..=2.0）；1.0 保留色相、2.0 接近 ffmpeg 默认（较灰）
+# web_enabled = true               # 是否允许 kind=web 网页壁纸包（需以 -Dweb=true 构建）
+# web_interactive = true           # true 时允许网页壁纸在光标区域接管点击交互
+# threert_binary = ""              # 外置 threert-wallpaper 路径（留空查找同目录兄弟文件）
+# threert_runtime = ""             # ThreeRT runtime.js 路径（留空查找 binary 同目录 runtime.js）
 
 [performance]
 preload_next = true             # 生效（2026-10-20）：轮换后预解码"下一张"，命中即跳过同步解码
@@ -127,6 +131,8 @@ offset_y = 0.0                  # 输出像素
 # fallback_image = "/srv/wallpapers/fallback.png"  # 缺省不设后备图
 # rotation = "90"               # "0" | "90" | "180" | "270"（顺时针）
 # brightness = 1.0              # 亮度倍率 0.1..=1.5（1.0 = 原始，实时生效）
+# paper_filter = "none"         # 纸质滤镜：none | xuan | cotton | grain
+# filter_intensity = 1.0        # 纸质滤镜强度 0.0..=1.0
 # media_directory = "/srv/media2" # 本输出独立播放列表目录（缺省 slideshow.directory）
 # interval_seconds = 300        # 本输出独立轮换间隔
 # order = "sequential"          # 本输出独立顺序：sequential | shuffle
@@ -142,7 +148,7 @@ fallback_image = "/srv/wallpapers/fallback.png"
 
 # --- IPC / 运行时 ---
 [ipc]
-socket_path = "/run/liuguang/control.sock"   # 控制 socket（0660 + peer credential）
+socket_path = "/run/liuguang/control.sock"   # 控制 socket（0600 + peer credential）
 
 [runtime]
 state_file = "/var/lib/liuguang/state.json"  # 运行状态持久化

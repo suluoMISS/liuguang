@@ -56,6 +56,8 @@ bash scripts/build-gui.sh --release
 | `-Dgui=bool` | `bool` | `true` | 是否编译 `liuguang-gui`（`false` 可跳过 freetype/harfbuzz/fontconfig/xkb/png 依赖） |
 | `-Ddaemon=bool` | `bool` | `true` | 是否编译 `liuguang` |
 | `-Dctl=bool` | `bool` | `true` | 是否编译 `liuguangctl` |
+| `-Dweb=bool` | `bool` | `false` | 是否为守护进程启用 WPE WebKit 离屏网页壁纸支持（需系统提供 `wpe-webkit-2.0`） |
+| `-Dzui-dir=<path>` | `string` | `""` | 可选覆盖内置 `deps/zui` 目录（等价于环境变量 `LIUGUANG_ZUI_DIR`） |
 
 ---
 
@@ -106,7 +108,7 @@ kill "$DPID"
 
 ## 4. 关键开发约定
 
-1. **只读依赖目录**：`deps/zui/` 与 `protocols/` 除非显式同步上游框架或协议 XML，否则禁止在业务提交中修改。
+1. **只读依赖目录**：`deps/zui/`、`deps/zui-kit/` 与 `protocols/` 除非显式同步上游框架或协议 XML，否则禁止在业务提交中修改。
 2. **Wayland 协议绑定**：`build.zig` 在构建期自动调用 `wayland-scanner` 将 `protocols/{wayland,wlr}/*.xml` 生成 C/Zig 绑定并编入静态产物。
 3. **Vulkan 校验层调试**：调试 `vk_video.zig` 或 `src/gui/` 时，在确保已安装 `vulkan-validation-layers` 的机器上运行：
    ```bash

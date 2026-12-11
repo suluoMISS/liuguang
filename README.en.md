@@ -22,7 +22,8 @@ Zero-copy live wallpaper engine for Linux — Wayland layer-shell & headless DRM
 
 - **Native Vulkan Video Zero-Copy**: In-tree H.264 parser, MP4 demuxer, and `VK_KHR_video_decode_h264` decoder (supporting both `COINCIDE` and `DISTINCT` DPB layouts) feed a SPIR-V compute shader (`nv12_bgra.spv`) and a 2→3 slot DMA-BUF export pool directly to the compositor. Lazy-loaded `VA-API` (with VPP RGB promotion) and `FFmpeg` (HEVC/AV1/VP9/HDR) serve as fallbacks.
 - **Wayland & Headless DRM/KMS**: Renders via `zwlr_layer_shell_v1` (with live `bottom` / `background` layer switching, fractional scaling, and GPU transitions) or directly to DRM/KMS without a compositor. Includes a stateless `liuguang show` CLI that runs concurrently without socket conflicts.
-- **ZUI 0.1.2 + zui-kit + Vulkan 1.3 Liquid Glass GUI**: `liuguang-gui` renders on the 240Hz demand-paged scene engine with full `zui-kit` **Vulkan Liquid Glass** real-time refraction (floating library capsule, merged headerbar control group, interactive FPS pill, translucent optical overlays, and progressive scroll-edge blur), a **`Ctrl+K` command & wallpaper palette**, live atomic `config.toml` updates, and a toggleable Settings switch (`--liquid-glass` / `--no-liquid-glass`); `liuguangctl tui` offers a 5-page ANSI/SGR interface over SSH or headless hosts.
+- **ZUI 0.1.2 + zui-kit + Vulkan 1.3 Liquid Glass GUI**: `liuguang-gui` renders on the 240Hz demand-paged scene engine with full `zui-kit` **Vulkan Liquid Glass** real-time refraction (floating library capsule, merged headerbar control group, interactive FPS pill, translucent optical overlays, and progressive scroll-edge blur), toggleable interface animations (`Prefs.animations`), a **`Ctrl+K` command & wallpaper palette**, live atomic `config.toml` updates, and toggleable Liquid Glass / frosted glass switches; `liuguangctl tui` offers a 5-page ANSI/SGR interface over SSH or headless hosts.
+- **Paper Filters, Web & 3D Wallpapers**: Supports per-output `xuan` / `cotton` / `grain` paper filters with adjustable intensity (`paper_filter` + `filter_intensity`), optional `-Dweb=true` WPE offscreen web wallpapers with pointer interaction (`web_interactive`), and ThreeRT 3D scene wallpapers via an optional external `threert-wallpaper` sidecar.
 - **7-Way Yield Policy with 0-VRAM Snapshots**: Automatically pauses on fullscreen apps, maximized windows, display off, running games, battery power, CPU pressure, or high VRAM usage — freezing a 0-VRAM static snapshot before unloading GPU decoders.
 - **Compact Static Binaries**: Stripped `ReleaseFast` builds total `~2.36 MB` (`liuguang` `1.15 MB`, `liuguang-gui` `0.86 MB`, `liuguangctl` `0.35 MB`) with zero Rust, GStreamer, GTK4, `libdbus`, or Ratatui dependencies.
 
@@ -94,7 +95,7 @@ zig build -Doptimize=ReleaseFast
 
 ```bash
 mkdir -p ~/.config/liuguang
-cp /usr/share/doc/liuguang/example.toml ~/.config/liuguang/config.toml
+cp /etc/liuguang/config.toml ~/.config/liuguang/config.toml
 liuguang check-config ~/.config/liuguang/config.toml
 systemctl --user enable --now liuguang.service
 ```
@@ -115,9 +116,11 @@ Documentation in `docs/` (Chinese) covers every subsystem in detail:
 - [docs/USAGE.md](docs/USAGE.md) — `liuguang` / `liuguangctl` / `liuguang-gui` CLI reference
 - [docs/CONFIGURATION.md](docs/CONFIGURATION.md) — Full `config.toml` schema & environment variables
 - [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) — Dependencies, systemd user & DRM seat services
+- [docs/GUI.md](docs/GUI.md) & [docs/TUI.md](docs/TUI.md) — Graphical panel & ANSI terminal UI guide
 - [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) — Zig modules, Vulkan Video & Wayland/DRM internals
 - [docs/IPC_PROTOCOL.md](docs/IPC_PROTOCOL.md) — Unix socket NDJSON protocol (32 methods)
 - [docs/VERIFICATION.md](docs/VERIFICATION.md) & [docs/PROGRESS.md](docs/PROGRESS.md) — CI gates, benchmarks & changelog
+- [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines
 
 ## License
 
