@@ -249,7 +249,7 @@ const SubClient = struct {
     }
 };
 const help_text_zh =
-    \\liuguang-gui 0.4.1 — 流光控制面板 (ZUI / Vulkan 1.3)
+    "liuguang-gui " ++ core.version ++ " — 流光控制面板 (ZUI / Vulkan 1.3)\n" ++
     \\
     \\用法:
     \\  liuguang-gui [--persona auto|user|system] [--lang system|zh-Hans|en-US]
@@ -260,9 +260,9 @@ const help_text_zh =
     \\               [--scroll-y PX] [--dump-layout PATH] [--demo-prepare ITEM]
     \\               [--demo-apply ITEM] [--self-test]
     \\
-;
+    ;
 const help_text_en =
-    \\liuguang-gui 0.4.1 — Liuguang Control Panel (ZUI / Vulkan 1.3)
+    "liuguang-gui " ++ core.version ++ " — Liuguang Control Panel (ZUI / Vulkan 1.3)\n" ++
     \\
     \\Usage:
     \\  liuguang-gui [--persona auto|user|system] [--lang system|zh-Hans|en-US]
@@ -273,7 +273,7 @@ const help_text_en =
     \\               [--scroll-y PX] [--dump-layout PATH] [--demo-prepare ITEM]
     \\               [--demo-apply ITEM] [--self-test]
     \\
-;
+    ;
 pub fn main(init: std.process.Init) !u8 {
     const gpa = init.gpa;
     const argv = try init.minimal.args.toSlice(init.arena.allocator());

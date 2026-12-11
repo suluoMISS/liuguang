@@ -25,7 +25,7 @@ fn writeFd(fd: i32, data: []const u8) void {
     }
 }
 const help_text_zh =
-    \\liuguangctl 0.4.1 — 流光控制端 CLI
+    "liuguangctl " ++ core.version ++ " — 流光控制端 CLI\n" ++
     \\
     \\用法:
     \\  liuguangctl [--socket PATH] [--persona auto|user|system] [--media-dir DIR]
@@ -50,9 +50,9 @@ const help_text_zh =
     \\  lang [get|system|zh-Hans|en-US]      查看或切换 CLI/TUI/GUI 界面语言
     \\  tui                                  打开终端交互控制台（SSH/无桌面友好）
     \\
-;
+    ;
 const help_text_en =
-    \\liuguangctl 0.4.1 — Liuguang Control CLI
+    "liuguangctl " ++ core.version ++ " — Liuguang Control CLI\n" ++
     \\
     \\Usage:
     \\  liuguangctl [--socket PATH] [--persona auto|user|system] [--media-dir DIR]
@@ -77,7 +77,7 @@ const help_text_en =
     \\  lang [get|system|zh-Hans|en-US]      Show or switch CLI/TUI/GUI interface language
     \\  tui                                  Open terminal dashboard (SSH/headless friendly)
     \\
-;
+    ;
 fn helpText(lang: Lang) []const u8 {
     return loc.pick(lang, help_text_zh, help_text_en);
 }

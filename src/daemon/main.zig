@@ -3455,8 +3455,7 @@ pub fn main(init: std.process.Init) !u8 {
     };
     const lang = core.locale.resolve(lang_arg, saved_locale, init.environ_map);
     if (want_help) {
-        const msg = core.locale.pick(lang,
-            \\liuguang 0.4.1 — 零拷贝 Wayland / DRM 动态壁纸守护进程
+        const msg = core.locale.pick(lang, "liuguang " ++ core.version ++ " — 零拷贝 Wayland / DRM 动态壁纸守护进程\n" ++
             \\用法:
             \\  liuguang [--backend auto|wayland|drm|mock] [--persona auto|user|system]
             \\           [--layer bottom|background] [--namespace NAME]
@@ -3468,8 +3467,7 @@ pub fn main(init: std.process.Init) !u8 {
             \\                [--fit cover|contain|stretch|center] [--zoom N] [--offset-x N]
             \\                [--offset-y N] [--rotation 0|90|180|270] [--brightness 0.1..1.5]
             \\
-        ,
-            \\liuguang 0.4.1 — Zero-copy Wayland / DRM live wallpaper daemon
+        , "liuguang " ++ core.version ++ " — Zero-copy Wayland / DRM live wallpaper daemon\n" ++
             \\Usage:
             \\  liuguang [--backend auto|wayland|drm|mock] [--persona auto|user|system]
             \\           [--layer bottom|background] [--namespace NAME]
