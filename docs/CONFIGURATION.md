@@ -63,10 +63,6 @@ scripts/gen-outputs-config.sh
 | `hdr_peak_nits` | `u32` | `1000` | HDR 母版峰值亮度参考（`100..=10000`） |
 | `hdr_reference_white_nits` | `u32` | `100` | SDR 白点映射亮度（`50..=500`） |
 | `hdr_desaturation` | `f64` | `1.0` | 高光去饱和强度（`0.0..=2.0`） |
-| `web_enabled` | `bool` | `true` | 是否允许播放 `kind=web` 网页壁纸包（需以 `-Dweb=true` 构建） |
-| `web_interactive` | `bool` | `true` | 是否允许网页壁纸在光标区域接管点击交互（见下文说明） |
-| `threert_binary` | `string` | `""` | 外置 `threert-wallpaper` 可执行文件路径（留空则查找同目录兄弟文件） |
-| `threert_runtime` | `string` | `""` | ThreeRT `runtime.js` 路径（留空则查找 sidecar 同目录 `runtime.js`） |
 | `allowed_roots` | `[]string` | `[]` | IPC `set_wallpaper` 允许访问的额外根目录白名单 |
 
 ### `[performance]` — 缓存与 7 维让路策略
@@ -154,25 +150,8 @@ recursive = true
 
 ---
 
-### ThreeRT 3D 壁纸（`[media]`）
-
-含 `scene.js` 的自包含包目录会被识别为 3D 壁纸（kind=three），由外置
-`threert-wallpaper` sidecar 呈现（流光只管启停/暂停）。两个可选键指定
-sidecar 位置，留空则找 `liuguang` 同目录的兄弟文件：
-
-```toml
-threert_binary = "/usr/bin/threert-wallpaper"   # 默认同目录兄弟文件
-threert_runtime = "/usr/share/liuguang/runtime.js"  # 默认 binary 同目录 runtime.js
-```
-
-sidecar 缺失时 3D 壁纸明确拒绝播放；打包时可用 `THREE_RT_SRC` 环境变量让
-`scripts/build-release.sh` 自动构建并捆绑 sidecar + runtime.js。
-构建期 `-Dweb=true` 的 WPE Web 壁纸与本节无关（那是 webpage 包，kind=web）。
-
 相关 `[media]` / 输出级键：
 
-- `web_enabled`（默认 `true`）：关闭后拒绝 kind=web 网页包。
-- `web_interactive`（默认 `true`）：为 true 时网页壁纸接管光标区域点击（可点网页控件），代价是同层下方桌面控件点不到；false 时点击直达桌面。在 niri 上背景层按其 backdrop 规则不可点击，请使用 bottom 层。
 - `paper_filter`（默认 `none`）：纸质滤镜，设在对应输出的 `[outputs."<输出名>"]` 段中（或经 GUI 详情页 / IPC `set_output_transform`）。取值 `none` / `xuan`（宣纸）/ `cotton`（棉纸）/ `grain`（细颗粒）。
 - `filter_intensity`（默认 `1.0`）：纸滤镜强度缩放，范围 0.0–1.0。
 

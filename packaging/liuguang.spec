@@ -12,11 +12,6 @@ License:        MIT
 URL:            https://github.com/suluoMISS/liuguang
 Source0:        %{name}-%{version}.tar.gz
 
-# Web 壁纸（WPE）默认开启；ThreeRT sidecar 默认关（需预构建产物随源码 staged，
-# 由 scripts/rpm-build.sh 以 --with threert 启用）
-%bcond_without web
-%bcond_with threert
-
 # ---- 构建依赖 ------------------------------------------------------------
 # 库由 pkg-config 定位；名字用 pkgconfig(...) 形式，rpm 会自动换算成 -devel 包。
 BuildRequires:  zig >= 0.17.1
@@ -31,9 +26,6 @@ BuildRequires:  pkgconfig(libavcodec)
 BuildRequires:  pkgconfig(libavutil)
 BuildRequires:  pkgconfig(libswscale)
 BuildRequires:  systemd-rpm-macros
-%if %{with web}
-BuildRequires:  pkgconfig(wpe-webkit-2.0)
-%endif
 BuildRequires:  pkgconfig(freetype2)
 BuildRequires:  pkgconfig(harfbuzz)
 BuildRequires:  pkgconfig(fontconfig)
@@ -84,27 +76,12 @@ ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-rpm-global" zig build \
     --prefix out \
     -Doptimize=ReleaseFast \
     -Dgui=true \
-%if %{with web}
-    -Dweb=true \
-%endif
+    -Dgui=false
 
 %install
 install -d %{buildroot}%{_bindir}
 install -m 0755 out/bin/liuguang    %{buildroot}%{_bindir}/liuguang
 install -m 0755 out/bin/liuguangctl %{buildroot}%{_bindir}/liuguangctl
-install -m 0755 out/bin/liuguang-gui %{buildroot}%{_bindir}/liuguang-gui
-install -Dm0644 packaging/liuguang-gui.desktop \
-    %{buildroot}%{_datadir}/applications/liuguang-gui.desktop
-for size in 16 24 32 48 64 128 256 512; do
-    install -Dm0644 packaging/icons/liuguang-$size.png \
-        %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/liuguang.png
-done
-install -Dm0644 packaging/icons/liuguang.svg \
-    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/liuguang.svg
-%if %{with threert}
-install -m 0755 sidecar/threert-wallpaper %{buildroot}%{_bindir}/threert-wallpaper
-install -m 0644 sidecar/runtime.js %{buildroot}%{_bindir}/runtime.js
-%endif
 
 install -d %{buildroot}%{_unitdir}
 # 单元文件里 ExecStart 写的是 /usr/bin/liuguang；RPM 用 %{_bindir} 替换，
@@ -174,10 +151,6 @@ install -d %{buildroot}/srv/wallpapers/videos
 %{_docdir}/liuguang/install-user-session.sh
 %{_docdir}/liuguang/build-gui.sh
 %{_bindir}/liuguang
-%if %{with threert}
-%{_bindir}/threert-wallpaper
-%{_bindir}/runtime.js
-%endif
 %{_unitdir}/liuguang.service
 %{_sysusersdir}/liuguang.conf
 %{_tmpfilesdir}/liuguang.conf
@@ -205,10 +178,6 @@ install -d %{buildroot}/srv/wallpapers/videos
 %changelog
 * Thu Dec 10 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.4.2-1
 - Paper filters (xuan paper, cotton paper, fine grain) via Vulkan compute shader for video and a CPU path for images
-- Web wallpapers through a vendored WPE thin bridge: self-contained packages with full web capability, output-sized rendering, optional pointer forwarding (web_interactive), and package preview thumbnails
-- ThreeRT 3D wallpapers via the official threert-wallpaper sidecar (kind=three), with reliable stop/reap across pauses and switches
-- GUI animations: page transitions, card stagger entrance, hover/press micro-interactions with a preferences toggle; tightened timing in the 0.4.2 wrap-up
-- Security hardening: IPC socket 0600, O_EXCL atomic writes, image dimension overflow guards, overflow-safe MP4 bounds checks
 * Tue Dec 08 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.4.1-1
 - GUI settings now apply live and auto-save atomically without a manual Save button; replace VA-API node input with an aligned DRM render node dropdown and add Wayland layer selector
 - Support live Wayland layer switching (`bottom` / `background`) via `[display].layer`, `liuguangctl layer`, `liuguangctl set --layer`, and daemon `--layer`/`--namespace`

@@ -28,16 +28,13 @@ Fedora 上 RPM 是**原生**方式：`dnf` 会做依赖求解、事务、回滚�
 sudo dnf install rpm-build rpmdevtools zig pkgconf-pkg-config \
     wayland-devel wayland-protocols-devel libdrm-devel libva-devel \
     vulkan-headers ffmpeg-free-devel systemd-rpm-macros \
-    wpewebkit-devel freetype-devel harfbuzz-devel fontconfig-devel \
+    freetype-devel harfbuzz-devel fontconfig-devel \
     libpng-devel libxkbcommon-devel
 ```
 
 > 自 `0.4.0` 起已切换为 Zig (`>= 0.17.1`) 零拷贝引擎，构建与运行不再依赖 Rust/Cargo 或 GStreamer。
 
-> Web 壁纸（WPE）默认开启（spec `%bcond_without web`，需 `wpewebkit-devel`）；
-> ThreeRT sidecar 默认关，设 `THREE_RT_SRC=<ThreeRT checkout>` 后
-> `scripts/rpm-build.sh` 会以 `--with threert` 预构建并随包捆绑
-> `threert-wallpaper` + `runtime.js`。GUI 为独立 `liuguang-gui` 子包。
+> GUI 为独立 `liuguang-gui` 子包。
 
 ### 2.2 构建
 
@@ -64,7 +61,7 @@ RPM_TOPDIR=/var/tmp/rpm bash scripts/rpm-build.sh   # 指定 _topdir
 
 ### 2.3 构建结构说明（几个不明显但重要的点）
 
-- **`%build` 使用 `zig build -Doptimize=ReleaseFast -Dgui=true`（默认同时附带 `-Dweb=true`，通过 `%bcond_without web` 控制）**：无需 Cargo/网络拉取外部 crate，构建过程离线可复现。
+- **`%build` 使用 `zig build -Doptimize=ReleaseFast -Dgui=false`**：无需 Cargo/网络拉取外部 crate，构建过程离线可复现。
 - **入包内容是白名单**，不是黑名单。仓库里有 `视频/`（2.1 GB 素材）、`.zig-cache/`、`zig-out/`、
   `.audit/`、`.git/` —— 黑名单漏一个就是几个 GB。
 - **`vendor/` 是 npm 方案放的预编译二进制**，与 RPM 构建互不干扰。

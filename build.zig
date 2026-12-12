@@ -280,42 +280,14 @@ pub fn build(b: *Build) void {
 
     if (build_daemon) {
         const c_daemon = makeProtoTranslate(b, "src/c_daemon.h", &daemon_protocols, &daemon_hdr_libs, target, optimize);
-        const web_opt = b.option(bool, "web", "Build daemon with WPE WebKit web-wallpaper support (needs wpe-webkit-2.0)") orelse false;
-        const daemon_opts = b.addOptions();
-        daemon_opts.addOption(bool, "web_wallpaper", web_opt);
         const daemon_mod = b.createModule(.{
             .root_source_file = b.path("src/daemon/main.zig"),
             .target = target,
             .optimize = optimize,
             .strip = optimize != .debug,
             .link_libc = true,
-            .imports = &.{
-                .{ .name = "core", .module = core_mod },
-                .{ .name = "c", .module = c_daemon.mod },
-                .{ .name = "daemon_options", .module = daemon_opts.createModule() },
-            },
+            .imports = &.{ .{ .name = "core", .module = core_mod }, .{ .name = "c", .module = c_daemon.mod } },
         });
-        if (web_opt) {
-            const webkit_tc = b.addTranslateC(.{
-                .root_source_file = b.path("deps/zui-kit/src/webview/webkit.h"),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-            });
-            webkit_tc.linkSystemLibrary("wpe-webkit-2.0", .{});
-            webkit_tc.linkSystemLibrary("wpe-platform-2.0", .{});
-            const wpe_mod = b.createModule(.{
-                .root_source_file = b.path("deps/zui-kit/src/webview/wpe.zig"),
-                .target = target,
-                .optimize = optimize,
-                .link_libc = true,
-                .imports = &.{.{ .name = "webkit", .module = webkit_tc.createModule() }},
-            });
-            wpe_mod.linkSystemLibrary("wpe-webkit-2.0", .{});
-            wpe_mod.linkSystemLibrary("wpe-platform-2.0", .{});
-            wpe_mod.linkSystemLibrary("glib-2.0", .{});
-            daemon_mod.addImport("wpekit", wpe_mod);
-        }
         addPkgConfig(b, null, daemon_mod, &daemon_link_libs);
         for (c_daemon.sources) |s| daemon_mod.addCSourceFile(.{ .file = s, .flags = &.{"-std=c11"} });
         if (b.graph.environ_map.get("LIUGUANG_LIBVA_LIB")) |va_lib| daemon_mod.addRPath(.{ .cwd_relative = va_lib });

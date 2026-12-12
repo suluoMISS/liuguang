@@ -10,13 +10,6 @@ const vaapi = @import("vaapi.zig");
 const mp4 = @import("mp4.zig");
 const vk_video = @import("vk_video.zig");
 const cfg = core.config;
-const pg = core.pathguard;
-const daemon_options = @import("daemon_options");
-pub const web_enabled = daemon_options.web_wallpaper;
-
-pub fn webSupported() bool {
-    return web_enabled;
-}
 pub const FfmpegDyn = struct {
     lib_fmt: std.DynLib,
     lib_cod: std.DynLib,
@@ -1040,385 +1033,9 @@ const FfmpegVideo = struct {
         return .{ .fd = shm.fd, .width = w, .height = h, .stride = stride, .size = size };
     }
 };
-/// Web wallpaper decoder: a WPE WebKit view on a headless screen, rendered on
-/// its own GLib-main-loop thread; frames are published as generic DMA-BUF
-/// descriptors (dup'd plane fds) and presented through the existing dmabuf
-/// path. Only compiled in with `zig build -Dweb=true` (needs wpe-webkit-2.0);
-/// otherwise open() fails with error.WebUnsupported.
-pub const WebDecoder = struct {
-    gpa: std.mem.Allocator,
-    thread: ?std.Thread = null,
-    loop: ?*anyopaque = null,
-    view: ?*anyopaque = null,
-    screen: ?*anyopaque = null,
-    quit: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    mutex: std.atomic.Mutex = .unlocked,
-    latest: ?vaapi.VaDrmPrimeDescriptor = null,
-    seq: u64 = 0,
-    taken_seq: u64 = 0,
-    started: bool = false,
-    failed: bool = false,
-    frame_interval_ns: u64 = 8_333_333,
-    uri_buf: [4096]u8 = undefined,
-    uri: [:0]const u8 = &.{},
-    width: u32 = 1920,
-    height: u32 = 1080,
-
-    pub fn open(gpa: std.mem.Allocator, path: []const u8, width: u32, height: u32) !*WebDecoder {
-        if (!web_enabled) return error.WebUnsupported;
-        const self = try gpa.create(WebDecoder);
-        self.* = .{
-            .gpa = gpa,
-            .width = if (width > 0) width else 1920,
-            .height = if (height > 0) height else 1080,
-        };
-        const trimmed = std.mem.trimEnd(u8, path, "/");
-        const uri_slice = std.fmt.bufPrint(&self.uri_buf, "file://{s}/index.html", .{trimmed}) catch |e| {
-            gpa.destroy(self);
-            return e;
-        };
-        self.uri_buf[uri_slice.len] = 0;
-        self.uri = self.uri_buf[0..uri_slice.len :0];
-        self.thread = std.Thread.spawn(.{}, WebImpl.threadMain, .{self}) catch |e| {
-            gpa.destroy(self);
-            return e;
-        };
-        const deadline = core.loop.monoNs() + 5 * std.time.ns_per_s;
-        while (core.loop.monoNs() < deadline) {
-            self.lock();
-            const done = self.started or self.failed;
-            self.unlock();
-            if (done) break;
-            nap(10 * std.time.ns_per_ms);
-        }
-        self.lock();
-        const ok = self.started and !self.failed;
-        self.unlock();
-        if (!ok) {
-            self.deinit();
-            return error.WebStartFailed;
-        }
-        return self;
-    }
-
-    pub fn deinit(self: *WebDecoder) void {
-        self.quit.store(true, .release);
-        self.lock();
-        const lp = self.loop;
-        self.unlock();
-        if (lp) |l| WebImpl.quitLoop(l);
-        if (self.thread) |t| {
-            t.join();
-            self.thread = null;
-        }
-        if (self.latest) |*d| d.closeFds();
-        self.gpa.destroy(self);
-    }
-
-    pub fn sendPointer(self: *WebDecoder, kind: u8, x: f64, y: f64, button: u32, time_ms: u32, dx: f64, dy: f64) void {
-        if (!web_enabled) return;
-        WebImpl.enqueuePointer(self, kind, x, y, button, time_ms, dx, dy);
-    }
-
-    pub fn nextFrame(self: *WebDecoder) !DecodedFrame {
-        self.lock();
-        defer self.unlock();
-        if (self.failed) return error.EndOfStream;
-        var waits: u32 = 0;
-        while ((self.latest == null or self.seq == self.taken_seq) and waits < 3 and !self.quit.load(.acquire)) {
-            self.unlock();
-            nap(8 * std.time.ns_per_ms);
-            self.lock();
-            waits += 1;
-        }
-        const cur = self.latest orelse return error.WouldBlock;
-        if (self.seq == self.taken_seq) return error.WouldBlock;
-        self.taken_seq = self.seq;
-        var desc = cur;
-        for (0..@min(desc.num_objects, 4)) |i| {
-            const src_fd = desc.objects[i].fd;
-            if (src_fd < 0) return error.WouldBlock;
-            const rc = linux.fcntl(src_fd, linux.F.DUPFD_CLOEXEC, 3);
-            if (linux.errno(rc) != .SUCCESS) {
-                return error.WouldBlock;
-            }
-            desc.objects[i].fd = @intCast(rc);
-        }
-        const ff = ensureFfmpeg() orelse {
-            desc.closeFds();
-            return error.WouldBlock;
-        };
-        const av = ff.frame_alloc() orelse {
-            desc.closeFds();
-            return error.OutOfMemory;
-        };
-        return .{ .dmabuf = .{ .desc = desc, .av_frame = av, .visible_w = desc.width, .visible_h = desc.height, .pts_ns = core.loop.monoNs() } };
-    }
-
-    fn nap(nsec: u64) void {
-        const ts: linux.timespec = .{ .sec = @intCast(nsec / std.time.ns_per_s), .nsec = @intCast(nsec % std.time.ns_per_s) };
-        _ = linux.nanosleep(&ts, null);
-    }
-
-    fn lock(self: *WebDecoder) void {
-        while (!self.mutex.tryLock()) std.Thread.yield() catch {};
-    }
-
-    fn unlock(self: *WebDecoder) void {
-        self.mutex.unlock();
-    }
-
-    fn markState(self: *WebDecoder, started: bool, failed: bool) void {
-        self.lock();
-        self.started = started;
-        self.failed = failed;
-        self.unlock();
-    }
-
-    fn publish(self: *WebDecoder, desc: vaapi.VaDrmPrimeDescriptor) void {
-        self.lock();
-        if (self.latest) |*old| old.closeFds();
-        self.latest = desc;
-        self.seq += 1;
-        self.unlock();
-    }
-};
-
-var web_ever_started: bool = false;
-
-/// True once any web decoder thread ran this process. libWPEWebKit's exit
-/// handler aborts during teardown, so main() bypasses atexit in that case.
-pub fn webEverStarted() bool {
-    return @atomicLoad(bool, &web_ever_started, .acquire);
-}
-
-const WebImpl = if (web_enabled) struct {
-    const wpe = @import("wpekit");
-    const wc = wpe.c;
-    const instance_key = "liuguang-web-decoder";
-
-    pub fn quitLoop(loop: *anyopaque) void {
-        wc.g_main_loop_quit(@ptrCast(@alignCast(loop)));
-    }
-
-    const PointerEvent = struct {
-        dec: *WebDecoder,
-        kind: u8,
-        x: f64,
-        y: f64,
-        button: u32,
-        time_ms: u32,
-        dx: f64,
-        dy: f64,
-    };
-
-    pub fn enqueuePointer(self: *WebDecoder, kind: u8, x: f64, y: f64, button: u32, time_ms: u32, dx: f64, dy: f64) void {
-        self.lock();
-        const lp = self.loop;
-        self.unlock();
-        const loop = lp orelse return;
-        const ev = self.gpa.create(PointerEvent) catch return;
-        ev.* = .{ .dec = self, .kind = kind, .x = x, .y = y, .button = button, .time_ms = time_ms, .dx = dx, .dy = dy };
-        const ctx = wc.g_main_loop_get_context(@ptrCast(@alignCast(loop)));
-        wc.g_main_context_invoke(ctx, &dispatchPointer, ev);
-    }
-
-    fn dispatchPointer(ptr: ?*anyopaque) callconv(.c) wc.gboolean {
-        const raw = ptr orelse return 0;
-        const ev: *PointerEvent = @ptrCast(@alignCast(raw));
-        const self = ev.dec;
-        defer self.gpa.destroy(ev);
-        self.lock();
-        const view = self.view;
-        self.unlock();
-        const v = view orelse return 0;
-        const wv = wc.webkit_web_view_get_wpe_view(@ptrCast(@alignCast(v))) orelse return 0;
-        const src = wc.WPE_INPUT_SOURCE_MOUSE;
-        switch (ev.kind) {
-            0, 1, 2 => {
-                const t: c_uint = @intCast(switch (ev.kind) {
-                    0 => wc.WPE_EVENT_POINTER_ENTER,
-                    1 => wc.WPE_EVENT_POINTER_LEAVE,
-                    else => wc.WPE_EVENT_POINTER_MOVE,
-                });
-                if (wc.wpe_event_pointer_move_new(t, wv, src, ev.time_ms, 0, ev.x, ev.y, ev.dx, ev.dy)) |e| wc.wpe_view_event(wv, e);
-            },
-            3, 4 => {
-                const t: c_uint = @intCast(if (ev.kind == 3) wc.WPE_EVENT_POINTER_DOWN else wc.WPE_EVENT_POINTER_UP);
-                var pc: c_uint = 0;
-                if (ev.kind == 3) pc = wc.wpe_view_compute_press_count(wv, ev.x, ev.y, ev.button, ev.time_ms);
-                if (wc.wpe_event_pointer_button_new(t, wv, src, ev.time_ms, 0, ev.button, ev.x, ev.y, pc)) |e| wc.wpe_view_event(wv, e);
-            },
-            5 => {
-                if (wc.wpe_event_scroll_new(wv, src, ev.time_ms, 0, ev.dx, ev.dy, 0, 0, ev.x, ev.y)) |e| wc.wpe_view_event(wv, e);
-            },
-            else => {},
-        }
-        return 0;
-    }
-
-    fn failStart(self: *WebDecoder) void {
-        self.markState(false, true);
-        self.lock();
-        const lp = self.loop;
-        self.unlock();
-        if (lp) |l| quitLoop(l);
-    }
-
-    fn renderBuffer(
-        view: ?*wc.WPEView,
-        buffer: ?*wc.WPEBuffer,
-        _: [*c]const wc.WPERectangle,
-        _: c_uint,
-        failure: [*c][*c]wc.GError,
-    ) callconv(.c) wc.gboolean {
-        const raw = if (view) |v| wc.g_object_get_data(@ptrCast(v), instance_key) else null;
-        const self: *WebDecoder = if (raw) |p| @ptrCast(@alignCast(p)) else {
-            wc.g_set_error_literal(failure, wc.wpe_view_error_quark(), wc.WPE_VIEW_ERROR_RENDER_FAILED, "liuguang web decoder not attached");
-            return 0;
-        };
-        const target = buffer orelse return 0;
-        defer wc.wpe_view_buffer_released(view, target);
-        if (wc.g_type_check_instance_is_a(@ptrCast(target), wc.wpe_buffer_dma_buf_get_type()) == 0) return 1;
-        const dmabuf: *wc.WPEBufferDMABuf = @ptrCast(@alignCast(target));
-        var desc: vaapi.VaDrmPrimeDescriptor = .{
-            .fourcc = wc.wpe_buffer_dma_buf_get_format(dmabuf),
-            .width = @intCast(@max(0, wc.wpe_buffer_get_width(target))),
-            .height = @intCast(@max(0, wc.wpe_buffer_get_height(target))),
-            .num_layers = 1,
-        };
-        desc.layers[0].drm_format = desc.fourcc;
-        const nplanes = @min(@as(usize, wc.wpe_buffer_dma_buf_get_n_planes(dmabuf)), 4);
-        if (desc.width == 0 or desc.height == 0 or nplanes == 0) return 1;
-        desc.num_objects = @intCast(nplanes);
-        desc.layers[0].num_planes = @intCast(nplanes);
-        for (0..nplanes) |i| {
-            const at: wc.guint = @intCast(i);
-            const src_fd = wc.wpe_buffer_dma_buf_get_fd(dmabuf, at);
-            const rc = linux.fcntl(src_fd, linux.F.DUPFD_CLOEXEC, 3);
-            if (linux.errno(rc) != .SUCCESS) {
-                desc.closeFds();
-                return 1;
-            }
-            desc.objects[i] = .{
-                .fd = @intCast(rc),
-                .size = 0,
-                .drm_format_modifier = wc.wpe_buffer_dma_buf_get_modifier(dmabuf),
-            };
-            desc.layers[0].object_index[i] = @intCast(i);
-            desc.layers[0].offset[i] = wc.wpe_buffer_dma_buf_get_offset(dmabuf, at);
-            desc.layers[0].pitch[i] = wc.wpe_buffer_dma_buf_get_stride(dmabuf, at);
-        }
-        self.publish(desc);
-        wc.wpe_view_buffer_rendered(view, target);
-        return 1;
-    }
-
-    pub fn threadMain(self: *WebDecoder) void {
-        // The hardened systemd service namespace cannot create WebKit's
-        // bubblewrap sandbox (fatal GLib ERROR -> abort). Web wallpapers
-        // load local files with full access by design, so disable it.
-        _ = c.setenv("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS", "1", 1);
-        @atomicStore(bool, &web_ever_started, true, .release);
-        const loop = wc.g_main_loop_new(null, 0) orelse {
-            self.markState(false, true);
-            return;
-        };
-        self.lock();
-        self.loop = loop;
-        self.unlock();
-        const screen = wpe.headlessScreen(
-            .{ .timer = "LiuguangWebTimer", .screen = "LiuguangWebScreen" },
-            @intCast(self.width),
-            @intCast(self.height),
-            1.0,
-            120_000,
-            renderBuffer,
-        ) orelse {
-            failStart(self);
-            return;
-        };
-        self.lock();
-        self.screen = screen;
-        self.unlock();
-        const display = wc.wpe_display_headless_new() orelse {
-            failStart(self);
-            return;
-        };
-        var gerr: ?*wc.GError = null;
-        _ = wc.wpe_display_connect(display, &gerr);
-        if (gerr) |e| {
-            wc.g_error_free(e);
-            failStart(self);
-            return;
-        }
-        const ctx = wc.webkit_web_context_get_default();
-        const made = wc.g_object_new(wc.webkit_web_view_get_type(), "display", display, "web-context", ctx, @as(?*anyopaque, null)) orelse {
-            failStart(self);
-            return;
-        };
-        const view: *wc.WebKitWebView = @ptrCast(@alignCast(made));
-        self.lock();
-        self.view = view;
-        self.unlock();
-        if (wc.webkit_web_view_get_wpe_view(view)) |wv0| {
-            wc.g_object_set_data(@ptrCast(wv0), instance_key, self);
-        }
-        const settings = wc.webkit_web_view_get_settings(view);
-        // Full web capability: media, WebGL, WebRTC, storage, file access.
-        wc.webkit_settings_set_enable_javascript(settings, 1);
-        wc.webkit_settings_set_enable_webgl(settings, 1);
-        wc.webkit_settings_set_enable_2d_canvas_acceleration(settings, 1);
-        wc.webkit_settings_set_enable_media(settings, 1);
-        wc.webkit_settings_set_enable_mediasource(settings, 1);
-        wc.webkit_settings_set_enable_webaudio(settings, 1);
-        wc.webkit_settings_set_enable_webrtc(settings, 1);
-        wc.webkit_settings_set_enable_media_stream(settings, 1);
-        wc.webkit_settings_set_enable_encrypted_media(settings, 1);
-        wc.webkit_settings_set_enable_fullscreen(settings, 1);
-        wc.webkit_settings_set_enable_html5_local_storage(settings, 1);
-        wc.webkit_settings_set_enable_html5_database(settings, 1);
-        wc.webkit_settings_set_allow_file_access_from_file_urls(settings, 1);
-        wc.webkit_settings_set_allow_universal_access_from_file_urls(settings, 1);
-        wpe.allowScreenRate(view);
-        if (wc.webkit_web_view_get_wpe_view(view)) |wv| {
-            if (wc.wpe_view_get_toplevel(wv)) |top| {
-                _ = wc.wpe_toplevel_resize(top, @intCast(self.width), @intCast(self.height));
-                wc.wpe_toplevel_scale_changed(top, 1.0);
-            }
-        }
-        if (wc.webkit_web_view_get_wpe_view(view)) |wv2| {
-            if (wc.wpe_view_get_toplevel(wv2)) |top2| {
-                var st: c_uint = @intCast(wc.wpe_toplevel_get_state(top2));
-                st |= @as(c_uint, @intCast(wc.WPE_TOPLEVEL_STATE_ACTIVE));
-                wc.wpe_toplevel_state_changed(top2, st);
-            }
-        }
-        wc.webkit_web_view_load_uri(view, self.uri);
-        self.markState(true, false);
-        wc.g_main_loop_run(loop);
-        wc.g_object_unref(view);
-        wc.g_object_unref(display);
-        wc.g_object_unref(screen);
-        wc.g_main_loop_unref(loop);
-        self.lock();
-        self.loop = null;
-        self.view = null;
-        self.screen = null;
-        self.unlock();
-    }
-} else struct {
-    pub fn quitLoop(_: *anyopaque) void {}
-    pub fn enqueuePointer(_: *WebDecoder, _: u8, _: f64, _: f64, _: u32, _: u32, _: f64, _: f64) void {}
-    pub fn threadMain(self: *WebDecoder) void {
-        self.markState(false, true);
-    }
-};
-
 pub const VideoDecoder = union(enum) {
     vk_h264: *vk_video.VkH264Decoder,
     ffmpeg: FfmpegVideo,
-    web: *WebDecoder,
     pub fn open(
         gpa: std.mem.Allocator,
         path: []const u8,
@@ -1432,12 +1049,7 @@ pub const VideoDecoder = union(enum) {
         allow_dmabuf: bool,
         pref_dec: []const u8,
         hints: vk_video.DmabufHints,
-        web_w: u32,
-        web_h: u32,
     ) !VideoDecoder {
-        if (pg.isWebPackage(path)) {
-            return .{ .web = try WebDecoder.open(gpa, path, web_w, web_h) };
-        }
         const force_cuda = std.ascii.eqlIgnoreCase(pref_dec, "cuda") or std.ascii.eqlIgnoreCase(pref_dec, "nvdec");
         const target_vendor = vk_video.resolveTargetVendorId(if (va.explicit_node) va.nodeSlice() else "", hints.main_dev, va.vendor_id);
         const vaapi_first = shouldPreferVaapiFirst(pref_dec, target_vendor, va.explicit_node);
@@ -1451,39 +1063,28 @@ pub const VideoDecoder = union(enum) {
         }
         return .{ .ffmpeg = try FfmpegVideo.open(gpa, path, vk, va, fps_limit, allow_sw, rgb_policy, force_rgb_compositor, allow_vk, allow_dmabuf, pref_dec, hints, false, target_vendor) };
     }
-    pub fn sendPointer(self: *VideoDecoder, kind: u8, x: f64, y: f64, button: u32, time_ms: u32, dx: f64, dy: f64) void {
-        switch (self.*) {
-            .web => |d| d.sendPointer(kind, x, y, button, time_ms, dx, dy),
-            else => {},
-        }
-    }
-
     pub fn readbackVkFrame(self: *VideoDecoder) ?[]const u8 {
         return switch (self.*) {
             .vk_h264 => |v| v.readbackLastFrame(),
             .ffmpeg => |*f| if (f.vk_pool) |*p| p.readbackLastFrame() else null,
-            .web => null,
         };
     }
     pub fn deinit(self: *VideoDecoder) void {
         switch (self.*) {
             .vk_h264 => |v| v.deinit(),
             .ffmpeg => |*f| f.deinit(),
-            .web => |w| w.deinit(),
         }
     }
     pub fn frameIntervalNs(self: *const VideoDecoder) u64 {
         return switch (self.*) {
             .vk_h264 => |v| v.frame_interval_ns,
             .ffmpeg => |*f| f.frame_interval_ns,
-            .web => |w| w.frame_interval_ns,
         };
     }
     pub fn setLoopOnEof(self: *VideoDecoder, v: bool) void {
         switch (self.*) {
             .vk_h264 => |vkd| vkd.loop_on_eof = v,
             .ffmpeg => |*f| f.loop_on_eof = v,
-            .web => {},
         }
     }
     pub fn decoderLabel(self: *const VideoDecoder) []const u8 {
@@ -1500,14 +1101,12 @@ pub const VideoDecoder = union(enum) {
                     "vaapi:zero-copy(dmabuf-nv12)",
                 .sw => "ffmpeg:sw(shm)",
             },
-            .web => "web:wpe(dmabuf)",
         };
     }
     pub fn dmabufFallbacks(self: *const VideoDecoder) u64 {
         return switch (self.*) {
             .vk_h264 => 0,
             .ffmpeg => |*f| f.dmabuf_fallbacks,
-            .web => 0,
         };
     }
     pub fn notifyDmabufRejected(self: *VideoDecoder) void {
@@ -1520,14 +1119,12 @@ pub const VideoDecoder = union(enum) {
                     f.allow_dmabuf = false;
                 }
             },
-            .web => {},
         }
     }
     pub fn setPaperFilter(self: *VideoDecoder, fp: cfg.PaperParams) void {
         switch (self.*) {
             .vk_h264 => |d| d.fp = fp,
             .ffmpeg => |*f| f.fp = fp,
-            .web => {},
         }
     }
 
@@ -1537,7 +1134,6 @@ pub const VideoDecoder = union(enum) {
         return switch (self.*) {
             .vk_h264 => false,
             .ffmpeg => |*f| f.hw_mode != .vulkan,
-            .web => true,
         };
     }
 
@@ -1548,14 +1144,12 @@ pub const VideoDecoder = union(enum) {
                 break :blk .{ .vk_slot = .{ .info = v.exportInfo(f.slot), .pts_ns = f.pts_ns } };
             },
             .ffmpeg => |*f| f.nextFrame(busy_mask),
-            .web => |w| w.nextFrame(),
         };
     }
     pub fn capturePauseSnapshot(self: *VideoDecoder) ?ShmImage {
         const pool_opt: ?*vk_video.VkExportPool = switch (self.*) {
             .vk_h264 => |v| if (v.has_pool) &v.pool else null,
             .ffmpeg => |*f| if (f.vk_pool != null) &f.vk_pool.? else null,
-            .web => null,
         };
         if (pool_opt) |p| {
             const src = p.readbackLastFrame() orelse return null;

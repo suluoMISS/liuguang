@@ -24,10 +24,8 @@ run_zig() {
 gui_flag=true
 [ "$BUILD_GUI" = "0" ] && gui_flag=false
 
-web_args=()
-[ "${LIUGUANG_WEB:-0}" = "1" ] && web_args+=(-Dweb=true)
-echo "==> zig build -Doptimize=ReleaseFast -Dgui=$gui_flag ${web_args[*]:-}"
-run_zig build -Doptimize=ReleaseFast -Dgui="$gui_flag" "${web_args[@]}"
+echo "==> zig build -Doptimize=ReleaseFast -Dgui=$gui_flag"
+run_zig build -Doptimize=ReleaseFast -Dgui="$gui_flag"
 
 status=0
 
@@ -49,21 +47,6 @@ check_binary() {
     status=1
   fi
 }
-
-# Optional ThreeRT sidecar bundle: set THREE_RT_SRC=<ThreeRT checkout> to build
-# threert-wallpaper + runtime.js into zig-out/bin/ next to liuguang (the daemon
-# looks up threert-wallpaper as a sibling binary, runtime.js beside it).
-if [ -n "${THREE_RT_SRC:-}" ]; then
-  echo "==> building ThreeRT sidecar from $THREE_RT_SRC"
-  cargo build --release --manifest-path "$THREE_RT_SRC/webgpu/wallpaper/Cargo.toml" \
-    && (cd "$THREE_RT_SRC" && node tools/build.ts --renderer webgpu) \
-    || { echo "❌ ThreeRT sidecar 构建失败"; exit 1; }
-  cp "$THREE_RT_SRC/webgpu/wallpaper/target/release/threert-wallpaper" zig-out/bin/
-  cp "$THREE_RT_SRC/out/webgpu/runtime.js" zig-out/bin/
-  echo "    bundled: zig-out/bin/threert-wallpaper + zig-out/bin/runtime.js"
-else
-  echo "==> THREE_RT_SRC 未设置，跳过 ThreeRT sidecar 打包（three 壁纸需手动放 threert-wallpaper + runtime.js 到二进制同目录，或用 threert_binary/threert_runtime 配置项）"
-fi
 
 check_binary zig-out/bin/liuguang
 check_binary zig-out/bin/liuguangctl

@@ -10,10 +10,11 @@ src/
 ├── daemon/      # 守护进程：Vulkan Video H.264 硬解、SPIR-V 计算、DMA-BUF、VA-API/FFmpeg、Wayland/DRM-KMS、7 维策略
 ├── ctl/         # liuguangctl CLI 与原生 ANSI/SGR 5 页 TUI
 └── gui/         # ZUI + Vulkan 1.3 Obsidian Crystal 控制面板
-deps/{zui,zui-kit}/ # 内嵌 ZUI / zui-kit GUI 与 WPE 图形基座（请勿直接修改）
-protocols/          # Wayland 与 wlr 协议 XML 声明
-config/             # config/example.toml 示例配置
-packaging/          # systemd 单元模板（liuguang.service / liuguang-user.service）、Arch PKGBUILD、Debian 脚本、RPM spec、Nix flake 与图标资源
+deps/zui/        # 内嵌 ZUI GUI 框架（请勿直接修改）
+protocols/       # Wayland 与 wlr 协议 XML 声明
+config/          # config/example.toml 示例配置
+systemd/         # user 与 system 人格 systemd unit 模板
+packaging/       # Arch PKGBUILD、Debian 脚本、RPM spec、Nix flake 与图标资源
 scripts/         # CI 门禁、发布自检、E2E 与输出配置生成器
 ```
 

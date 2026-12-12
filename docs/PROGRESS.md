@@ -8,15 +8,13 @@
 | **v0.3.0 – v0.3.7** | 跨发行版打包、7 维让路策略、HDR 色调映射与 Rust + GTK4 生态调优 | 已归档（Tag `v0.3.7`） |
 | **v0.4.0** | 全面迁移至纯 Zig 0.17.1 + ZUI/Vulkan 1.3 与零拷贝 Vulkan Video 重写 | 已发布（Tag `v0.4.0`） |
 | **v0.4.1** | **设置实时生效、VA-API 节点下拉与解码重开、Wayland 层级热切换与并发 `show` CLI** | 已发布（Tag `v0.4.1`） |
-| **v0.4.2（当前）** | **纸质滤镜（宣纸/棉纸/细颗粒）、WPE 网页壁纸（含交互与分发尺寸）、ThreeRT 3D sidecar、GUI 界面动画** | **已发布并验证通过**（Arch/DEB/RPM/源码与二进制 tarball 全量资产同发） |
+| **v0.4.2（当前）** | **纸质滤镜（宣纸/棉纸/细颗粒）、GUI 界面动画** | **已发布并验证通过**（Arch/DEB/RPM/源码与二进制 tarball 全量资产同发） |
 
 ---
 
 ## v0.4.2 更新清单
 
 - **纸质滤镜（宣纸 / 棉纸 / 细颗粒）与强度调节**：新增输出级 `paper_filter`（`none` / `xuan` / `cotton` / `grain`）与 `filter_intensity`（`0.0..=1.0`），提供 Vulkan `nv12_bgra.comp` 计算着色器与 CPU 静态图双路径（VA-API/软解路径无法运行时显式置 `filter_bypassed` 标记），GUI 详情页新增四档选项片与强度滑杆，IPC `set_wallpaper` / `set_output_transform` 支持下发并持久化。
-- **WPE 网页壁纸与点击交互（`-Dweb=true`）**：含 `index.html` 的目录包扫描为单条 `kind=web` 条目，由 `zui-kit` WPE 离屏渲染直出 DMA-BUF；支持原生输出分辨率呈现、指针点击交互（`[media].web_interactive`）与 systemd 加固沙箱兼容。
-- **ThreeRT 3D 壁纸（外置 sidecar）**：含 `scene.js` 的目录包识别为 `kind=three`，按需拉起外置 `threert-wallpaper` sidecar 独占输出渲染并联动暂停/恢复/超时卸载（`SIGSTOP`/`SIGCONT`/`SIGTERM`）与自动回收重启；打包时可通过 `THREE_RT_SRC` 一并构建捆绑。
 - **GUI 动效与安全加固**：新增页面转场、媒体库卡片错峰入场与 hover/press 微交互（`Prefs.animations` 默认开启、设置页可关闭）；收紧 IPC Socket 权限至 `0600` 并加固原子写入与图像尺寸边界校验；同步产出 Arch / DEB / RPM / 源码与通用二进制 tarball 全量发行版资产。
 
 ---

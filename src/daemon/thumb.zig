@@ -144,18 +144,7 @@ pub fn readPngCached(gpa: std.mem.Allocator, path: []const u8) ?ThumbResult {
     return .{ .width = w, .height = h, .png_b64 = b64, .cache_hit = true };
 }
 
-pub fn spawnFfmpegThumbAsync(src_in: []const u8, dst_z: [:0]const u8, mw: u32, mh: u32, at_ms: u64) !i32 {
-    // Web/three packages are directories: thumbnail their preview art
-    // (preview.gif/png/jpg/webp in the package root) instead of the dir.
-    var prev_buf: [4096]u8 = undefined;
-    const src: []const u8 = blk: {
-        for ([_][]const u8{ "preview.gif", "preview.png", "preview.jpg", "preview.webp" }) |name| {
-            if (pg.fmtZ(&prev_buf, "{s}/{s}", .{ src_in, name })) |cand| {
-                if (linux.errno(linux.access(cand.ptr, 0)) == .SUCCESS) break :blk prev_buf[0..cand.len];
-            } else |_| {}
-        }
-        break :blk src_in;
-    };
+pub fn spawnFfmpegThumbAsync(src: []const u8, dst_z: [:0]const u8, mw: u32, mh: u32, at_ms: u64) !i32 {
     var sc_buf: [128]u8 = undefined;
     const sc_z = try pg.fmtZ(&sc_buf, "scale=w={d}:h={d}:force_original_aspect_ratio=decrease", .{ mw, mh });
     var ss_buf: [64]u8 = undefined;

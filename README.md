@@ -23,7 +23,7 @@ Linux 零拷贝动态壁纸引擎——支持 Wayland 壁纸层与无头 DRM/KMS
 - **原生 Vulkan Video 零拷贝**：手写 H.264 解析器 + MP4 解复用器 + `VK_KHR_video_decode_h264`（兼容 NVIDIA/Intel `COINCIDE` 与 AMD `DISTINCT` DPB），经 SPIR-V 计算着色器 `nv12_bgra.spv` 与 2→3 槽 DMA-BUF 导出池直交合成器；`VA-API`（含 VPP RGB 提升）与 `FFmpeg`（HEVC/AV1/VP9/HDR）按需 `dlopen` 兜底。
 - **桌面与无头双模式**：Wayland 下走 `zwlr_layer_shell_v1`（支持 `bottom` / `background` 层级热切换、分数缩放与转场），无桌面环境直占 DRM/KMS 输出；同时提供独立无状态 CLI `liuguang show` 多实例直出。
 - **ZUI 0.1.2 + zui-kit + Vulkan 1.3 液态玻璃控制面板**：`liuguang-gui` 基于 240Hz 按页场景引擎绘制，全面应用 `zui-kit` **Vulkan Liquid Glass** 实时折射材质（悬浮媒体库工具胶囊、顶栏无缝融合玻璃组、交互式帧率药丸、高透光学弹层与滚动边缘渐进模糊）、可开关界面动效（`Prefs.animations`）、**`Ctrl + K` 快捷命令面板**，以及设置实时原子持久化（可一键切换/回退液态玻璃与 Wayland 毛玻璃）；远程/SSH 环境可用内置原生 ANSI/SGR 终端台 `liuguangctl tui`。
-- **纸质滤镜、Web 与 3D 壁纸**：支持输出级宣纸 / 棉纸 / 细颗粒纸质滤镜（`paper_filter` + `filter_intensity`）；可选 `-Dweb=true` 启用 WPE 离屏网页壁纸与光标交互（`web_interactive`）；并支持通过外置 `threert-wallpaper` sidecar 呈现 ThreeRT 3D 场景壁纸。
+- **纸质滤镜**：支持输出级宣纸 / 棉纸 / 细颗粒纸质滤镜（`paper_filter` + `filter_intensity`），Vulkan 计算着色器与 CPU 静态图双路径。
 - **7 维让路与零黑屏快照**：检测全屏应用、最大化窗口、熄屏、游戏进程、电池供电、CPU 压力或显存阈值时自动暂停，保留 0-VRAM 静帧快照后卸载全部解码与显卡上下文。
 - **极微静态体积**：`ReleaseFast` 裁剪后三端累计 `~2.36 MB`（`liuguang` `1.15 MB`、`liuguang-gui` `0.86 MB`、`liuguangctl` `0.35 MB`），不依赖 Rust、GStreamer、GTK4、`libdbus` 或 Ratatui。
 

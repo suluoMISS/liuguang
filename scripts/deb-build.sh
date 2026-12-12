@@ -25,10 +25,8 @@ run_zig() {
   fi
 }
 
-web_args=()
-[ "${LIUGUANG_WEB:-0}" = "1" ] && web_args+=(-Dweb=true)
 echo "==> 构建二进制（Zig ReleaseFast：liuguang / liuguangctl / liuguang-gui）"
-run_zig build -Doptimize=ReleaseFast "${web_args[@]}"
+run_zig build -Doptimize=ReleaseFast
 
 WORK=$(mktemp -d /tmp/liuguang-deb.XXXXXX)
 trap 'rm -rf "$WORK"' EXIT
@@ -62,13 +60,6 @@ stage_daemon() {
     > "$pkgdir/usr/lib/systemd/system-preset/90-liuguang.preset"
   install -Dm0644 config/example.toml "$pkgdir/etc/liuguang/config.toml"
   install -Dm0644 LICENSE "$pkgdir/usr/share/licenses/liuguang/LICENSE"
-  if [ -n "${THREE_RT_SRC:-}" ]; then
-    cargo build --release --manifest-path "$THREE_RT_SRC/webgpu/wallpaper/Cargo.toml" \
-      && (cd "$THREE_RT_SRC" && node tools/build.ts --renderer webgpu)
-    install -Dm0755 "$THREE_RT_SRC/webgpu/wallpaper/target/release/threert-wallpaper" \
-      "$pkgdir/usr/bin/threert-wallpaper"
-    install -Dm0644 "$THREE_RT_SRC/out/webgpu/runtime.js" "$pkgdir/usr/bin/runtime.js"
-  fi
   stage_docs "$pkgdir"
 }
 
@@ -134,7 +125,6 @@ stage_ctl "$D/ctl"
 stage_gui "$D/gui"
 
 DAEMON_DEPENDS="libc6, libwayland-client0, libva2, libva-drm2, libvulkan1"
-[ "${LIUGUANG_WEB:-0}" = "1" ] && DAEMON_DEPENDS="$DAEMON_DEPENDS, libwpewebkit-2.0-1"
 
 build_deb liuguang amd64 x11 \
   "$DAEMON_DEPENDS" \

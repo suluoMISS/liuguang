@@ -51,17 +51,6 @@ rm -rf "$PKGDIR/packaging/npm" "$PKGDIR/docs/archive"
 # 清理可能残留的构建缓存
 find "$PKGDIR" -depth -type d \( -name .zig-cache -o -name zig-out -o -name target \) -prune -exec rm -rf {} +
 
-# ThreeRT sidecar 预构建产物（THREE_RT_SRC 指向 ThreeRT checkout；
-# --tarball 纯源码模式不打包预编译产物）
-if [ -n "${THREE_RT_SRC:-}" ] && [ "$MODE" != "--tarball" ]; then
-    cargo build --release --manifest-path "$THREE_RT_SRC/webgpu/wallpaper/Cargo.toml" \
-        && (cd "$THREE_RT_SRC" && node tools/build.ts --renderer webgpu)
-    mkdir -p "$PKGDIR/sidecar"
-    cp "$THREE_RT_SRC/webgpu/wallpaper/target/release/threert-wallpaper" "$PKGDIR/sidecar/"
-    cp "$THREE_RT_SRC/out/webgpu/runtime.js" "$PKGDIR/sidecar/"
-    echo "[rpm-build] ThreeRT sidecar 已 staged 到 sidecar/"
-fi
-
 mkdir -p "$TOPDIR/SOURCES"
 TARBALL="$TOPDIR/SOURCES/$NAME-$VERSION.tar.gz"
 tar -C "$STAGE" -czf "$TARBALL" "$NAME-$VERSION"
@@ -76,7 +65,6 @@ command -v rpmbuild >/dev/null || {
 mkdir -p "$TOPDIR"/{BUILD,BUILDROOT,RPMS,SRPMS}
 SPEC_ARGS=(-ba)
 [ "$MODE" = "--srpm" ] && SPEC_ARGS=(-bs)
-[ -n "${THREE_RT_SRC:-}" ] && [ "$MODE" != "--tarball" ] && SPEC_ARGS+=(--with threert)
 
 rpmbuild "${SPEC_ARGS[@]}" --define "_topdir $TOPDIR" \
     "$ROOT/packaging/liuguang.spec" 2>&1 | tail -40

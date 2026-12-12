@@ -238,10 +238,6 @@ pub const Config = struct {
     video_fps_limit: u32 = 0,
     mute: bool = true,
     refresh_matched_pacing: bool = false,
-    web_enabled: bool = true,
-    web_interactive: bool = true,
-    threert_binary: []const u8 = "",
-    threert_runtime: []const u8 = "",
     software_decode_fallback: bool = true,
     video_vaapi: []const u8 = "auto",
     video_dmabuf_rgb: []const u8 = "auto",
@@ -619,10 +615,6 @@ pub const Config = struct {
         .{ .sec = .media, .key = "video_fps_limit", .fname = "video_fps_limit" },
         .{ .sec = .media, .key = "mute", .fname = "mute" },
         .{ .sec = .media, .key = "refresh_matched_pacing", .fname = "refresh_matched_pacing" },
-        .{ .sec = .media, .key = "web_enabled", .fname = "web_enabled" },
-        .{ .sec = .media, .key = "web_interactive", .fname = "web_interactive" },
-        .{ .sec = .media, .key = "threert_binary", .fname = "threert_binary" },
-        .{ .sec = .media, .key = "threert_runtime", .fname = "threert_runtime" },
         .{ .sec = .media, .key = "software_decode_fallback", .fname = "software_decode_fallback" },
         .{ .sec = .media, .key = "video_vaapi", .fname = "video_vaapi" },
         .{ .sec = .media, .key = "video_dmabuf_rgb", .fname = "video_dmabuf_rgb" },
@@ -858,18 +850,14 @@ pub const Config = struct {
         try w.print("vsync = {}\n\n[media]\n", .{self.vsync});
         try writeTomlKvStr(w, "hardware_decode", self.hardware_decode);
         try writeTomlKvStr(w, "preferred_decoder", self.preferred_decoder);
-        try w.print("video_fps_limit = {d}\nmute = {}\nrefresh_matched_pacing = {}\nweb_enabled = {}\nweb_interactive = {}\nsoftware_decode_fallback = {}\n", .{
+        try w.print("video_fps_limit = {d}\nmute = {}\nrefresh_matched_pacing = {}\nsoftware_decode_fallback = {}\n", .{
             self.video_fps_limit,
             self.mute,
             self.refresh_matched_pacing,
-            self.web_enabled,
-            self.web_interactive,
             self.software_decode_fallback,
         });
         try writeTomlKvStr(w, "video_vaapi", self.video_vaapi);
         try writeTomlKvStr(w, "video_dmabuf_rgb", self.video_dmabuf_rgb);
-        try writeTomlKvStr(w, "threert_binary", self.threert_binary);
-        try writeTomlKvStr(w, "threert_runtime", self.threert_runtime);
         try writeTomlKvArr(w, "allowed_roots", self.allowed_roots.items);
         try writeTomlKvStr(w, "transcode", self.transcode);
         try w.print("transcode_max_width = {d}\n", .{self.transcode_max_width});

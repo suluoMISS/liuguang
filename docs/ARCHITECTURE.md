@@ -9,7 +9,7 @@
 ```text
 liuguang/
 ├── build.zig / build.zig.zon    # Zig 0.17.1 构建脚本与产物定义（liuguang / liuguangctl / liuguang-gui）
-├── deps/{zui,zui-kit}/           # vendored ZUI + zui-kit（Vulkan 1.3 / Liquid Glass / WPE WebView，只读依赖）
+├── deps/zui/                    #  vendored ZUI + Vulkan 1.3 渲染与 Wayland 窗口基座（只读依赖）
 ├── protocols/{wayland,wlr}/     # Wayland 与 wlr-layer-shell / foreign-toplevel / output-power 协议 XML
 └── src/
     ├── core/                    # 共享基础库（无图形与解码依赖）
@@ -122,7 +122,7 @@ v0.4.0 默认（`preferred_decoder = "auto"`）在支持 Vulkan Video 的显卡�
 - **GUI 可见优先调度（`src/gui/pages.zig` + `ipc_worker.zig`）**：滚动媒体库时先将可视区域卡片反向压入 LIFO 队列，再补充前后缓冲区，确保视口左上角首选卡片优先显示；超时或失败自动标记 `.thumb_failed` 并在约 `1.2s` 后触发退避重试。
 - **零唤醒空闲**：`liuguang-gui` 与 `liuguang` 均基于 `core.loop` 的 `epoll + eventfd + signalfd` 构建，在静止显示或待机界面下 CPU 占用稳定接近 **0%**。
 
-## 6. 纸质滤镜、Web 壁纸与界面动画（v0.4.2）
+## 6. 纸质滤镜与界面动画（v0.4.2）
 
 - **纸质滤镜**（`paper_filter = none|xuan|cotton|grain` + `filter_intensity`，每输出独立）：
   参数表在 `src/core/config.zig`（`PaperParams`/`paperParamsFor`）。Vulkan 路径在
@@ -131,43 +131,6 @@ v0.4.0 默认（`preferred_decoder = "auto"`）在支持 Vulkan Video 的显卡�
   零拷贝 lint 约束下不做整图拷贝）。VA-API/软件视频路径无法跑滤镜时置
   `paperBypassed` 标记而非静默假装。GUI 详情页有四档选项片 + 强度滑杆，
   IPC `set_wallpaper`/`set_output_transform` 接受两键并持久化。
-- **Web 壁纸**（构建期可选 `-Dweb=true`，默认关）：自包含包目录（含 `index.html`）
-  在扫描期发为单条 `kind=web` 条目；`src/daemon/media.zig` 的 `WebDecoder` 用
-  zui-kit 的 WPE 离屏屏渲染并经现有 dmabuf 通道呈现——实例数据须挂 WPEView
-  本体、发布后调 `buffer_rendered` 流控、空 error 会触发上游崩溃须显式设错。
-  完整 Web 能力（网络/JS/WebGL/媒体/存储）即 WPE 默认设置；运行时开关为
-  `[media] web_enabled`。无头验证在虚拟屏（headless sway）完成。
 - **GUI 动效**：`Prefs.animations`（默认开、设置页可关）驱动页面转场
   （tag 900 组 translation+opacity）、库卡片入场 stagger/hover lift/press tone，
   全部复用 zui `Scene.animate`（同滚动 glide 机制），关闭时不建组不建轨道。
-
-## 7. ThreeRT 3D 壁纸（v0.4.2，sidecar）
-
-ThreeRT（three.js WebGPU 离线运行时）以**外置 sidecar 进程**集成：流光不链接其库、
-不跑它的 JS，只负责启停与暂停。含 `scene.js` 的自包含包目录在扫描期发为单条
-`kind=three` 条目；`setChannelMedia` 校验 Wayland 环境后用
-`core.proc.spawnTracked` 拉起 `threert-wallpaper --runtime <runtime.js> --script
-<pkg>/scene.js --assets <pkg>/assets --output <name> --layer <layer>
---no-occlusion-pause`，stderr 落到状态目录 `logs/threert-<output>.log`。
-二进制与 runtime.js 的解析顺序：`[media] threert_binary`/`threert_runtime`
-优先，否则同目录兄弟文件（`siblingBinBuf`）；`scripts/build-release.sh` 在设置
-`THREE_RT_SRC` 时构建并打包两者，缺失时 3D 壁纸明确拒绝（`UnsupportedMedia`）。
-
-呈现面互斥：`WlOutput.external` 置位期间 daemon 销毁自身 layer surface
-（`WaylandHost.setExternal`），sidecar 独占输出直绘 swapchain；恢复时重建
-layer surface 并在首次 commit 前 `wl_surface_attach(ps, null)`——父面残留的
-black_buf 若在未配置的 layer surface 上提交会触发 wlroots error 2 并被合成器
-断连（setLayer 重建路径有同样的既有修复）。暂停 = SIGSTOP、恢复 = SIGCONT、
-暂停超时卸载 = SIGTERM（复用既有 pause/unload 策略通道）；存活巡检每帧
-reap，崩溃后 streak<3 自动重生，手动 set_wallpaper 才重置计数。
-虚拟屏（headless sway）E2E 已验证：上墙、SIGSTOP 冻结、20s 卸载、切图杀进程、
-切回重生、daemon 退出无残留。已知限制：sidecar 的 `--output` 匹配存在上游
-竞态（surface 可能落到合成器默认输出），多输出精确定向待上游修复；
-本机 Steam 运行时进程会触发游戏检测误暂停（既有行为，与 sidecar 无关，
-可用 `detect_games=false` 或 `game_ignore_processes` 规避）。
-
-发行版打包（0.4.2 起与 Arch 同发）：`scripts/deb-build.sh` 与 RPM spec 均支持
-`LIUGUANG_WEB=1` / `%bcond_without web` 启用 WPE 后端，并在设置
-`THREE_RT_SRC` 时捆绑预构建的 `threert-wallpaper` + `runtime.js`；RPM 中
-GUI 为 `liuguang-gui` 子包。未设置 `THREE_RT_SRC` 时 3D 壁纸在对应发行版
-明确不可用（`UnsupportedMedia`），网页壁纸则取决于是否以 `-Dweb=true` 构建。

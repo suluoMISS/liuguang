@@ -5,7 +5,7 @@
 ## 用户指南
 
 - [使用手册 (USAGE)](USAGE.md) — `liuguang` 守护进程、`liuguangctl` 控制端、`liuguang-gui` 面板全部命令与退出码说明。
-- [配置指南 (CONFIGURATION)](CONFIGURATION.md) — `config.toml` 全字段定义、硬件解码策略、转码与 HDR 色调映射、纸质滤镜、Web/3D 壁纸、7 维暂停仲裁与环境变量。
+- [配置指南 (CONFIGURATION)](CONFIGURATION.md) — `config.toml` 全字段定义、硬件解码策略、转码与 HDR 色调映射、纸质滤镜、7 维暂停仲裁与环境变量。
 - [ZUI 图形控制面板 (GUI)](GUI.md) — ZUI + Vulkan 1.3 控制面板 5 页功能、液态玻璃与界面动画、Mondrian 网格、可见优先缩略图、毛玻璃与快捷键。
 - [终端控制台 (TUI)](TUI.md) — 原生 ANSI/SGR 5 页控制台按键与鼠标交互，支持 SSH 无桌面运维。
 - [部署与打包指南 (DEPLOYMENT)](DEPLOYMENT.md) — Arch / Fedora / Debian / NixOS 构建运行依赖、桌面用户模式与 DRM/KMS 系统服务部署。

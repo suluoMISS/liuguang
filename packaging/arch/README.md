@@ -4,7 +4,7 @@
 
 | 包名 | 内容 | 说明 |
 |---|---|---|
-| `liuguang` | `liuguang` 守护进程 + `liuguangctl`（CLI/TUI）、systemd 单元、sysusers、tmpfiles、配置与文档 | Zig 零拷贝引擎，默认 `preferred_decoder = "auto"`（NVIDIA 优先 Vulkan Video，Intel/AMD 支持 VA-API 零拷贝），构建开启 `-Dweb=true`（依赖 `wpewebkit` 支持网页壁纸），并支持在打包时通过 `THREE_RT_SRC` 一并捆绑 `threert-wallpaper` + `runtime.js`，系统服务默认 `disable` |
+| `liuguang` | `liuguang` 守护进程 + `liuguangctl`（CLI/TUI）、systemd 单元、sysusers、tmpfiles、配置与文档 | Zig 零拷贝引擎，默认 `preferred_decoder = "auto"`（NVIDIA 优先 Vulkan Video，Intel/AMD 支持 VA-API 零拷贝），系统服务默认 `disable` |
 | `liuguang-gui` | ZUI + Vulkan 1.3 图形控制面板 `liuguang-gui`、桌面项与图标 | 依赖 `liuguang`、`wayland`、`vulkan-icd-loader`、`freetype2`、`harfbuzz`、`fontconfig`、`libxkbcommon`、`libpng` |
 
 ## 构建与安装

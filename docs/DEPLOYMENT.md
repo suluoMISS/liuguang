@@ -10,9 +10,9 @@
 
 | 发行版 | 守护进程 + 控制端（`liuguang` + `liuguangctl`） | 图形控制面板（`liuguang-gui`，可选） |
 |---|---|---|
-| **Arch Linux** | `wayland` `libdrm` `libva` `ffmpeg` `vulkan-icd-loader` `wpewebkit`（仅网页壁纸） | `freetype2` `harfbuzz` `fontconfig` `libxkbcommon` `libpng` |
-| **Debian / Ubuntu** | `libwayland-client0` `libdrm2` `libva2` `libva-drm2` `libvulkan1` `libavcodec*` `libavformat*` `libavutil*` `libswscale*` `libwpewebkit-2.0-1`（仅网页壁纸） | `libfreetype6` `libharfbuzz0b` `libfontconfig1` `libxkbcommon0` `libpng16-16` |
-| **Fedora** | `wayland` `libdrm` `libva` `ffmpeg-free`（或 `ffmpeg`）`vulkan-loader` `wpewebkit`（仅网页壁纸） | `freetype` `harfbuzz` `fontconfig` `libxkbcommon` `libpng` |
+| **Arch Linux** | `wayland` `libdrm` `libva` `ffmpeg` `vulkan-icd-loader` | `freetype2` `harfbuzz` `fontconfig` `libxkbcommon` `libpng` |
+| **Debian / Ubuntu** | `libwayland-client0` `libdrm2` `libva2` `libva-drm2` `libvulkan1` `libavcodec*` `libavformat*` `libavutil*` `libswscale*` | `libfreetype6` `libharfbuzz0b` `libfontconfig1` `libxkbcommon0` `libpng16-16` |
+| **Fedora** | `wayland` `libdrm` `libva` `ffmpeg-free`（或 `ffmpeg`）`vulkan-loader` | `freetype` `harfbuzz` `fontconfig` `libxkbcommon` `libpng` |
 
 > 可选硬件加速：NVIDIA 需匹配 `nvidia-utils`（支持 Vulkan Video）；AMD/Intel 推荐安装 `mesa` / `vulkan-radeon` / `vulkan-intel` 及对应 VA-API 驱动（如 `intel-media-driver`、`libva-mesa-driver`）。若仅使用 Wayland + Vulkan Video H.264 硬解，`ffmpeg` 仍作为 HEVC/AV1/MKV/HDR 转码与缩略图兜底推荐安装。
 
@@ -27,7 +27,6 @@
   - Arch：`freetype2 harfbuzz fontconfig libxkbcommon libpng`
   - Debian/Ubuntu：`libfreetype-dev libharfbuzz-dev libfontconfig-dev libxkbcommon-dev libpng-dev`
   - Fedora：`freetype-devel harfbuzz-devel fontconfig-devel libxkbcommon-devel libpng-devel`
-- **Web 壁纸构建（可选）**：`wpewebkit` 开发包（pkg-config `wpe-webkit-2.0`；Arch `wpewebkit`、Debian/Ubuntu `libwpewebkit-dev`、Fedora `wpewebkit-devel`），构建时以 `-Dweb=true` 启用；ThreeRT sidecar 打包需 Rust `cargo` 与 `node`（或 `bun`）构建 `runtime.js`，经 `THREE_RT_SRC` 环境变量注入发行版包。
 
 ---
 
@@ -48,8 +47,6 @@ makepkg -p packaging/arch/gui/PKGBUILD -si
 
 ```bash
 bash scripts/deb-build.sh
-# 含 WPE 网页壁纸 + ThreeRT sidecar 的完整包：
-LIUGUANG_WEB=1 THREE_RT_SRC=/path/to/ThreeRT bash scripts/deb-build.sh
 sudo apt install ./dist/deb/liuguang_0.4.2-1_amd64.deb \
                  ./dist/deb/liuguangctl_0.4.2-1_amd64.deb \
                  ./dist/deb/liuguang-gui_0.4.2-1_amd64.deb
@@ -63,13 +60,12 @@ bash scripts/rpm-build.sh
 sudo dnf install ~/rpmbuild/RPMS/x86_64/liuguang-0.4.2-1.*.x86_64.rpm \
                  ~/rpmbuild/RPMS/x86_64/liuguangctl-0.4.2-1.*.x86_64.rpm \
                  ~/rpmbuild/RPMS/x86_64/liuguang-gui-0.4.2-1.*.x86_64.rpm
-# 含 ThreeRT sidecar：THREE_RT_SRC=/path/to/ThreeRT bash scripts/rpm-build.sh
 ```
 
 ### 通用二进制包 / 源码包（`.tar.gz`）
 
 ```bash
-# 通用二进制包（无需包管理器；含 threert-wallpaper + runtime.js）：
+# 通用二进制包（无需包管理器）：
 tar xzf liuguang-0.4.2-linux-x86_64.tar.gz
 sudo install -m0755 liuguang-0.4.2-linux-x86_64/bin/* /usr/local/bin/
 
@@ -99,7 +95,7 @@ liuguang wayland-caps
 
 # 2. 准备个人配置
 mkdir -p ~/.config/liuguang
-cp /etc/liuguang/config.toml ~/.config/liuguang/config.toml
+cp /usr/share/doc/liuguang/example.toml ~/.config/liuguang/config.toml
 liuguang check-config ~/.config/liuguang/config.toml
 
 # 3. 启用用户级 systemd 服务

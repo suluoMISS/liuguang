@@ -40,7 +40,6 @@ depends=(
   'ffmpeg'             # dlopen libavcodec/libavformat/libavutil/libswscale & 缩略图/转码
   'libva'              # VA-API 硬件解码与 DMA-BUF 导出
   'vulkan-icd-loader'  # Vulkan Video (VK_KHR_video_decode_*) 硬件解码
-  'wpewebkit'          # Web 壁纸 (-Dweb=true 的 WPE 离屏渲染)
 )
 backup=('etc/liuguang/config.toml')
 makedepends=(
@@ -70,17 +69,7 @@ build() {
     --cache-dir "$srcdir/zig-cache" \
     --prefix "$srcdir/out" \
     -Doptimize=ReleaseFast \
-    -Dgui=false \
-    -Dweb=true
-
-  # Optional ThreeRT sidecar: THREE_RT_SRC=<checkout> builds threert-wallpaper
-  # + runtime.js into out/bin; package() installs them beside liuguang.
-  if [[ -n "${THREE_RT_SRC:-}" ]]; then
-    cargo build --release --manifest-path "$THREE_RT_SRC/webgpu/wallpaper/Cargo.toml"
-    (cd "$THREE_RT_SRC" && node tools/build.ts --renderer webgpu)
-    install -Dm0755 "$THREE_RT_SRC/webgpu/wallpaper/target/release/threert-wallpaper" "$srcdir/out/bin/threert-wallpaper"
-    install -Dm0644 "$THREE_RT_SRC/out/webgpu/runtime.js" "$srcdir/out/bin/runtime.js"
-  fi
+    -Dgui=false
 }
 
 package() {
@@ -88,11 +77,6 @@ package() {
 
   install -Dm0755 "$srcdir/out/bin/liuguang"    "$pkgdir/usr/bin/liuguang"
   install -Dm0755 "$srcdir/out/bin/liuguangctl" "$pkgdir/usr/bin/liuguangctl"
-
-  if [[ -f "$srcdir/out/bin/threert-wallpaper" ]]; then
-    install -Dm0755 "$srcdir/out/bin/threert-wallpaper" "$pkgdir/usr/bin/threert-wallpaper"
-    install -Dm0644 "$srcdir/out/bin/runtime.js" "$pkgdir/usr/bin/runtime.js"
-  fi
 
   # 单元里 ExecStart 写的是 /usr/local/bin（面向手工部署），包内必须是 /usr/bin。
   sed 's|/usr/local/bin/liuguang|/usr/bin/liuguang|g' packaging/liuguang.service \

@@ -56,7 +56,6 @@ bash scripts/build-gui.sh --release
 | `-Dgui=bool` | `bool` | `true` | 是否编译 `liuguang-gui`（`false` 可跳过 freetype/harfbuzz/fontconfig/xkb/png 依赖） |
 | `-Ddaemon=bool` | `bool` | `true` | 是否编译 `liuguang` |
 | `-Dctl=bool` | `bool` | `true` | 是否编译 `liuguangctl` |
-| `-Dweb=bool` | `bool` | `false` | 是否为守护进程启用 WPE WebKit 离屏网页壁纸支持（需系统提供 `wpe-webkit-2.0`） |
 | `-Dzui-dir=<path>` | `string` | `""` | 可选覆盖内置 `deps/zui` 目录（等价于环境变量 `LIUGUANG_ZUI_DIR`） |
 
 ---
@@ -116,7 +115,5 @@ kill "$DPID"
    ```
 4. **发布打包脚本**：
    - Arch：`packaging/arch/PKGBUILD`、`packaging/arch/gui/PKGBUILD`
-   - Debian：`scripts/deb-build.sh`（`LIUGUANG_WEB=1` 含 WPE 网页壁纸，
-     `THREE_RT_SRC=<ThreeRT checkout>` 捆绑 3D sidecar）
-   - RPM：`scripts/rpm-build.sh`（Web 默认开启，`--with threert` 需
-     `THREE_RT_SRC` 预构建产物）
+   - Debian：`scripts/deb-build.sh`
+   - RPM：`scripts/rpm-build.sh`

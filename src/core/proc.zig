@@ -75,55 +75,6 @@ pub fn spawnDetached(args: []const []const u8) bool {
     return true;
 }
 
-/// Spawns a long-lived child in the caller's session (no setsid) and returns
-/// its pid so the caller can signal/reap it. stdout/stdin go to /dev/null;
-/// stderr goes to `stderr_path` when given (sidecar logs), else /dev/null.
-pub fn spawnTracked(args: []const []const u8, stderr_path: ?[]const u8) ?i32 {
-    var zbufs: [16][1024]u8 = undefined;
-    var argv: [17:null]?[*:0]const u8 = @splat(null);
-    if (args.len == 0 or args.len > 16) return null;
-    for (args, 0..) |a, i| {
-        const z = pg.toZ(&zbufs[i], a) catch return null;
-        argv[i] = z.ptr;
-    }
-    const rc = linux.fork();
-    if (linux.errno(rc) != .SUCCESS) return null;
-    if (rc == 0) {
-        const dn = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
-        if (linux.errno(dn) == .SUCCESS) {
-            const fd: i32 = @intCast(dn);
-            _ = linux.dup2(fd, 0);
-            _ = linux.dup2(fd, 1);
-            if (fd > 2) _ = linux.close(fd);
-        }
-        if (stderr_path) |sp| {
-            var ebuf: [1024]u8 = undefined;
-            if (pg.toZ(&ebuf, sp)) |ez| {
-                const ef = linux.open(ez.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, 0o644);
-                if (linux.errno(ef) == .SUCCESS) {
-                    const efd: i32 = @intCast(ef);
-                    _ = linux.dup2(efd, 2);
-                    if (efd > 2) _ = linux.close(efd);
-                }
-            } else |_| {}
-        }
-        execSearch(args[0], &argv);
-    }
-    return @intCast(rc);
-}
-
-pub fn killPid(pid: i32, sig: linux.SIG) void {
-    _ = linux.kill(pid, sig);
-}
-
-/// Non-blocking reap: null while still running; exit status once exited.
-pub fn reapChild(pid: i32) ?u32 {
-    var st: i32 = 0;
-    const rc = linux.waitpid(pid, &st, linux.W.NOHANG);
-    if (linux.errno(rc) != .SUCCESS or rc == 0) return null;
-    return @bitCast(st);
-}
-
 pub fn runExit0(args: []const []const u8) bool {
     var zbufs: [8][1024]u8 = undefined;
     var argv: [9:null]?[*:0]const u8 = @splat(null);

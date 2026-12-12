@@ -744,7 +744,7 @@ fn buildDetailsPane(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, dx: f
     }
     const kind_w: f32 = 52;
     ui.rectBorder(.{ .x = pill_x, .y = pill_y, .w = kind_w, .h = 20 }, 10, theme.rgba(0x1f2433, 0.85), theme.rgba(0xffffff, 0.12), 1.0);
-    ui.label(.{ .x = pill_x, .y = pill_y, .w = kind_w, .h = 20 }, if (item.isWeb()) st.t("网页", "Web") else if (item.isVideo()) st.t("视频", "Video") else st.t("图片", "Image"), 10.0, .medium, .center, theme.Palette.textPrimary());
+    ui.label(.{ .x = pill_x, .y = pill_y, .w = kind_w, .h = 20 }, if (item.isVideo()) st.t("视频", "Video") else st.t("图片", "Image"), 10.0, .medium, .center, theme.Palette.textPrimary());
     pill_x += kind_w + 6;
     if (is_unsupported) {
         const cw_p: f32 = 74;
