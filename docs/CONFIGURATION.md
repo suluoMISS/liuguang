@@ -155,6 +155,10 @@ recursive = true
 - `paper_filter`（默认 `none`）：纸质滤镜，设在对应输出的 `[outputs."<输出名>"]` 段中（或经 GUI 详情页 / IPC `set_output_transform`）。取值 `none` / `xuan`（宣纸）/ `cotton`（棉纸）/ `grain`（细颗粒）。
 - `filter_intensity`（默认 `1.0`）：纸滤镜强度缩放，范围 0.0–1.0。
 
+> 注：Web / ThreeRT 的旧配置键（`web_enabled` / `web_interactive`、
+> `threert_binary` / `threert_runtime`）不在 0.4.2 发行内，活动代码不再识别；
+> 归档补丁与清单见 [`archive/v0.4.2-web-three/README.md`](../archive/v0.4.2-web-three/README.md)。
+
 ## 环境变量速查
 
 ### 运行时变量

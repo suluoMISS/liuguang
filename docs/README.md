@@ -17,3 +17,4 @@
 - [开发与构建指南 (DEVELOPMENT)](DEVELOPMENT.md) — Zig 0.17.1 工具链配置、Vulkan 头文件设定、组合构建矩阵与 `./dev.sh` 用法。
 - [验收与测试标准 (VERIFICATION)](VERIFICATION.md) — `zig build check` 静态/单元测试、ReleaseFast 产物自检与真机性能基线。
 - [项目演进记录 (PROGRESS)](PROGRESS.md) — v0.4.x 重构与演进里程碑汇总与后续规划。
+- [Web / ThreeRT 归档补丁](../archive/v0.4.2-web-three/README.md) — 已回滚至 v0.4.1 基线的可复原补丁与清单（不随 0.4.2 发行）。

@@ -16,6 +16,7 @@
 
 - **纸质滤镜（宣纸 / 棉纸 / 细颗粒）与强度调节**：新增输出级 `paper_filter`（`none` / `xuan` / `cotton` / `grain`）与 `filter_intensity`（`0.0..=1.0`），提供 Vulkan `nv12_bgra.comp` 计算着色器与 CPU 静态图双路径（VA-API/软解路径无法运行时显式置 `filter_bypassed` 标记），GUI 详情页新增四档选项片与强度滑杆，IPC `set_wallpaper` / `set_output_transform` 支持下发并持久化。
 - **GUI 动效与安全加固**：新增页面转场、媒体库卡片错峰入场与 hover/press 微交互（`Prefs.animations` 默认开启、设置页可关闭）；收紧 IPC Socket 权限至 `0600` 并加固原子写入与图像尺寸边界校验；同步产出 Arch / DEB / RPM / 源码与通用二进制 tarball 全量发行版资产。
+- **Web / ThreeRT 已归档（不随 0.4.2 发行）**：Web（WPE）壁纸与 ThreeRT 3D 壁纸增量已回滚至 v0.4.1 基线并归档，可复原补丁与清单见 [`archive/v0.4.2-web-three/README.md`](../archive/v0.4.2-web-three/README.md)；0.4.2 实际增量仅纸质滤镜、GUI 动效与安全加固。
 
 ---
 

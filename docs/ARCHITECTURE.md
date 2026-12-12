@@ -134,3 +134,9 @@ v0.4.0 默认（`preferred_decoder = "auto"`）在支持 Vulkan Video 的显卡�
 - **GUI 动效**：`Prefs.animations`（默认开、设置页可关）驱动页面转场
   （tag 900 组 translation+opacity）、库卡片入场 stagger/hover lift/press tone，
   全部复用 zui `Scene.animate`（同滚动 glide 机制），关闭时不建组不建轨道。
+
+## 7. 已归档：Web 与 ThreeRT（不随 0.4.2 发行）
+
+Web（WPE）壁纸与 ThreeRT 3D 壁纸增量已回滚归档，不在活动代码、构建选项或打包依赖中，
+ThreeRT sidecar（`threert-wallpaper` + `runtime.js`）不随 0.4.2 发行。
+可复原补丁与清单见 [`archive/v0.4.2-web-three/README.md`](../archive/v0.4.2-web-three/README.md)。

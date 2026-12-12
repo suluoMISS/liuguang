@@ -121,6 +121,7 @@ liuguang-gui                                             # 打开图形控制面
 | [docs/IPC_PROTOCOL.md](docs/IPC_PROTOCOL.md) | Unix Socket NDJSON 控制协议（32 个 RPC 方法） |
 | [docs/VERIFICATION.md](docs/VERIFICATION.md) & [docs/PROGRESS.md](docs/PROGRESS.md) | CI 门禁、实测基线与版本演进 |
 | [CONTRIBUTING.md](CONTRIBUTING.md) | 贡献规范 |
+| [archive/v0.4.2-web-three/README.md](archive/v0.4.2-web-three/README.md) | Web / ThreeRT 已归档补丁与清单（不随 0.4.2 发行） |
 
 ## 开源协议
 
