@@ -75,13 +75,21 @@ ZIG_GLOBAL_CACHE_DIR="$PWD/.zig-rpm-global" zig build \
     --cache-dir .zig-rpm-cache \
     --prefix out \
     -Doptimize=ReleaseFast \
-    -Dgui=true \
-    -Dgui=false
+    -Dgui=true
 
 %install
 install -d %{buildroot}%{_bindir}
 install -m 0755 out/bin/liuguang    %{buildroot}%{_bindir}/liuguang
 install -m 0755 out/bin/liuguangctl %{buildroot}%{_bindir}/liuguangctl
+install -m 0755 out/bin/liuguang-gui %{buildroot}%{_bindir}/liuguang-gui
+install -Dm0644 packaging/liuguang-gui.desktop \
+    %{buildroot}%{_datadir}/applications/liuguang-gui.desktop
+for size in 16 24 32 48 64 128 256 512; do
+    install -Dm0644 packaging/icons/liuguang-$size.png \
+        %{buildroot}%{_datadir}/icons/hicolor/${size}x${size}/apps/liuguang.png
+done
+install -Dm0644 packaging/icons/liuguang.svg \
+    %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/liuguang.svg
 
 install -d %{buildroot}%{_unitdir}
 # 单元文件里 ExecStart 写的是 /usr/bin/liuguang；RPM 用 %{_bindir} 替换，
