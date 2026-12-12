@@ -157,7 +157,7 @@ recursive = true
 
 > 注：Web / ThreeRT 的旧配置键（`web_enabled` / `web_interactive`、
 > `threert_binary` / `threert_runtime`）不在 0.4.2 发行内，活动代码不再识别；
-> 归档补丁与清单见 [`archive/v0.4.2-web-three/README.md`](../archive/v0.4.2-web-three/README.md)。
+> 相关补丁与清单已在本地归档保存（不随仓库分发）。
 
 ## 环境变量速查
 

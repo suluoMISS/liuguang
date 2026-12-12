@@ -139,4 +139,4 @@ v0.4.0 默认（`preferred_decoder = "auto"`）在支持 Vulkan Video 的显卡�
 
 Web（WPE）壁纸与 ThreeRT 3D 壁纸增量已回滚归档，不在活动代码、构建选项或打包依赖中，
 ThreeRT sidecar（`threert-wallpaper` + `runtime.js`）不随 0.4.2 发行。
-可复原补丁与清单见 [`archive/v0.4.2-web-three/README.md`](../archive/v0.4.2-web-three/README.md)。
+可复原补丁与清单已在本地归档保存（不随仓库分发）。

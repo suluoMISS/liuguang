@@ -75,8 +75,7 @@ tar xzf liuguang-0.4.2.tar.gz && cd liuguang-0.4.2
 
 > 通用二进制包不含 ThreeRT sidecar（无 `threert-wallpaper` / `runtime.js`），
 > `bin/` 仅含 `liuguang`、`liuguangctl`、`liuguang-gui` 三个二进制；
-> Web / ThreeRT 构建与打包钩子已随回滚删除，归档见
-> [`archive/v0.4.2-web-three/README.md`](../archive/v0.4.2-web-three/README.md)。
+> Web / ThreeRT 构建与打包钩子已随回滚删除（补丁已在本地归档保存，不随仓库分发）。
 > 依赖矩阵与构建依赖亦不含 WPE/WebKit 相关项。
 
 ### Nix / NixOS（Flake）

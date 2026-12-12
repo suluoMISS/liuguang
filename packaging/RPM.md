@@ -37,7 +37,7 @@ sudo dnf install rpm-build rpmdevtools zig pkgconf-pkg-config \
 > GUI 为独立 `liuguang-gui` 子包（上列 GUI 五项开发依赖即其构建依赖）。
 
 > 0.4.2 无 Web / ThreeRT 构建选项与捆绑钩子，依赖中不含 WPE/WebKit 相关项；
-> 已归档的补丁与清单见 [`archive/v0.4.2-web-three/README.md`](../archive/v0.4.2-web-three/README.md)。
+> 相关补丁与清单已在本地归档保存（不随仓库分发）。
 
 ### 2.2 构建
 

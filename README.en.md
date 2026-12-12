@@ -121,7 +121,7 @@ Documentation in `docs/` (Chinese) covers every subsystem in detail:
 - [docs/IPC_PROTOCOL.md](docs/IPC_PROTOCOL.md) — Unix socket NDJSON protocol (32 methods)
 - [docs/VERIFICATION.md](docs/VERIFICATION.md) & [docs/PROGRESS.md](docs/PROGRESS.md) — CI gates, benchmarks & changelog
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Contribution guidelines
-- [archive/v0.4.2-web-three/README.md](archive/v0.4.2-web-three/README.md) — Archived Web / ThreeRT patches & inventory (not shipped in 0.4.2)
+- Web / ThreeRT patches & inventory — archived locally (not distributed with the repo; not shipped in 0.4.2)
 
 ## License
 
