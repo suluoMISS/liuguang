@@ -36,7 +36,7 @@ sudo dnf install rpm-build rpmdevtools zig pkgconf-pkg-config \
 
 > GUI 为独立 `liuguang-gui` 子包（上列 GUI 五项开发依赖即其构建依赖）。
 
-> 0.4.2 无 Web / ThreeRT 构建选项与捆绑钩子，依赖中不含 WPE/WebKit 相关项；
+> 0.4.x 当前发行无 Web / ThreeRT 构建选项与捆绑钩子，依赖中不含 WPE/WebKit 相关项；
 > 相关补丁与清单已在本地归档保存（不随仓库分发）。
 
 ### 2.2 构建
@@ -48,10 +48,10 @@ bash scripts/rpm-build.sh          # 生成 tarball + rpmbuild -ba
 产物：
 
 ```
-.rpmbuild/SRPMS/liuguang-0.4.2-1.fc44.src.rpm
-.rpmbuild/RPMS/x86_64/liuguang-0.4.2-1.fc44.x86_64.rpm
-.rpmbuild/RPMS/x86_64/liuguangctl-0.4.2-1.fc44.x86_64.rpm
-.rpmbuild/RPMS/x86_64/liuguang-gui-0.4.2-1.fc44.x86_64.rpm
+.rpmbuild/SRPMS/liuguang-0.4.3-1.fc44.src.rpm
+.rpmbuild/RPMS/x86_64/liuguang-0.4.3-1.fc44.x86_64.rpm
+.rpmbuild/RPMS/x86_64/liuguangctl-0.4.3-1.fc44.x86_64.rpm
+.rpmbuild/RPMS/x86_64/liuguang-gui-0.4.3-1.fc44.x86_64.rpm
 ```
 
 其他用法：
@@ -64,7 +64,7 @@ RPM_TOPDIR=/var/tmp/rpm bash scripts/rpm-build.sh   # 指定 _topdir
 
 ### 2.3 构建结构说明（几个不明显但重要的点）
 
-- **`%build` 使用 `zig build -Doptimize=ReleaseFast -Dgui=false`**：无需 Cargo/网络拉取外部 crate，构建过程离线可复现。
+- **`%build` 使用 `zig build -Doptimize=ReleaseFast -Dgui=true`**：无需 Cargo/网络拉取外部 crate，同时产出 `liuguang`、`liuguangctl` 与 `liuguang-gui` 三个子包，构建过程离线可复现。
 - **入包内容是白名单**，不是黑名单。仓库里有 `视频/`（2.1 GB 素材）、`.zig-cache/`、`zig-out/`、
   `.audit/`、`.git/` —— 黑名单漏一个就是几个 GB。
 - **`vendor/` 是 npm 方案放的预编译二进制**，与 RPM 构建互不干扰。
@@ -78,8 +78,8 @@ RPM_TOPDIR=/var/tmp/rpm bash scripts/rpm-build.sh   # 指定 _topdir
 ### 3.1 安装
 
 ```bash
-sudo dnf install .rpmbuild/RPMS/x86_64/liuguang-0.4.2-1.fc44.x86_64.rpm \
-                 .rpmbuild/RPMS/x86_64/liuguangctl-0.4.2-1.fc44.x86_64.rpm
+sudo dnf install .rpmbuild/RPMS/x86_64/liuguang-0.4.3-1.fc44.x86_64.rpm \
+                 .rpmbuild/RPMS/x86_64/liuguangctl-0.4.3-1.fc44.x86_64.rpm
 ```
 
 `%pre` 会用 sysusers 创建系统用户 `liuguang` 与组 `liuguang-ctl`；
@@ -97,7 +97,7 @@ sudo liuguangctl status          # 或在 liuguang-ctl 组内免 sudo
 
 ```bash
 # 改 spec 的 Release（如 1 → 2）后重打，然后：
-sudo dnf upgrade ./liuguang-0.4.2-1.fc44.x86_64.rpm
+sudo dnf upgrade ./liuguang-0.4.3-1.fc44.x86_64.rpm
 ```
 
 `%config(noreplace)` 保证 `/etc/liuguang/config.toml` **不会被覆盖**（你的改动保留，
@@ -202,20 +202,20 @@ RPM_TOPDIR=/somewhere bash scripts/rpm-build.sh    # 指定 _topdir
 产物位置（默认）：
 
 ```
-~/rpmbuild/RPMS/x86_64/liuguang-0.4.2-1.fc44.x86_64.rpm
-~/rpmbuild/RPMS/x86_64/liuguangctl-0.4.2-1.fc44.x86_64.rpm
-~/rpmbuild/RPMS/x86_64/liuguang-gui-0.4.2-1.fc44.x86_64.rpm
-~/rpmbuild/SRPMS/liuguang-0.4.2-1.fc44.src.rpm
+~/rpmbuild/RPMS/x86_64/liuguang-0.4.3-1.fc44.x86_64.rpm
+~/rpmbuild/RPMS/x86_64/liuguangctl-0.4.3-1.fc44.x86_64.rpm
+~/rpmbuild/RPMS/x86_64/liuguang-gui-0.4.3-1.fc44.x86_64.rpm
+~/rpmbuild/SRPMS/liuguang-0.4.3-1.fc44.src.rpm
 ```
 
 ### 6.2 安装 / 升级 / 卸载
 
 ```bash
-sudo dnf install ./liuguang-0.4.2-1.fc44.x86_64.rpm ./liuguangctl-0.4.2-1.fc44.x86_64.rpm
+sudo dnf install ./liuguang-0.4.3-1.fc44.x86_64.rpm ./liuguangctl-0.4.3-1.fc44.x86_64.rpm
 sudo systemctl enable --now liuguang
 
 # 升级：先把 spec 的 Release 加一（1 → 2），重打，再
-sudo dnf upgrade ./liuguang-0.4.2-1.fc44.x86_64.rpm
+sudo dnf upgrade ./liuguang-0.4.3-1.fc44.x86_64.rpm
 
 # 卸载（含配置：加 --noscripts 不会删配置，见 6.4）
 sudo dnf remove liuguang liuguangctl

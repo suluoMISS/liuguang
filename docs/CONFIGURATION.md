@@ -1,4 +1,4 @@
-# 配置指南（v0.4.2）
+# 配置指南（v0.4.3）
 
 **流光（Liuguang）** 使用 TOML 格式配置文件。完整带注释模板位于仓库 [config/example.toml](../config/example.toml)（安装后默认部署至 `/etc/liuguang/config.toml`）。
 

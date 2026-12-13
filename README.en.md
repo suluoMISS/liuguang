@@ -8,7 +8,7 @@ Zero-copy live wallpaper engine for Linux — Wayland layer-shell & headless DRM
 
 [简体中文](README.md) · English
 
-[![Release v0.4.2](https://img.shields.io/badge/release-v0.4.2-10b981?style=flat-square)](https://github.com/suluoMISS/liuguang/releases/tag/v0.4.2)
+[![Release v0.4.3](https://img.shields.io/badge/release-v0.4.3-10b981?style=flat-square)](https://github.com/suluoMISS/liuguang/releases/tag/v0.4.3)
 [![CI](https://github.com/suluoMISS/liuguang/actions/workflows/ci.yml/badge.svg)](https://github.com/suluoMISS/liuguang/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -73,13 +73,13 @@ Measured on NVIDIA RTX 4060 Laptop + Intel RPL-S under `niri` (2560×1600@165Hz)
 **Arch Linux** (download `.pkg.tar.zst` from [Releases](https://github.com/suluoMISS/liuguang/releases) or build via `packaging/arch/PKGBUILD`):
 
 ```bash
-sudo pacman -U liuguang-0.4.2-11-x86_64.pkg.tar.zst liuguang-gui-0.4.2-2-x86_64.pkg.tar.zst
+sudo pacman -U liuguang-0.4.3-1-x86_64.pkg.tar.zst liuguang-gui-0.4.3-1-x86_64.pkg.tar.zst
 ```
 
 **Debian / Ubuntu** (download `.deb` from Releases or run `bash scripts/deb-build.sh`):
 
 ```bash
-sudo apt install ./liuguang_0.4.2-1_amd64.deb ./liuguangctl_0.4.2-1_amd64.deb ./liuguang-gui_0.4.2-1_amd64.deb
+sudo apt install ./liuguang_0.4.3-1_amd64.deb ./liuguangctl_0.4.3-1_amd64.deb ./liuguang-gui_0.4.3-1_amd64.deb
 ```
 
 **Fedora / RPM & NixOS**: See [packaging/RPM.md](packaging/RPM.md), or run `nix build .#liuguang` / `nix build .#liuguang-gui`.

@@ -4,7 +4,7 @@
 #   Zig ReleaseFast 构建已剥离调试符号，避免 rpmbuild 产出空的 debuginfo 子包。
 
 Name:           liuguang
-Version:        0.4.2
+Version:        0.4.3
 Release:        1%{?dist}
 Summary:        Dynamic wallpaper engine: Wayland layer (desktop) and DRM/KMS (headless)
 
@@ -184,6 +184,11 @@ install -d %{buildroot}/srv/wallpapers/videos
 %{_datadir}/icons/hicolor/scalable/apps/liuguang.svg
 
 %changelog
+* Sun Dec 13 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.4.3-1
+- Refine GUI motion system: directional page transitions with outgoing dissolve, spring-damped sidebar indicator glide, staggered card entrances, bidirectional hover/press feedback, and slide/fade overlays with persistent layer clocks
+- Fix ZUI Scene.known() so newly pushed groups accept entrance animations on their very first build frame before finish()
+- Sync Flake, Arch .SRCINFO, packaging metadata, and bilingual documentation; remove leftover local metadata
+
 * Thu Dec 10 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.4.2-1
 - Paper filters (xuan paper, cotton paper, fine grain) via Vulkan compute shader for video and a CPU path for images
 * Tue Dec 08 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.4.1-1
@@ -364,14 +369,14 @@ install -d %{buildroot}/srv/wallpapers/videos
   - 状态：`status` 的每通道新增 `pinned`；`state.json` 持久化并在重启后恢复
   - GUI：「只放这一项（不轮换）」勾选框；CLI：`set --pin` / `pin on|off`
 
-* Fri Nov 21 2026 Liuguang maintainers <dev@liuguang.local> - 0.2.0-4
+* Fri Nov 21 2026 Liuguang maintainers <maintainers@liuguang.invalid> - 0.2.0-4
 - feat(core): DmaBufFrame 支持多 object/fd 与帧寿命延长器（NV12 在 NVIDIA 上是 2 个 fd）
 - feat(vaapi): 新 crate liuguang-vaapi——libva 导出 + ffmpeg 解码，NV12 零拷贝直通
   （**本 spec 不启用** 该 feature：Fedora 主仓无 ffmpeg/libva 开发包）
 - feat(daemon): media.video_vaapi（auto|off|节点路径）与按首帧修饰符选渲染节点
 - feat(config): 媒体库统一到 ~/Pictures/Wallpapers（图片与视频同目录）
 - docs: ARCHITECTURE §8.6、PROGRESS 0.2.0-4、VERIFICATION_2026-11-21_VAAPI_ZEROCOPY
-* Fri Nov 21 2026 Liuguang maintainers <dev@liuguang.local> - 0.2.0-3
+* Fri Nov 21 2026 Liuguang maintainers <maintainers@liuguang.invalid> - 0.2.0-3
 - feat(gui): 视频封面由守护进程抽帧（IPC get_thumbnail，PNG+base64），GUI 卡片显示真实帧
 - feat(gui): 目标输出下拉（多显示器）、转场效果与时长控件
 - fix(gui): 媒体库按页取全（此前只画第一页，路径靠后的视频根本找不到）

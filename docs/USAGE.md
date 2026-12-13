@@ -1,4 +1,4 @@
-# 命令行使用手册（v0.4.2）
+# 命令行使用手册（v0.4.3）
 
 **流光（Liuguang）** 安装后包含三个纯 Zig 静态构建的核心可执行文件：
 1. `liuguang` — 后台动态壁纸守护进程与配置检查工具
@@ -66,7 +66,7 @@ liuguang --backend mock --headless --socket /tmp/liuguang.sock
 | `lang` | `liuguangctl lang [get\|system\|zh-Hans\|en-US]` | 查看或设置 CLI / TUI / GUI / Daemon 全局语言偏好（写入 `prefs.toml`） |
 | `tui` | `liuguangctl tui` / `liuguangctl tui --dump 120x36` | 打开原生 ANSI/SGR 交互控制台 |
 
-### `status` 典型输出示例（v0.4.2 Vulkan Video 零拷贝）
+### `status` 典型输出示例（v0.4.3 Vulkan Video 零拷贝）
 
 ```text
 状态:       Playing (来源: playlist, 后端: wayland, 解码: vulkan:h264(dmabuf-xrgb))

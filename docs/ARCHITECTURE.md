@@ -1,6 +1,6 @@
-# 系统架构设计（v0.4.2）
+# 系统架构设计（v0.4.3）
 
-**流光（Liuguang）v0.4.2** 采用 **Pure Zig 0.17.1** 单仓库多模块架构，核心设计目标是：**极简依赖、极低显存/内存占用、硬解帧零拷贝直通、桌面与大屏模式共享一套稳定内核**。
+**流光（Liuguang）v0.4.3** 采用 **Pure Zig 0.17.1** 单仓库多模块架构，核心设计目标是：**极简依赖、极低显存/内存占用、硬解帧零拷贝直通、桌面与大屏模式共享一套稳定内核**。
 
 ---
 
@@ -122,7 +122,7 @@ v0.4.0 默认（`preferred_decoder = "auto"`）在支持 Vulkan Video 的显卡�
 - **GUI 可见优先调度（`src/gui/pages.zig` + `ipc_worker.zig`）**：滚动媒体库时先将可视区域卡片反向压入 LIFO 队列，再补充前后缓冲区，确保视口左上角首选卡片优先显示；超时或失败自动标记 `.thumb_failed` 并在约 `1.2s` 后触发退避重试。
 - **零唤醒空闲**：`liuguang-gui` 与 `liuguang` 均基于 `core.loop` 的 `epoll + eventfd + signalfd` 构建，在静止显示或待机界面下 CPU 占用稳定接近 **0%**。
 
-## 6. 纸质滤镜与界面动画（v0.4.2）
+## 6. 纸质滤镜与界面动画（v0.4.2–v0.4.3）
 
 - **纸质滤镜**（`paper_filter = none|xuan|cotton|grain` + `filter_intensity`，每输出独立）：
   参数表在 `src/core/config.zig`（`PaperParams`/`paperParamsFor`）。Vulkan 路径在
@@ -131,9 +131,10 @@ v0.4.0 默认（`preferred_decoder = "auto"`）在支持 Vulkan Video 的显卡�
   零拷贝 lint 约束下不做整图拷贝）。VA-API/软件视频路径无法跑滤镜时置
   `paperBypassed` 标记而非静默假装。GUI 详情页有四档选项片 + 强度滑杆，
   IPC `set_wallpaper`/`set_output_transform` 接受两键并持久化。
-- **GUI 动效**：`Prefs.animations`（默认开、设置页可关）驱动页面转场
-  （tag 900 组 translation+opacity）、库卡片入场 stagger/hover lift/press tone，
-  全部复用 zui `Scene.animate`（同滚动 glide 机制），关闭时不建组不建轨道。
+- **GUI 动效**：`Prefs.animations`（默认开、设置页可关）驱动方向性页面转场
+  （per-page `PAGE_TAG_BASE` 淡入淡出 + `PAGE_SHIFT_BASE` 位移）、弹簧阻尼侧栏指示胶囊、
+  媒体库卡片错峰入场/双向悬停上浮/按压回弹，以及详情栏与各类浮层的持久化独立时钟动画；
+  全部复用 zui `Scene.animate`（并修复 `Scene.known()` 以在 `finish()` 前识别新建组首帧入场），关闭时不建组不建轨道。
 
 ## 7. 已归档：Web 与 ThreeRT（不随 0.4.2 发行）
 

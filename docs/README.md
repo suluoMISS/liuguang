@@ -1,6 +1,6 @@
-# 流光（Liuguang）v0.4.2 文档索引
+# 流光（Liuguang）v0.4.3 文档索引
 
-欢迎查阅 **流光（Liuguang）v0.4.2** 技术与使用文档。自 v0.4.0 起项目已全面迁移至 **纯 Zig 0.17.1** 内核与 **ZUI + Vulkan 1.3** 自研界面，移除 Rust、Cargo、GStreamer 与 GTK4/libadwaita 依赖。
+欢迎查阅 **流光（Liuguang）v0.4.3** 技术与使用文档。自 v0.4.0 起项目已全面迁移至 **纯 Zig 0.17.1** 内核与 **ZUI + Vulkan 1.3** 自研界面，移除 Rust、Cargo、GStreamer 与 GTK4/libadwaita 依赖。
 
 ## 用户指南
 

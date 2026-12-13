@@ -8,7 +8,7 @@ Linux 零拷贝动态壁纸引擎——支持 Wayland 壁纸层与无头 DRM/KMS
 
 简体中文 · [English](README.en.md)
 
-[![Release v0.4.2](https://img.shields.io/badge/release-v0.4.2-10b981?style=flat-square)](https://github.com/suluoMISS/liuguang/releases/tag/v0.4.2)
+[![Release v0.4.3](https://img.shields.io/badge/release-v0.4.3-10b981?style=flat-square)](https://github.com/suluoMISS/liuguang/releases/tag/v0.4.3)
 [![CI](https://github.com/suluoMISS/liuguang/actions/workflows/ci.yml/badge.svg)](https://github.com/suluoMISS/liuguang/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
 
@@ -73,13 +73,13 @@ Linux 零拷贝动态壁纸引擎——支持 Wayland 壁纸层与无头 DRM/KMS
 **Arch Linux**（从 [Releases](https://github.com/suluoMISS/liuguang/releases) 下载 `.pkg.tar.zst`，或用 `packaging/arch/PKGBUILD` 本地构建）：
 
 ```bash
-sudo pacman -U liuguang-0.4.2-11-x86_64.pkg.tar.zst liuguang-gui-0.4.2-2-x86_64.pkg.tar.zst
+sudo pacman -U liuguang-0.4.3-1-x86_64.pkg.tar.zst liuguang-gui-0.4.3-1-x86_64.pkg.tar.zst
 ```
 
 **Debian / Ubuntu**（Releases 提供 `.deb`，或执行 `bash scripts/deb-build.sh`）：
 
 ```bash
-sudo apt install ./liuguang_0.4.2-1_amd64.deb ./liuguangctl_0.4.2-1_amd64.deb ./liuguang-gui_0.4.2-1_amd64.deb
+sudo apt install ./liuguang_0.4.3-1_amd64.deb ./liuguangctl_0.4.3-1_amd64.deb ./liuguang-gui_0.4.3-1_amd64.deb
 ```
 
 **Fedora / RPM & NixOS**：RPM 见 [packaging/RPM.md](packaging/RPM.md)；Nix 可直接 `nix build .#liuguang` / `nix build .#liuguang-gui`。

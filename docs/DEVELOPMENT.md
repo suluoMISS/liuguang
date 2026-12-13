@@ -1,6 +1,6 @@
-# 开发与构建指南（v0.4.2）
+# 开发与构建指南（v0.4.3）
 
-**流光（Liuguang）v0.4.2** 使用 **Zig 0.17.1** 统一构建守护进程（`liuguang`）、控制端（`liuguangctl`）及图形界面（`liuguang-gui`）。
+**流光（Liuguang）v0.4.3** 使用 **Zig 0.17.1** 统一构建守护进程（`liuguang`）、控制端（`liuguangctl`）及图形界面（`liuguang-gui`）。
 
 ---
 

@@ -1,4 +1,4 @@
-# 图形控制面板指南（`liuguang-gui`，v0.4.2）
+# 图形控制面板指南（`liuguang-gui`，v0.4.3）
 
 **`liuguang-gui`** 是采用纯 Zig 图形基座 **ZUI 0.1.2 + zui-kit 0.1.0 + Vulkan 1.3** 构建的桌面控制中心（二进制仅 **0.86 MB**，取代旧版 GTK4/libadwaita），采用暗色 **Obsidian Crystal + Liquid Glass** 视觉语言。
 

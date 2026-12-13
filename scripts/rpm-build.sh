@@ -37,7 +37,7 @@ PKGDIR="$STAGE/$NAME-$VERSION"
 mkdir -p "$PKGDIR"
 
 # 白名单：只有 Zig 构建与打包真正需要的源码和资产
-for item in build.zig build.zig.zon build-support deps protocols src config packaging docs dev.sh LICENSE README.md; do
+for item in build.zig build.zig.zon build-support deps protocols src config packaging docs dev.sh LICENSE README.md README.en.md; do
     [ -e "$ROOT/$item" ] || { echo "[rpm-build] 缺少 $item" >&2; exit 1; }
     cp -a "$ROOT/$item" "$PKGDIR/"
 done
@@ -46,10 +46,15 @@ for script in install.sh install-user-session.sh build-gui.sh gen-outputs-config
     [ -e "$ROOT/scripts/$script" ] || { echo "[rpm-build] 缺少 scripts/$script" >&2; exit 1; }
     cp -a "$ROOT/scripts/$script" "$PKGDIR/scripts/"
 done
-# 内部归档与旧版 npm 目录不属于源码包
-rm -rf "$PKGDIR/packaging/npm" "$PKGDIR/docs/archive"
+# 内部归档、旧版 npm 目录与 makepkg 本地构建产物不属于源码包
+rm -rf "$PKGDIR/packaging/npm" "$PKGDIR/docs/archive" \
+       "$PKGDIR/packaging/arch/src" "$PKGDIR/packaging/arch/pkg" \
+       "$PKGDIR/packaging/arch/.work" "$PKGDIR/packaging/arch/dist" \
+       "$PKGDIR/packaging/arch/gui/src" "$PKGDIR/packaging/arch/gui/pkg" \
+       "$PKGDIR/packaging/arch/gui/.work" "$PKGDIR/packaging/arch/gui/dist"
+find "$PKGDIR/packaging/arch" -name '*.pkg.tar.*' -delete
 # 清理可能残留的构建缓存
-find "$PKGDIR" -depth -type d \( -name .zig-cache -o -name zig-out -o -name target \) -prune -exec rm -rf {} +
+find "$PKGDIR" -depth -type d \( -name .zig-cache -o -name zig-cache -o -name zig-global-cache -o -name zig-out -o -name target \) -prune -exec rm -rf {} +
 
 mkdir -p "$TOPDIR/SOURCES"
 TARBALL="$TOPDIR/SOURCES/$NAME-$VERSION.tar.gz"

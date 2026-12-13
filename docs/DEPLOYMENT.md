@@ -1,4 +1,4 @@
-# 部署与安装指南（v0.4.2）
+# 部署与安装指南（v0.4.3）
 
 自 **v0.4.0** 起，**流光（Liuguang）** 使用纯 **Zig 0.17.1** 与 **ZUI + Vulkan 1.3** 构建，不再依赖 Rust、Cargo、GStreamer 或 GTK4/libadwaita。
 
@@ -36,7 +36,7 @@
 
 ```bash
 # 使用发布包安装：
-sudo pacman -U liuguang-0.4.2-11-x86_64.pkg.tar.zst liuguang-gui-0.4.2-2-x86_64.pkg.tar.zst
+sudo pacman -U liuguang-0.4.3-1-x86_64.pkg.tar.zst liuguang-gui-0.4.3-1-x86_64.pkg.tar.zst
 
 # 或从仓库本地打包（详见 packaging/arch/README.md）：
 makepkg -p packaging/arch/PKGBUILD -si
@@ -47,9 +47,9 @@ makepkg -p packaging/arch/gui/PKGBUILD -si
 
 ```bash
 bash scripts/deb-build.sh
-sudo apt install ./dist/deb/liuguang_0.4.2-1_amd64.deb \
-                 ./dist/deb/liuguangctl_0.4.2-1_amd64.deb \
-                 ./dist/deb/liuguang-gui_0.4.2-1_amd64.deb
+sudo apt install ./dist/deb/liuguang_0.4.3-1_amd64.deb \
+                 ./dist/deb/liuguangctl_0.4.3-1_amd64.deb \
+                 ./dist/deb/liuguang-gui_0.4.3-1_amd64.deb
 ```
 
 ### Fedora / openSUSE（`.rpm`）
@@ -57,20 +57,20 @@ sudo apt install ./dist/deb/liuguang_0.4.2-1_amd64.deb \
 ```bash
 bash scripts/rpm-build.sh
 # 产物位于 ~/rpmbuild/RPMS/x86_64/（RPM_TOPDIR 可覆盖），详见 packaging/RPM.md
-sudo dnf install ~/rpmbuild/RPMS/x86_64/liuguang-0.4.2-1.*.x86_64.rpm \
-                 ~/rpmbuild/RPMS/x86_64/liuguangctl-0.4.2-1.*.x86_64.rpm \
-                 ~/rpmbuild/RPMS/x86_64/liuguang-gui-0.4.2-1.*.x86_64.rpm
+sudo dnf install ~/rpmbuild/RPMS/x86_64/liuguang-0.4.3-1.*.x86_64.rpm \
+                 ~/rpmbuild/RPMS/x86_64/liuguangctl-0.4.3-1.*.x86_64.rpm \
+                 ~/rpmbuild/RPMS/x86_64/liuguang-gui-0.4.3-1.*.x86_64.rpm
 ```
 
 ### 通用二进制包 / 源码包（`.tar.gz`）
 
 ```bash
 # 通用二进制包（无需包管理器）：
-tar xzf liuguang-0.4.2-linux-x86_64.tar.gz
-sudo install -m0755 liuguang-0.4.2-linux-x86_64/bin/* /usr/local/bin/
+tar xzf liuguang-0.4.3-linux-x86_64.tar.gz
+sudo install -m0755 liuguang-0.4.3-linux-x86_64/bin/* /usr/local/bin/
 
 # 源码包（在 Fedora 上构建 RPM；也可直接 zig build）：
-tar xzf liuguang-0.4.2.tar.gz && cd liuguang-0.4.2
+tar xzf liuguang-0.4.3.tar.gz && cd liuguang-0.4.3
 ```
 
 > 通用二进制包不含 ThreeRT sidecar（无 `threert-wallpaper` / `runtime.js`），
