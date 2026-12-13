@@ -18,27 +18,59 @@ const flag_gradient: u8 = 1;
 const flag_colored: u8 = 2;
 
 pub const Instance = extern struct {
-    rect: [4]f32, radii: [4]f16 = @splat(0), fill: u32 = 0, edge_color: u32 = 0,
-    edge_width: f16 = 0, soft: f16 = 0, source: [4]u16 = @splat(0), layer: u16 = 0,
-    kind: Kind, flags: u8 = 0, transform: u16, clip: u16, opacity: f16, tone: [2]u8,
-    texture: u8 = 0, spare: [7]u8 = @splat(0),
+    rect: [4]f32,
+    radii: [4]f16 = @splat(0),
+    fill: u32 = 0,
+    edge_color: u32 = 0,
+    edge_width: f16 = 0,
+    soft: f16 = 0,
+    source: [4]u16 = @splat(0),
+    layer: u16 = 0,
+    kind: Kind,
+    flags: u8 = 0,
+    transform: u16,
+    clip: u16,
+    opacity: f16,
+    tone: [2]u8,
+    texture: u8 = 0,
+    spare: [7]u8 = @splat(0),
 };
 comptime {
     std.debug.assert(@sizeOf(Instance) == 64);
 }
 pub const TransformRecord = extern struct {
-    matrix: [6]f32, parent: u16, motion: u16, spare: u32 = 0,
+    matrix: [6]f32,
+    parent: u16,
+    motion: u16,
+    spare: u32 = 0,
 };
 pub const ClipRecord = extern struct {
-    rect: [4]f32, radius: f32, transform: u16, parent: u16, spare: [2]u32 = .{ 0, 0 },
+    rect: [4]f32,
+    radius: f32,
+    transform: u16,
+    parent: u16,
+    spare: [2]u32 = .{ 0, 0 },
 };
 pub const GradientRecord = extern struct {
-    kind: u32, count: u32 = 0, spare: [2]u32 = .{ 0, 0 }, params: [4]f32,
-    colors: [8]u32 = @splat(0), positions: [8]f32 = @splat(0),
+    kind: u32,
+    count: u32 = 0,
+    spare: [2]u32 = .{ 0, 0 },
+    params: [4]f32,
+    colors: [8]u32 = @splat(0),
+    positions: [8]f32 = @splat(0),
 };
 pub const MotionRecord = extern struct {
-    from: [2]f32, velocity: [2]f32, to: [2]f32, spare: [2]f32 = .{ 0, 0 },
-    start: f32, duration: f32, property: u8, curve: u8, next: u16, cycle: u32 = 0, params: [4]f32,
+    from: [2]f32,
+    velocity: [2]f32,
+    to: [2]f32,
+    spare: [2]f32 = .{ 0, 0 },
+    start: f32,
+    duration: f32,
+    property: u8,
+    curve: u8,
+    next: u16,
+    cycle: u32 = 0,
+    params: [4]f32,
 };
 pub const Step = union(enum) { draw: struct { first: u32, count: u32 }, layer: u16, backdrop: u16 };
 
@@ -49,7 +81,12 @@ const Eased = struct { tag: Tag, slot: u32, item: u32, ease: zui.Ease, to: Insta
 const Chunk = struct { bounds: Rect, group: u16 };
 
 const Going = struct {
-    slot: u32, order: u32, from: Instance, to: Instance, track: motion.Track, area: Rect,
+    slot: u32,
+    order: u32,
+    from: Instance,
+    to: Instance,
+    track: motion.Track,
+    area: Rect,
 };
 
 fn earlier(_: void, a: Eased, b: Eased) bool {
@@ -59,10 +96,14 @@ fn earlier(_: void, a: Eased, b: Eased) bool {
 const Outside = struct { matrix: [6]f32, anchor: u16 };
 
 const Build = struct {
-    items: std.ArrayList(Entry) = .empty, nodes: std.ArrayList(Node) = .empty,
-    clips: std.ArrayList(ClipRecord) = .empty, instances: std.ArrayList(Instance) = .empty,
-    gradients: std.ArrayList(GradientRecord) = .empty, tags: std.ArrayList(Tag) = .empty,
-    eased: std.ArrayList(Eased) = .empty, chunks: std.ArrayList(Chunk) = .empty,
+    items: std.ArrayList(Entry) = .empty,
+    nodes: std.ArrayList(Node) = .empty,
+    clips: std.ArrayList(ClipRecord) = .empty,
+    instances: std.ArrayList(Instance) = .empty,
+    gradients: std.ArrayList(GradientRecord) = .empty,
+    tags: std.ArrayList(Tag) = .empty,
+    eased: std.ArrayList(Eased) = .empty,
+    chunks: std.ArrayList(Chunk) = .empty,
     effects: std.ArrayList(glass_mod.Effect) = .empty,
 
     fn deinit(b: *Build, gpa: Allocator) void {
@@ -86,14 +127,35 @@ const Tail = struct { node: u16, instance: u32, item: u32, gradient: u32, clip: 
 const Start = struct { tag: Tag, motion: zui.Motion };
 
 pub const Node = struct {
-    tag: Tag, parent: u16, frame: u16,
-    local: [6]f32, world: [6]f32, delta: [6]f32 = identity,
-    shade: f32 = 1, hue: [2]f32 = .{ 1, 1 },
-    hash: u64, clip: u16, area: ?Rect = null,
-    alpha: f32, tone: [2]f32, fade: ?[4]f32, blur: f32 = 0, backdrop_blur: f32 = 0,
-    depth: u8, first: u32, end: u32 = 0, item_first: u32 = 0, item_end: u32 = 0,
-    own: ?Rect = null, bounds: ?Rect = null, mask: ?Rect = null, live: ?Rect = null,
-    image: u16 = none, effect: u16 = none, exit: ?zui.Motion = null, leaving: bool = false,
+    tag: Tag,
+    parent: u16,
+    frame: u16,
+    local: [6]f32,
+    world: [6]f32,
+    delta: [6]f32 = identity,
+    shade: f32 = 1,
+    hue: [2]f32 = .{ 1, 1 },
+    hash: u64,
+    clip: u16,
+    area: ?Rect = null,
+    alpha: f32,
+    tone: [2]f32,
+    fade: ?[4]f32,
+    blur: f32 = 0,
+    backdrop_blur: f32 = 0,
+    depth: u8,
+    first: u32,
+    end: u32 = 0,
+    item_first: u32 = 0,
+    item_end: u32 = 0,
+    own: ?Rect = null,
+    bounds: ?Rect = null,
+    mask: ?Rect = null,
+    live: ?Rect = null,
+    image: u16 = none,
+    effect: u16 = none,
+    exit: ?zui.Motion = null,
+    leaving: bool = false,
     content: u64 = 0,
 
     pub fn box(n: Node) ?Rect {
@@ -121,13 +183,26 @@ fn lower(comptime T: type, items: []const T, tag: Tag) usize {
 }
 
 pub const Scene = struct {
-    diff: bool = true, gpa: Allocator, textures: *canvas.Textures, index: u5,
-    scale: f32 = 1, now_ns: u64 = 0, now: Build = .{}, before: Build = .{},
-    owned: std.ArrayList(Owned) = .empty, stack: std.ArrayList(u16) = .empty,
-    damage: std.ArrayList(Rect) = .empty, going: std.ArrayList(Going) = .empty,
-    passing: std.ArrayList(Going) = .empty, sent: std.ArrayList(u64) = .empty, tail: ?Tail = null,
-    whole: bool = false, fresh: bool = false, moved: bool = false,
-    failed: bool = false, keeps: bool = false,
+    diff: bool = true,
+    gpa: Allocator,
+    textures: *canvas.Textures,
+    index: u5,
+    scale: f32 = 1,
+    now_ns: u64 = 0,
+    now: Build = .{},
+    before: Build = .{},
+    owned: std.ArrayList(Owned) = .empty,
+    stack: std.ArrayList(u16) = .empty,
+    damage: std.ArrayList(Rect) = .empty,
+    going: std.ArrayList(Going) = .empty,
+    passing: std.ArrayList(Going) = .empty,
+    sent: std.ArrayList(u64) = .empty,
+    tail: ?Tail = null,
+    whole: bool = false,
+    fresh: bool = false,
+    moved: bool = false,
+    failed: bool = false,
+    keeps: bool = false,
 
     pub fn init(gpa: Allocator, textures: *canvas.Textures, index: u5) Scene {
         return .{ .gpa = gpa, .textures = textures, .index = index };
@@ -150,11 +225,15 @@ pub const Scene = struct {
     }
 
     pub fn item(s: *Scene, tag: Tag, value: zui.Item) void {
-        s.add(tag, value) catch { s.failed = true; };
+        s.add(tag, value) catch {
+            s.failed = true;
+        };
     }
 
     pub fn push(s: *Scene, tag: Tag, group: zui.Group) void {
-        s.open(tag, group) catch { s.failed = true; };
+        s.open(tag, group) catch {
+            s.failed = true;
+        };
     }
 
     pub fn pop(s: *Scene) void {
@@ -166,7 +245,9 @@ pub const Scene = struct {
 
     pub fn end(s: *Scene) void {
         while (s.stack.items.len > 0) s.pop();
-        if (!s.failed) s.finish() catch { s.failed = true; };
+        if (!s.failed) s.finish() catch {
+            s.failed = true;
+        };
         if (!s.failed) return;
         std.mem.swap(Build, &s.now, &s.before);
         s.textures.builds[s.index] -= 1;
@@ -220,7 +301,8 @@ pub const Scene = struct {
         for (s.now.nodes.items) |n| s.keeps = s.keeps or n.exit != null;
         try s.sent.resize(s.gpa, (s.now.instances.items.len + 16383) >> 14);
         @memset(s.sent.items, 0);
-        s.fresh = true; s.moved = true;
+        s.fresh = true;
+        s.moved = true;
     }
 
     fn ease(s: *Scene) void {
@@ -254,11 +336,17 @@ pub const Scene = struct {
             const pad = @as(f32, from.soft) * 1.5 + 1;
             const before = boundsOf(world, widen(asRect(from.rect), pad));
             const going_now: Going = .{
-                .slot = e.slot, .order = @intCast(at), .from = from, .to = to,
+                .slot = e.slot,
+                .order = @intCast(at),
+                .from = from,
+                .to = to,
                 .area = join(before, entry.bounds),
                 .track = .{
-                    .curve = e.ease.curve, .start_ns = s.now_ns,
-                    .duration_ms = e.ease.duration_ms, .from = .{ 0, 0 }, .to = .{ 1, 1 },
+                    .curve = e.ease.curve,
+                    .start_ns = s.now_ns,
+                    .duration_ms = e.ease.duration_ms,
+                    .from = .{ 0, 0 },
+                    .to = .{ 1, 1 },
                 },
             };
             s.passing.appendAssumeCapacity(going_now);
@@ -291,17 +379,23 @@ pub const Scene = struct {
             const gone = n.tag != 0 and n.exit != null and !s.known(n.tag);
             if (n.leaving and !gone and n.tag != 0) {
                 var home = n.exit.?;
-                home.to = motion.Track.rest(home.property).to; home.from = null;
+                home.to = motion.Track.rest(home.property).to;
+                home.from = null;
                 try starts.append(s.gpa, .{ .tag = n.tag, .motion = home });
             }
-            if (!gone) { at += 1; continue; }
+            if (!gone) {
+                at += 1;
+                continue;
+            }
             const now = &s.now;
             if (now.nodes.items.len + last - at >= varied) return error.OutOfMemory;
             const base: u16 = @intCast(now.nodes.items.len);
             const shift: u32 = @intCast(now.instances.items.len);
             const item_shift: u32 = @intCast(now.items.items.len);
             if (s.tail == null) s.tail = .{
-                .node = base, .instance = shift, .item = item_shift,
+                .node = base,
+                .instance = shift,
+                .item = item_shift,
                 .gradient = @intCast(now.gradients.items.len),
                 .clip = @intCast(now.clips.items.len),
             };
@@ -314,13 +408,18 @@ pub const Scene = struct {
                 copy.parent = if (outer) none else part.parent - low + base;
                 const inner = part.frame >= low and part.frame < high;
                 copy.frame = if (inner) part.frame - low + base else base;
-                copy.first = part.first - n.first + shift; copy.end = part.end - n.first + shift;
+                copy.first = part.first - n.first + shift;
+                copy.end = part.end - n.first + shift;
                 copy.item_first = part.item_first - n.item_first + item_shift;
                 copy.item_end = part.item_end - n.item_first + item_shift;
                 copy.depth = part.depth - floor;
-                copy.own = null; copy.bounds = null;
-                copy.mask = null; copy.live = null;
-                copy.delta = identity; copy.leaving = index == at; copy.clip = none;
+                copy.own = null;
+                copy.bounds = null;
+                copy.mask = null;
+                copy.live = null;
+                copy.delta = identity;
+                copy.leaving = index == at;
+                copy.clip = none;
                 if (part.effect != none) {
                     copy.effect = @intCast(now.effects.items.len);
                     try now.effects.append(s.gpa, old.effects.items[part.effect]);
@@ -424,8 +523,10 @@ pub const Scene = struct {
             s.moved = true;
         }
         for (s.now.nodes.items) |*n| {
-            const delta = n.delta; const shade = n.shade;
-            const hue = n.hue; const old_mask = n.mask;
+            const delta = n.delta;
+            const shade = n.shade;
+            const hue = n.hue;
+            const old_mask = n.mask;
             s.locate(n);
             const same = std.meta.eql(delta, n.delta) and std.meta.eql(hue, n.hue);
             if (same and shade == n.shade) continue;
@@ -508,13 +609,18 @@ pub const Scene = struct {
                     if (box == null or meets(box.?, area)) {
                         try out.append(s.gpa, .{ .layer = @intCast(next) });
                     }
-                    at = n.item_end; next += 1; continue;
+                    at = n.item_end;
+                    next += 1;
+                    continue;
                 }
                 if (!n.layered() and !back_hit and (n.live == null or !meets(n.live.?, area))) {
                     if (n.item_end > at) try s.flush(out, &run);
-                    at = n.item_end; next += 1; continue;
+                    at = n.item_end;
+                    next += 1;
+                    continue;
                 }
-                next += 1; continue;
+                next += 1;
+                continue;
             }
             if (at >= stop) break;
             const e = s.now.items.items[at];
@@ -522,7 +628,9 @@ pub const Scene = struct {
                 cached_group = e.group;
                 delta = if (e.group == none) identity else nodes[e.group].delta;
                 direct = delta[0] == 1 and delta[1] == 0 and delta[2] == 0 and delta[3] == 1;
-                local = area; local.x -= delta[4]; local.y -= delta[5];
+                local = area;
+                local.x -= delta[4];
+                local.y -= delta[5];
             }
             const box = if (direct) local else area;
             const aligned = at & 63 == 0 and at + 64 <= stop;
@@ -531,7 +639,11 @@ pub const Scene = struct {
                 const c = s.now.chunks.items[at >> 6];
                 const keep = c.group == varied or
                     meets(if (direct) c.bounds else boundsOf(delta, c.bounds), box);
-                if (!keep) { try s.flush(out, &run); at += 64; continue; }
+                if (!keep) {
+                    try s.flush(out, &run);
+                    at += 64;
+                    continue;
+                }
             }
             const hit = meets(if (direct) e.bounds else boundsOf(delta, e.bounds), box);
             if (hit) {
@@ -544,8 +656,10 @@ pub const Scene = struct {
     }
 
     pub fn records(
-        s: *const Scene, epoch_ns: u64,
-        transforms: *std.ArrayList(TransformRecord), motions: *std.ArrayList(MotionRecord),
+        s: *const Scene,
+        epoch_ns: u64,
+        transforms: *std.ArrayList(TransformRecord),
+        motions: *std.ArrayList(MotionRecord),
     ) !void {
         if (s.now.nodes.items.len + s.owned.items.len >= varied) return error.OutOfMemory;
         transforms.clearRetainingCapacity();
@@ -560,7 +674,9 @@ pub const Scene = struct {
             const outer = s.outside(transforms.items, n);
             if (head == none) {
                 try transforms.append(s.gpa, .{
-                    .matrix = mul(outer.matrix, n.local), .parent = outer.anchor, .motion = none,
+                    .matrix = mul(outer.matrix, n.local),
+                    .parent = outer.anchor,
+                    .motion = none,
                 });
                 continue;
             }
@@ -574,7 +690,9 @@ pub const Scene = struct {
             const outer = s.outside(transforms.items, n);
             if (std.meta.eql(outer.matrix, identity)) continue;
             try transforms.append(s.gpa, .{
-                .matrix = outer.matrix, .parent = outer.anchor, .motion = none,
+                .matrix = outer.matrix,
+                .parent = outer.anchor,
+                .motion = none,
             });
         }
     }
@@ -590,12 +708,15 @@ pub const Scene = struct {
     }
 
     fn compare(s: *Scene) void {
-        const old = s.before.items.items; const new = s.now.items.items;
-        const old_nodes = s.before.nodes.items; const new_nodes = s.now.nodes.items;
+        const old = s.before.items.items;
+        const new = s.now.items.items;
+        const old_nodes = s.before.nodes.items;
+        const new_nodes = s.now.nodes.items;
         var extra: ?Rect = null;
         for (0..@max(old.len, new.len)) |at| {
             if (at < old.len and at < new.len) {
-                const a = old[at]; const b = new[at];
+                const a = old[at];
+                const b = new[at];
                 if (a.hash == b.hash and std.meta.eql(a.bounds, b.bounds)) {
                     const da = if (a.group == none) identity else old_nodes[a.group].delta;
                     const db = if (b.group == none) identity else new_nodes[b.group].delta;
@@ -655,12 +776,21 @@ pub const Scene = struct {
 
     fn prune(s: *Scene) void {
         var kept: usize = 0;
-        for (s.owned.items) |o| if (s.known(o.tag)) { s.owned.items[kept] = o; kept += 1; };
+        for (s.owned.items) |o| if (s.known(o.tag)) {
+            s.owned.items[kept] = o;
+            kept += 1;
+        };
         s.owned.shrinkRetainingCapacity(kept);
     }
 
     fn known(s: *const Scene, tag: Tag) bool {
         const tags = s.now.tags.items;
+        // During build, tags are indexed only by finish(); a newly pushed group
+        // must still accept its entrance motion before scene.end().
+        if (tags.len == 0) {
+            for (s.now.nodes.items) |n| if (n.tag == tag) return true;
+            return false;
+        }
         const at = lower(Tag, tags, tag);
         return at < tags.len and tags[at] == tag;
     }
@@ -675,7 +805,10 @@ pub const Scene = struct {
 
     pub fn clipped(s: *const Scene, at: u16) ?zui.Clip {
         const n = s.now.nodes.items[at];
-        var r = n.box(); var least = std.math.inf(f32); var radius: f32 = 0; var clip = n.clip;
+        var r = n.box();
+        var least = std.math.inf(f32);
+        var radius: f32 = 0;
+        var clip = n.clip;
         while (clip != none) {
             const c = s.now.clips.items[clip];
             const frame = s.now.node(c.transform);
@@ -721,9 +854,13 @@ pub const Scene = struct {
     fn locate(s: *Scene, n: *Node) void {
         const up = s.now.node(n.parent);
         if (n.tag == 0 or s.tracks(n.tag).len == 0) {
-            n.delta = up.delta; n.shade = up.shade; n.hue = up.hue;
+            n.delta = up.delta;
+            n.shade = up.shade;
+            n.hue = up.hue;
         } else {
-            var local = n.local; var shade: f32 = 1; var hue = up.hue;
+            var local = n.local;
+            var shade: f32 = 1;
+            var hue = up.hue;
             for (s.tracks(n.tag)) |o| {
                 const v = o.track.at(s.now_ns).value;
                 switch (o.property) {
@@ -743,7 +880,9 @@ pub const Scene = struct {
 
     fn mark(s: *Scene, rect: Rect) void {
         if (!s.diff) return;
-        s.damage.append(s.gpa, rect) catch { s.whole = true; };
+        s.damage.append(s.gpa, rect) catch {
+            s.whole = true;
+        };
     }
 
     fn untagged(s: *const Scene, from: u16, to: u16) bool {
@@ -761,12 +900,19 @@ pub const Scene = struct {
         const up = s.now.node(parent);
         const moved = tag != 0 or !std.meta.eql(g.transform, identity);
         var made: Node = .{
-            .tag = tag, .parent = parent, .frame = if (moved) @intCast(index) else up.frame,
-            .local = g.transform, .world = if (moved) mul(up.world, g.transform) else up.world,
-            .hash = if (s.diff) hashOf(up.hash, g) else 0, .clip = up.clip,
-            .area = if (g.clip) |c| c.rect else null, .alpha = up.alpha * g.alpha,
+            .tag = tag,
+            .parent = parent,
+            .frame = if (moved) @intCast(index) else up.frame,
+            .local = g.transform,
+            .world = if (moved) mul(up.world, g.transform) else up.world,
+            .hash = if (s.diff) hashOf(up.hash, g) else 0,
+            .clip = up.clip,
+            .area = if (g.clip) |c| c.rect else null,
+            .alpha = up.alpha * g.alpha,
             .tone = .{ up.tone[0] * g.tone[0], up.tone[1] * g.tone[1] },
-            .fade = g.fade, .exit = g.exit, .blur = @max(0, g.blur),
+            .fade = g.fade,
+            .exit = g.exit,
+            .blur = @max(0, g.blur),
             .backdrop_blur = @max(0, g.backdrop_blur),
             .depth = up.depth + @intFromBool(g.fade != null or g.blur > 0),
             .first = @intCast(s.now.instances.items.len),
@@ -805,7 +951,9 @@ pub const Scene = struct {
         }
         try s.now.clips.append(s.gpa, .{
             .rect = .{ rect.x, rect.y, rect.w, rect.h },
-            .radius = c.radius, .transform = made.frame, .parent = outer,
+            .radius = c.radius,
+            .transform = made.frame,
+            .parent = outer,
         });
         return @intCast(s.now.clips.items.len - 1);
     }
@@ -814,7 +962,8 @@ pub const Scene = struct {
         const group = s.stack.last() orelse none;
         const owner = s.now.node(group);
         const seed = if (tag == 0) owner.hash else std.hash.Wyhash.hash(
-            owner.hash, std.mem.asBytes(&tag),
+            owner.hash,
+            std.mem.asBytes(&tag),
         );
         const hash = if (s.diff) hashOf(seed, value) else 0;
         const plain = std.meta.eql(owner.world, identity);
@@ -829,21 +978,28 @@ pub const Scene = struct {
                 }
                 try s.paint(slot, b.fill);
                 if (b.ease) |e| if (tag != 0) try s.now.eased.append(s.gpa, .{
-                    .tag = tag, .slot = @intCast(s.now.instances.items.len - 1),
-                    .item = @intCast(s.now.items.items.len), .ease = e,
+                    .tag = tag,
+                    .slot = @intCast(s.now.instances.items.len - 1),
+                    .item = @intCast(s.now.items.items.len),
+                    .ease = e,
                 });
                 const local = widen(b.rect, 1);
                 try s.now.items.append(s.gpa, .{
                     .bounds = if (plain) local else boundsOf(owner.world, local),
-                    .hash = hash, .first = @intCast(first), .count = 1, .group = group,
+                    .hash = hash,
+                    .first = @intCast(first),
+                    .count = 1,
+                    .group = group,
                 });
                 return;
             },
             .shadow => |d| {
                 const v = d.shadow;
                 const rect: Rect = .{
-                    .x = d.rect.x + v.offset[0] - v.spread, .y = d.rect.y + v.offset[1] - v.spread,
-                    .w = d.rect.w + 2 * v.spread, .h = d.rect.h + 2 * v.spread,
+                    .x = d.rect.x + v.offset[0] - v.spread,
+                    .y = d.rect.y + v.offset[1] - v.spread,
+                    .w = d.rect.w + 2 * v.spread,
+                    .h = d.rect.h + 2 * v.spread,
                 };
                 if (rect.w <= 0 or rect.h <= 0) return;
                 const slot = try s.put(.shadow, rect, 1);
@@ -854,13 +1010,18 @@ pub const Scene = struct {
                 const soft_h: f16 = @floatCast(@max(0, v.blur));
                 slot.soft = soft_h;
                 if (d.ease) |e| if (tag != 0) try s.now.eased.append(s.gpa, .{
-                    .tag = tag, .slot = @intCast(s.now.instances.items.len - 1),
-                    .item = @intCast(s.now.items.items.len), .ease = e,
+                    .tag = tag,
+                    .slot = @intCast(s.now.instances.items.len - 1),
+                    .item = @intCast(s.now.items.items.len),
+                    .ease = e,
                 });
                 const local = widen(rect, @as(f32, soft_h) * 1.5 + 1);
                 try s.now.items.append(s.gpa, .{
                     .bounds = if (plain) local else boundsOf(owner.world, local),
-                    .hash = hash, .first = @intCast(first), .count = 1, .group = group,
+                    .hash = hash,
+                    .first = @intCast(first),
+                    .count = 1,
+                    .group = group,
                 });
                 return;
             },
@@ -869,25 +1030,39 @@ pub const Scene = struct {
                 if (g.quads.len == 0) return;
                 const colored = g.page & canvas.colored_page != 0;
                 const place = canvas.placeOf(g.page);
-                const V = @Vector(4, f32); const zero: V = @splat(0); const top: V = @splat(65535);
+                const V = @Vector(4, f32);
+                const zero: V = @splat(0);
+                const top: V = @splat(65535);
                 const scale: V = @splat(65535.0 / @as(f32, @floatFromInt(zui.glyph_side)));
                 var base: Instance = .{
-                    .rect = undefined, .fill = pack(g.color), .layer = place.layer, .kind = .mask,
-                    .flags = if (colored) flag_colored else 0, .transform = owner.frame,
-                    .clip = owner.clip, .opacity = @floatCast(std.math.clamp(owner.alpha, 0, 1)),
-                    .tone = .{ byte(owner.tone[0]), byte(owner.tone[1]) }, .texture = place.texture,
+                    .rect = undefined,
+                    .fill = pack(g.color),
+                    .layer = place.layer,
+                    .kind = .mask,
+                    .flags = if (colored) flag_colored else 0,
+                    .transform = owner.frame,
+                    .clip = owner.clip,
+                    .opacity = @floatCast(std.math.clamp(owner.alpha, 0, 1)),
+                    .tone = .{ byte(owner.tone[0]), byte(owner.tone[1]) },
+                    .texture = place.texture,
                 };
                 try s.now.items.ensureUnusedCapacity(s.gpa, (g.quads.len + 65534) / 65535);
                 const dst = try s.now.instances.addManyAsSlice(s.gpa, g.quads.len);
-                var off: usize = 0; var part: u64 = 0;
+                var off: usize = 0;
+                var part: u64 = 0;
                 while (off < g.quads.len) : (part += 1) {
                     const count = @min(g.quads.len - off, 65535);
-                    var min_x = std.math.inf(f32); var min_y = min_x;
-                    var max_x = -min_x; var max_y = -min_x;
+                    var min_x = std.math.inf(f32);
+                    var min_y = min_x;
+                    var max_x = -min_x;
+                    var max_y = -min_x;
                     for (g.quads[off .. off + count], dst[off .. off + count]) |q, *slot| {
-                        const r = q.dest; const c = q.source;
-                        min_x = @min(min_x, r.x); min_y = @min(min_y, r.y);
-                        max_x = @max(max_x, r.x + r.w); max_y = @max(max_y, r.y + r.h);
+                        const r = q.dest;
+                        const c = q.source;
+                        min_x = @min(min_x, r.x);
+                        min_y = @min(min_y, r.y);
+                        max_x = @max(max_x, r.x + r.w);
+                        max_y = @max(max_y, r.y + r.h);
                         base.rect = .{ r.x, r.y, r.w, r.h };
                         const uv = V{ c.x, c.y, c.x + c.w, c.y + c.h } * scale;
                         const clamped = @max(zero, @min(uv, top)) + @as(V, @splat(0.5));
@@ -895,13 +1070,18 @@ pub const Scene = struct {
                         slot.* = base;
                     }
                     const local: Rect = .{
-                        .x = min_x - 1, .y = min_y - 1,
-                        .w = (max_x - min_x) + 2, .h = (max_y - min_y) + 2,
+                        .x = min_x - 1,
+                        .y = min_y - 1,
+                        .w = (max_x - min_x) + 2,
+                        .h = (max_y - min_y) + 2,
                     };
                     const wide = if (plain) local else boundsOf(owner.world, local);
                     s.now.items.appendAssumeCapacity(.{
-                        .bounds = wide, .hash = hash +% part,
-                        .first = @intCast(first + off), .count = @intCast(count), .group = group,
+                        .bounds = wide,
+                        .hash = hash +% part,
+                        .first = @intCast(first + off),
+                        .count = @intCast(count),
+                        .group = group,
                     });
                     off += count;
                 }
@@ -929,8 +1109,11 @@ pub const Scene = struct {
             box = join(box, if (plain) local else boundsOf(owner.world, local));
         }
         try s.now.items.append(s.gpa, .{
-            .bounds = box.?, .hash = hash,
-            .first = @intCast(first), .count = @intCast(added.len), .group = group,
+            .bounds = box.?,
+            .hash = hash,
+            .first = @intCast(first),
+            .count = @intCast(added.len),
+            .group = group,
         });
     }
 
@@ -940,18 +1123,23 @@ pub const Scene = struct {
         const size = [2]f32{ @floatFromInt(found.width), @floatFromInt(found.height) };
         var rect = p.rect;
         var crop: Rect = .{ .w = size[0], .h = size[1] };
-        const wide = p.rect.w / size[0]; const high = p.rect.h / size[1];
+        const wide = p.rect.w / size[0];
+        const high = p.rect.h / size[1];
         switch (p.fit) {
             .fill => {},
             .cover => {
                 const ratio = @max(wide, high);
-                crop.w = p.rect.w / ratio; crop.h = p.rect.h / ratio;
-                crop.x = (size[0] - crop.w) / 2; crop.y = (size[1] - crop.h) / 2;
+                crop.w = p.rect.w / ratio;
+                crop.h = p.rect.h / ratio;
+                crop.x = (size[0] - crop.w) / 2;
+                crop.y = (size[1] - crop.h) / 2;
             },
             .contain => {
                 const ratio = @min(wide, high);
-                rect.w = size[0] * ratio; rect.h = size[1] * ratio;
-                rect.x += (p.rect.w - rect.w) / 2; rect.y += (p.rect.h - rect.h) / 2;
+                rect.w = size[0] * ratio;
+                rect.h = size[1] * ratio;
+                rect.x += (p.rect.w - rect.w) / 2;
+                rect.y += (p.rect.h - rect.h) / 2;
             },
         }
         const slot = try s.put(.picture, rect, p.alpha);
@@ -968,8 +1156,10 @@ pub const Scene = struct {
         const owner = s.now.node(s.stack.last() orelse none);
         const slot = try s.now.instances.addOne(s.gpa);
         slot.* = .{
-            .rect = .{ rect.x, rect.y, rect.w, rect.h }, .kind = kind,
-            .transform = owner.frame, .clip = owner.clip,
+            .rect = .{ rect.x, rect.y, rect.w, rect.h },
+            .kind = kind,
+            .transform = owner.frame,
+            .clip = owner.clip,
             .opacity = @floatCast(std.math.clamp(alpha * owner.alpha, 0, 1)),
             .tone = .{ byte(owner.tone[0]), byte(owner.tone[1]) },
         };
@@ -980,8 +1170,10 @@ pub const Scene = struct {
         const width: f32 = @floatFromInt(spot.width);
         const height: f32 = @floatFromInt(spot.height);
         const rect: Rect = .{
-            .x = spot.origin[0] / scale[0], .y = spot.origin[1] / scale[1],
-            .w = width / scale[0], .h = height / scale[1],
+            .x = spot.origin[0] / scale[0],
+            .y = spot.origin[1] / scale[1],
+            .w = width / scale[0],
+            .h = height / scale[1],
         };
         const slot = try s.put(.mask, rect, 1);
         slot.texture = spot.texture;
@@ -994,7 +1186,10 @@ pub const Scene = struct {
 
     fn paint(s: *Scene, slot: *Instance, fill: zui.Fill) !void {
         const gradient = switch (fill) {
-            .color => |c| { slot.fill = pack(c); return; },
+            .color => |c| {
+                slot.fill = pack(c);
+                return;
+            },
             .gradient => |g| g,
         };
         var record: GradientRecord = switch (gradient) {
@@ -1003,10 +1198,13 @@ pub const Scene = struct {
                 break :linear .{ .kind = 0, .params = .{ @sin(a), -@cos(a), 0, 0 } };
             },
             .radial => |r| .{
-                .kind = 1, .params = .{ r.center[0], r.center[1], r.radius[0], r.radius[1] },
+                .kind = 1,
+                .params = .{ r.center[0], r.center[1], r.radius[0], r.radius[1] },
             },
         };
-        const stops = switch (gradient) { inline else => |g| g.stops };
+        const stops = switch (gradient) {
+            inline else => |g| g.stops,
+        };
         record.count = @intCast(@min(stops.len, record.colors.len));
         for (stops[0..record.count], 0..) |stop, at| {
             record.colors[at] = pack(stop.color);
@@ -1019,13 +1217,24 @@ pub const Scene = struct {
 };
 
 const root: Node = .{
-    .tag = 0, .parent = none, .frame = none, .local = identity, .world = identity,
-    .hash = 0, .clip = none, .alpha = 1, .tone = .{ 1, 1 }, .fade = null,
-    .depth = 0, .first = 0,
+    .tag = 0,
+    .parent = none,
+    .frame = none,
+    .local = identity,
+    .world = identity,
+    .hash = 0,
+    .clip = none,
+    .alpha = 1,
+    .tone = .{ 1, 1 },
+    .fade = null,
+    .depth = 0,
+    .first = 0,
 };
 
 fn blend(g: Going, now_ns: u64) Instance {
-    const t = g.track.at(now_ns).value[0]; const h: f16 = @floatCast(t); var out = g.to;
+    const t = g.track.at(now_ns).value[0];
+    const h: f16 = @floatCast(t);
+    var out = g.to;
     for (&out.rect, g.from.rect, g.to.rect) |*o, a, b| o.* = a + (b - a) * t;
     for (&out.radii, g.from.radii, g.to.radii) |*o, a, b| o.* = a + (b - a) * h;
     out.edge_width = g.from.edge_width + (g.to.edge_width - g.from.edge_width) * h;
@@ -1047,12 +1256,18 @@ fn motionRecord(o: Owned, epoch_ns: u64, next: u16) MotionRecord {
     const t = o.track;
     const gap: i64 = @bitCast(t.start_ns -% epoch_ns);
     return .{
-        .from = t.from, .velocity = t.velocity, .to = t.to,
-        .start = @floatCast(@as(f64, @floatFromInt(gap)) / 1e9), .duration = t.duration_ms,
-        .property = @backingInt(o.property), .curve = @backingInt(t.curve), .next = next,
+        .from = t.from,
+        .velocity = t.velocity,
+        .to = t.to,
+        .start = @floatCast(@as(f64, @floatFromInt(gap)) / 1e9),
+        .duration = t.duration_ms,
+        .property = @backingInt(o.property),
+        .curve = @backingInt(t.curve),
+        .next = next,
         .cycle = @as(u32, t.repeat) | (@as(u32, @intFromBool(t.alternate)) << 16),
         .params = switch (t.curve) {
-            .cubic => |c| c, .spring => |sp| .{ sp.stiffness, sp.damping, sp.mass, 0 },
+            .cubic => |c| c,
+            .spring => |sp| .{ sp.stiffness, sp.damping, sp.mass, 0 },
             .decay => |d| .{ d.time_constant_ms, 0, 0, 0 },
         },
     };
@@ -1064,7 +1279,8 @@ fn hashOf(seed: u64, value: anytype) u64 {
             const Key = extern struct { rect: [4]f32, radii: [4]f32, color: zui.Color };
             const key: Key = .{
                 .rect = .{ b.rect.x, b.rect.y, b.rect.w, b.rect.h },
-                .radii = b.radii, .color = b.fill.color,
+                .radii = b.radii,
+                .color = b.fill.color,
             };
             return std.hash.Wyhash.hash(seed ^ 1, std.mem.asBytes(&key));
         },
@@ -1090,7 +1306,8 @@ inline fn flat(comptime T: type) bool {
         .@"struct" => |info| {
             var size: usize = 0;
             inline for (info.field_types) |field| {
-                if (!flat(field)) return false; size += @sizeOf(field);
+                if (!flat(field)) return false;
+                size += @sizeOf(field);
             }
             return size == @sizeOf(T);
         },
@@ -1109,7 +1326,10 @@ pub fn feed(h: *std.hash.Wyhash, value: anytype) void {
                 feed(h, v);
             },
         },
-        .optional => if (value) |v| { h.update("1"); feed(h, v); } else h.update("0"),
+        .optional => if (value) |v| {
+            h.update("1");
+            feed(h, v);
+        } else h.update("0"),
         .pointer => |ptr| if (ptr.size == .one) {
             feed(h, value.*);
         } else if (comptime flat(std.meta.Elem(@TypeOf(value)))) {
@@ -1124,8 +1344,8 @@ pub fn feed(h: *std.hash.Wyhash, value: anytype) void {
 
 fn mul(a: [6]f32, b: [6]f32) [6]f32 {
     return .{
-        a[0] * b[0] + a[2] * b[1], a[1] * b[0] + a[3] * b[1],
-        a[0] * b[2] + a[2] * b[3], a[1] * b[2] + a[3] * b[3],
+        a[0] * b[0] + a[2] * b[1],        a[1] * b[0] + a[3] * b[1],
+        a[0] * b[2] + a[2] * b[3],        a[1] * b[2] + a[3] * b[3],
         a[0] * b[4] + a[2] * b[5] + a[4], a[1] * b[4] + a[3] * b[5] + a[5],
     };
 }
@@ -1135,7 +1355,7 @@ fn invert(m: [6]f32) [6]f32 {
     if (det == 0) return identity;
     const d = 1 / det;
     return .{
-        m[3] * d, -m[1] * d, -m[2] * d, m[0] * d,
+        m[3] * d,                        -m[1] * d,                       -m[2] * d, m[0] * d,
         (m[2] * m[5] - m[3] * m[4]) * d, (m[1] * m[4] - m[0] * m[5]) * d,
     };
 }
@@ -1165,7 +1385,8 @@ fn boundsOf(m: [6]f32, r: Rect) Rect {
 
 fn join(a: ?Rect, b: Rect) Rect {
     const r = a orelse return b;
-    const x = @min(r.x, b.x); const y = @min(r.y, b.y);
+    const x = @min(r.x, b.x);
+    const y = @min(r.y, b.y);
     const w = @max(r.x + r.w, b.x + b.w) - x;
     return .{ .x = x, .y = y, .w = w, .h = @max(r.y + r.h, b.y + b.h) - y };
 }
@@ -1384,6 +1605,29 @@ test "a motion with a start value begins there and keeps the velocity" {
     try s.animate(7, back, 50 * ms);
     try expectMoved(s, 100 * ms, true, &.{ -1, 19 });
     try expectMoved(s, 150 * ms, false, &.{ 19, -1 });
+}
+
+test "a newly pushed group accepts its entrance motion before end" {
+    var b: Bench = undefined;
+    try b.open();
+    defer b.close();
+    const s = &b.scene;
+    s.begin();
+    s.push(42, .{});
+    s.item(1, square(0, 1));
+    try s.animate(42, .{
+        .property = .opacity,
+        .from = .{ 0, 0 },
+        .to = .{ 1, 1 },
+        .duration_ms = 100,
+        .curve = .{ .cubic = .{ 0, 0, 1, 1 } },
+    }, 0);
+    s.pop();
+    s.end();
+    try testing.expectEqual(1, s.owned.items.len);
+    try testing.expectApproxEqAbs(@as(f32, 0), s.now.nodes.items[0].shade, 0.001);
+    try testing.expect(s.advance(50 * ms));
+    try testing.expectApproxEqAbs(@as(f32, 0.5), s.now.nodes.items[0].shade, 0.001);
 }
 
 test "an empty fade group does not hide the item after it" {
@@ -1788,7 +2032,10 @@ test "advance clips group motion damage to an outer stationary clip" {
     s.damage.clearRetainingCapacity();
     const curve: zui.Curve = .{ .cubic = .{ 0, 0, 1, 1 } };
     const go: zui.Motion = .{
-        .property = .translation, .to = .{ 5, 0 }, .duration_ms = 100, .curve = curve,
+        .property = .translation,
+        .to = .{ 5, 0 },
+        .duration_ms = 100,
+        .curve = curve,
     };
     try s.animate(7, go, 0);
     try testing.expect(!s.advance(100 * ms));
@@ -1797,8 +2044,11 @@ test "advance clips group motion damage to an outer stationary clip" {
     try testing.expectEqual(Rect{ .x = 44, .y = 0, .w = 6, .h = 11 }, s.damage.items[1]);
     s.damage.clearRetainingCapacity();
     const out: zui.Motion = .{
-        .property = .translation, .from = .{ 60, 0 }, .to = .{ 100, 0 },
-        .duration_ms = 100, .curve = curve,
+        .property = .translation,
+        .from = .{ 60, 0 },
+        .to = .{ 100, 0 },
+        .duration_ms = 100,
+        .curve = curve,
     };
     try s.animate(7, out, 100 * ms);
     try testing.expect(s.advance(150 * ms));

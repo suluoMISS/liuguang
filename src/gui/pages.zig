@@ -129,8 +129,82 @@ pub const ID_DET_PAPER_XUAN: u32 = 148;
 pub const ID_DET_PAPER_COTTON: u32 = 149;
 pub const ID_DET_PAPER_GRAIN: u32 = 150;
 pub const ID_DET_PAPER_INTENSITY: u32 = 151;
+// Motion language: nearby things glide, distant things dissolve. Keep the
+// wallpaper tool quiet; large travel and bouncy springs would feel like a demo.
 const ANIM_CURVE: zui.Curve = .{ .cubic = .{ 0.16, 1.0, 0.3, 1.0 } };
-const PAGE_TAG: zui.Tag = 900;
+const SOFT_CURVE: zui.Curve = .{ .cubic = .{ 0.2, 0.8, 0.2, 1.0 } };
+const NAV_CURVE: zui.Curve = .{ .spring = .{ .stiffness = 250, .damping = 28, .mass = 1 } };
+const PRESS_CURVE: zui.Curve = .{ .spring = .{ .stiffness = 320, .damping = 24, .mass = 1 } };
+const PAGE_TAG_BASE: zui.Tag = 900;
+const PAGE_SHIFT_BASE: zui.Tag = 910;
+const HEADER_TITLE_BASE: zui.Tag = 920;
+const DETAILS_TAG: zui.Tag = 880;
+const NAV_INDICATOR_TAG: zui.Tag = 890;
+const CARD_TAG_BASE: zui.Tag = 1000; // + page * 64 + slot
+const CARD_PRESS_BASE: zui.Tag = 1400;
+const TOAST_TAG: zui.Tag = 700;
+const NOTICE_TAG: zui.Tag = 702;
+const CONTEXT_TAG: zui.Tag = 704;
+const DROPDOWN_TAG: zui.Tag = 706;
+const TELEMETRY_TAG: zui.Tag = 708;
+const PALETTE_TAG: zui.Tag = 710;
+const MODAL_SCRIM_BASE: zui.Tag = 720;
+const MODAL_CARD_BASE: zui.Tag = 730;
+const AnimLayer = enum(usize) { telemetry, context_menu, notice, dropdown, toast, confirm, shortcuts, about, palette, details };
+fn layerStart(st: *AppState, layer: AnimLayer, present: bool, now_ns: u64) u64 {
+    const slot = &st.anim_layer_start_ns[@backingInt(layer)];
+    if (!present) {
+        slot.* = 0;
+        return 0;
+    }
+    if (slot.* == 0) slot.* = @max(now_ns, 1);
+    return slot.*;
+}
+fn exitFade(duration_ms: f32) zui.Motion {
+    return .{ .property = .opacity, .to = .{ 0, 0 }, .duration_ms = duration_ms, .curve = SOFT_CURVE };
+}
+fn overlayEnter(ui: *Ui, st: *AppState, tag: zui.Tag, start_ns: u64, dx: f32, dy: f32, duration_ms: f32) void {
+    if (!st.prefs.animations) return;
+    ui.scene.animate(tag, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = duration_ms, .curve = SOFT_CURVE }, start_ns) catch {};
+    ui.scene.animate(tag, .{ .property = .translation, .from = .{ dx, dy }, .to = .{ 0, 0 }, .duration_ms = duration_ms, .curve = ANIM_CURVE }, start_ns) catch {};
+}
+fn modalBegin(ui: *Ui, st: *AppState, layer: AnimLayer, w: f32, h: f32, now_ns: u64, close_label: []const u8) u64 {
+    const start_ns = layerStart(st, layer, true, now_ns);
+    const idx: zui.Tag = @intCast(@backingInt(layer));
+    if (st.prefs.animations) ui.scene.push(MODAL_SCRIM_BASE + idx, .{ .exit = exitFade(140) });
+    ui.rectFill(.{ .x = 0, .y = 0, .w = w, .h = h }, 0, theme.rgba(0x05070c, if (layer == .palette) 0.48 else 0.58));
+    ui.registerHit(ID_MODAL_CLOSE, "scrim", close_label, .{ .x = 0, .y = 0, .w = w, .h = h });
+    if (st.prefs.animations) {
+        ui.scene.pop();
+        overlayEnter(ui, st, MODAL_SCRIM_BASE + idx, start_ns, 0, 0, 170);
+        ui.scene.push(MODAL_CARD_BASE + idx, .{ .exit = exitFade(150) });
+    }
+    return start_ns;
+}
+fn modalEnd(ui: *Ui, st: *AppState, layer: AnimLayer, start_ns: u64) void {
+    if (!st.prefs.animations) return;
+    const tag = MODAL_CARD_BASE + @as(zui.Tag, @intCast(@backingInt(layer)));
+    ui.scene.pop();
+    overlayEnter(ui, st, tag, start_ns, 0, 10, 250);
+    ui.scene.animate(tag, .{ .property = .scale, .from = .{ 0.985, 0.985 }, .to = .{ 1, 1 }, .duration_ms = 280, .curve = ANIM_CURVE }, start_ns) catch {};
+}
+fn animateCard(ui: *Ui, st: *AppState, move_tag: zui.Tag, press_tag: zui.Tag, vis_idx: u32, item_idx: usize, hov: bool, previous_hover: ?usize, hover_changed: bool, now_ns: u64) void {
+    if (!st.prefs.animations) return;
+    if (now_ns -| st.anim_enter_ns < 900 * std.time.ns_per_ms and vis_idx < 24) {
+        const delay: f32 = @as(f32, @floatFromInt(@min(vis_idx, 15))) * 18.0;
+        ui.scene.animate(move_tag, .{ .property = .translation, .from = .{ 0, 10 }, .to = .{ 0, 0 }, .duration_ms = 340, .delay_ms = delay, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
+        ui.scene.animate(move_tag, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = 280, .delay_ms = delay, .curve = SOFT_CURVE }, st.anim_enter_ns) catch {};
+        ui.scene.animate(move_tag, .{ .property = .scale, .from = .{ 0.985, 0.985 }, .to = .{ 1, 1 }, .duration_ms = 340, .delay_ms = delay, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
+    }
+    // Both directions are animated; from=null retains position and velocity.
+    if (hover_changed and (hov or previous_hover == item_idx)) {
+        ui.scene.animate(move_tag, .{ .property = .translation, .to = .{ 0, if (hov) -3 else 0 }, .duration_ms = 220, .curve = ANIM_CURVE }, now_ns) catch {};
+    }
+    if (st.press_anim_idx == item_idx and now_ns -| st.press_anim_ns < 450 * std.time.ns_per_ms) {
+        ui.scene.animate(press_tag, .{ .property = .tone, .from = .{ 0.94, 0.94 }, .to = .{ 1, 1 }, .duration_ms = 200, .curve = SOFT_CURVE }, st.press_anim_ns) catch {};
+        ui.scene.animate(press_tag, .{ .property = .scale, .from = .{ 0.982, 0.982 }, .to = .{ 1, 1 }, .duration_ms = 300, .curve = PRESS_CURVE }, st.press_anim_ns) catch {};
+    }
+}
 pub const ID_PL_ROW_BASE: u32 = 500;
 pub const ID_SET_SRC_REFRESH_BASE: u32 = 1300;
 pub const ID_SET_SRC_DELETE_BASE: u32 = 1400;
@@ -167,14 +241,23 @@ pub fn buildAll(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, now_ns: u
         .radius = .{ content_w * 0.48, @max(380.0, h * 0.48) },
         .stops = &glow2_stops,
     } } }, null);
-    buildSidebar(ui, st, sidebar_w, h);
-    buildHeaderbar(ui, st, content_x, content_w);
-    if (st.anim_page != st.page) {
+    const previous_page = st.anim_page;
+    const page_changed = previous_page != st.page;
+    const direction: f32 = if (@backingInt(st.page) >= @backingInt(previous_page)) 1 else -1;
+    if (page_changed) {
         st.anim_page = st.page;
         st.anim_enter_ns = now_ns;
     }
+    buildSidebar(ui, st, sidebar_w, h, previous_page, page_changed, now_ns);
+    buildHeaderbar(ui, st, content_x, content_w, page_changed, direction, now_ns);
     const page_anims = st.prefs.animations;
-    if (page_anims) ui.scene.push(PAGE_TAG, .{});
+    const page_tag = PAGE_TAG_BASE + @as(zui.Tag, @intCast(@backingInt(st.page)));
+    const shift_tag = PAGE_SHIFT_BASE + @as(zui.Tag, @intCast(@backingInt(st.page)));
+    if (page_anims) {
+        ui.scene.push(0, .{ .clip = .{ .rect = .{ .x = content_x, .y = 49, .w = content_w, .h = h - 49 } } });
+        ui.scene.push(page_tag, .{ .exit = exitFade(150) });
+        ui.scene.push(shift_tag, .{});
+    }
     switch (st.page) {
         .library => buildLibraryPage(ui, st, worker, content_x, content_w, h, now_ns),
         .playlists => buildPlaylistsPage(ui, st, content_x, content_w, h, now_ns),
@@ -184,26 +267,50 @@ pub fn buildAll(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, now_ns: u
     }
     if (page_anims) {
         ui.scene.pop();
-        if (now_ns -| st.anim_enter_ns < 420 * std.time.ns_per_ms) {
-            ui.scene.animate(PAGE_TAG, .{ .property = .translation, .from = .{ 0, 12 }, .to = .{ 0, 0 }, .duration_ms = 240, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
-            ui.scene.animate(PAGE_TAG, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = 260, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
+        ui.scene.pop();
+        ui.scene.pop();
+        if (page_changed) {
+            ui.scene.animate(shift_tag, .{ .property = .translation, .from = .{ direction * 18, 4 }, .to = .{ 0, 0 }, .duration_ms = 340, .curve = ANIM_CURVE }, now_ns) catch {};
+            ui.scene.animate(page_tag, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = 220, .curve = SOFT_CURVE }, now_ns) catch {};
         }
     }
-    if (st.show_telemetry) buildTelemetryPopover(ui, st, content_x);
-    if (st.ctx_menu_idx != null) buildContextMenu(ui, st, w, h);
-    if (st.offline_notice or st.error_notice_len > 0) buildNoticeBar(ui, st, content_x, content_w, h);
-    if (st.open_dropdown != 0) buildDropdownPopover(ui, st, w, h);
-    if (st.toast_kind) |tk| if (core.loop.monoNs() < st.toast_until_ns) {
+    // Reset clocks for closed layers as well as open ones, so reopening is a
+    // fresh entrance rather than a timestamp left over from the last showing.
+    _ = layerStart(st, .telemetry, st.show_telemetry, now_ns);
+    _ = layerStart(st, .context_menu, st.ctx_menu_idx != null, now_ns);
+    _ = layerStart(st, .notice, st.offline_notice or st.error_notice_len > 0, now_ns);
+    _ = layerStart(st, .dropdown, st.open_dropdown != 0, now_ns);
+    const toast_present = st.toast_kind != null and core.loop.monoNs() < st.toast_until_ns;
+    _ = layerStart(st, .toast, toast_present, now_ns);
+    _ = layerStart(st, .confirm, st.confirm_delete_playlist, now_ns);
+    _ = layerStart(st, .shortcuts, st.show_shortcuts, now_ns);
+    _ = layerStart(st, .about, st.show_about_modal, now_ns);
+    _ = layerStart(st, .palette, st.show_palette, now_ns);
+    _ = layerStart(st, .details, st.page == .library and st.prefs.show_details, now_ns);
+    if (st.show_telemetry) buildTelemetryPopover(ui, st, content_x, now_ns);
+    if (st.ctx_menu_idx != null) buildContextMenu(ui, st, w, h, now_ns);
+    if (st.offline_notice or st.error_notice_len > 0) buildNoticeBar(ui, st, content_x, content_w, h, now_ns);
+    if (st.open_dropdown != 0) buildDropdownPopover(ui, st, w, h, now_ns);
+    if (st.toast_kind) |tk| if (toast_present) {
         const msg = if (tk == .custom_error and st.custom_toast_len > 0) st.custom_toast_buf[0..st.custom_toast_len] else tk.text(st.lang);
-        buildToast(ui, content_x, content_w, h, msg);
+        buildToast(ui, st, content_x, content_w, h, msg, now_ns);
     };
-    if (st.confirm_delete_playlist) buildConfirmDeletePlaylistModal(ui, st, w, h);
-    if (st.show_shortcuts) buildShortcutsModal(ui, st, w, h);
-    if (st.show_about_modal) buildAboutModal(ui, st, w, h);
-    if (st.show_palette) buildCommandPalette(ui, st, w, h);
+    if (st.confirm_delete_playlist) buildConfirmDeletePlaylistModal(ui, st, w, h, now_ns);
+    if (st.show_shortcuts) buildShortcutsModal(ui, st, w, h, now_ns);
+    if (st.show_about_modal) buildAboutModal(ui, st, w, h, now_ns);
+    if (st.show_palette) buildCommandPalette(ui, st, w, h, now_ns);
 }
 
-fn buildSidebar(ui: *Ui, st: *const AppState, sw: f32, h: f32) void {
+fn navY(page: state_mod.Page, h: f32) f32 {
+    return switch (page) {
+        .library => 54,
+        .playlists => 98,
+        .displays => 142,
+        .settings => h - 96,
+        .about => h - 52,
+    };
+}
+fn buildSidebar(ui: *Ui, st: *const AppState, sw: f32, h: f32, previous_page: state_mod.Page, animate_nav: bool, now_ns: u64) void {
     ui.rectFill(.{ .x = 0, .y = 0, .w = sw - 1, .h = 47 }, 0, st.pal.sidebarHeaderBg());
     ui.divider(0, 47, sw - 1, 1, st.pal.seam());
     ui.rectFill(.{ .x = 0, .y = 48, .w = sw - 1, .h = h - 48 }, 0, st.pal.sidebarBg());
@@ -220,17 +327,27 @@ fn buildSidebar(ui: *Ui, st: *const AppState, sw: f32, h: f32) void {
         .{ .page = .settings, .id = ID_NAV_SETTINGS, .icon = .settings, .text = st.t("设置", "Settings"), .y = h - 96 },
         .{ .page = .about, .id = ID_NAV_ABOUT, .icon = .info, .text = st.t("关于", "About"), .y = h - 52 },
     };
+    const indicator_rect: zui.Rect = .{ .x = 8, .y = navY(st.page, h), .w = sw - 18, .h = 40 };
+    if (st.prefs.animations) ui.scene.push(NAV_INDICATOR_TAG, .{});
+    ui.liquidGlass(indicator_rect, 10.0, st.pal.accentBg(if (st.pal.frosted) 0.30 else 0.24), 0.22, 0.15, st.pal.accent(0.42));
+    ui.rectFill(.{ .x = 17, .y = indicator_rect.y + 9, .w = 3, .h = 22 }, 1.5, st.pal.accent(0.92));
+    if (st.prefs.animations) {
+        ui.scene.pop();
+        if (animate_nav) {
+            const travel = std.math.clamp(navY(previous_page, h) - navY(st.page, h), -88, 88);
+            ui.scene.animate(NAV_INDICATOR_TAG, .{ .property = .translation, .from = .{ 0, travel }, .to = .{ 0, 0 }, .duration_ms = 420, .curve = NAV_CURVE }, now_ns) catch {};
+        }
+    }
     for (top_items) |it| drawNavRow(ui, st, it.id, it.page == st.page, it.icon, it.text, it.y, sw);
     ui.divider(12, h - 107, sw - 26, 1, theme.Palette.divider());
     for (bot_items) |it| drawNavRow(ui, st, it.id, it.page == st.page, it.icon, it.text, it.y, sw);
 }
 
 fn drawNavRow(ui: *Ui, st: *const AppState, id: u32, active: bool, ic: icons.Icon, txt: []const u8, y: f32, sw: f32) void {
+    _ = st;
     const rect: zui.Rect = .{ .x = 8, .y = y, .w = sw - 18, .h = 40 };
     const hov = ui.isHovered(id);
-    if (active) {
-        ui.liquidGlass(rect, 10.0, st.pal.accentBg(if (st.pal.frosted) 0.30 else 0.24), 0.22, if (hov) 0.5 else 0.15, st.pal.accent(0.42));
-    } else if (hov) {
+    if (!active and hov) {
         ui.rectFill(rect, 10.0, theme.rgba(0xffffff, 0.06));
     }
     const fg = if (active) theme.rgba(0xffffff, 1.0) else theme.rgba(0xe2e8f6, 0.84);
@@ -239,7 +356,7 @@ fn drawNavRow(ui: *Ui, st: *const AppState, id: u32, active: bool, ic: icons.Ico
     ui.registerHit(id, "nav", txt, rect);
 }
 
-fn buildHeaderbar(ui: *Ui, st: *const AppState, cx: f32, cw: f32) void {
+fn buildHeaderbar(ui: *Ui, st: *const AppState, cx: f32, cw: f32, title_changed: bool, direction: f32, now_ns: u64) void {
     ui.rectFill(.{ .x = cx, .y = 0, .w = cw, .h = 48 }, 0, st.pal.headerBg());
     ui.divider(cx, 48, cw, 1, st.pal.seam());
     ui.registerHit(ID_HDR_DRAG, "drag", "titlebar", .{ .x = cx + 230, .y = 0, .w = cw - 460, .h = 48 });
@@ -281,8 +398,21 @@ fn buildHeaderbar(ui: *Ui, st: *const AppState, cx: f32, cw: f32) void {
     };
     const tw: f32 = if (cw > 820) 340.0 else 280.0;
     const tx = cx + cw * 0.5 - tw * 0.5;
+    const title_tag = HEADER_TITLE_BASE + @as(zui.Tag, @intCast(@backingInt(st.page)));
+    if (st.prefs.animations) {
+        ui.scene.push(0, .{ .clip = .{ .rect = .{ .x = tx - 12, .y = 0, .w = tw + 24, .h = 48 } } });
+        ui.scene.push(title_tag, .{ .exit = exitFade(110) });
+    }
     ui.label(.{ .x = tx, .y = 4, .w = tw, .h = 22 }, title_pair[0], 14.0, .bold, .center, theme.Palette.textPrimary());
     ui.label(.{ .x = tx, .y = 26, .w = tw, .h = 16 }, title_pair[1], 11.5, .regular, .center, theme.Palette.textMuted());
+    if (st.prefs.animations) {
+        ui.scene.pop();
+        ui.scene.pop();
+        if (title_changed) {
+            ui.scene.animate(title_tag, .{ .property = .translation, .from = .{ direction * 9, 3 }, .to = .{ 0, 0 }, .duration_ms = 260, .delay_ms = 35, .curve = ANIM_CURVE }, now_ns) catch {};
+            ui.scene.animate(title_tag, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = 200, .delay_ms = 35, .curve = SOFT_CURVE }, now_ns) catch {};
+        }
+    }
     const right_edge = cx + cw;
     if (st.page == .library) {
         const is_grid = std.mem.eql(u8, st.prefs.view, "grid");
@@ -335,6 +465,10 @@ fn buildLibraryPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: f
     const det_w: f32 = if (st.prefs.show_details) 332.0 else 0.0;
     const left_w = cw - det_w;
     const is_grid = std.mem.eql(u8, st.prefs.view, "grid");
+    if (st.anim_view_grid != is_grid) {
+        st.anim_view_grid = is_grid;
+        st.anim_enter_ns = now_ns;
+    }
     const top_pad: f32 = if (ui.liquid_glass) 70.0 else 0.0;
     const wall: zui.Rect = if (ui.liquid_glass)
         .{ .x = cx, .y = 49, .w = left_w, .h = h - 49 }
@@ -432,8 +566,12 @@ fn buildLibraryPage(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, cx: f
             buildListWall(ui, st, worker, wall, 0.0, now_ns);
         }
     }
+    const details_start = layerStart(st, .details, st.prefs.show_details, now_ns);
     if (st.prefs.show_details) {
+        if (st.prefs.animations) ui.scene.push(DETAILS_TAG, .{ .exit = exitFade(160) });
         buildDetailsPane(ui, st, worker, cx + left_w, det_w, h, now_ns);
+        if (st.prefs.animations) ui.scene.pop();
+        overlayEnter(ui, st, DETAILS_TAG, details_start, 18, 0, 280);
     }
 }
 
@@ -457,6 +595,12 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
     const pref_lo = @max(0.0, cur_scroll - 220.0);
     const pref_hi = cur_scroll + wall.h + 220.0;
     ui.pushScroll(.lib, wall, 0, spec);
+    const previous_hover = st.hover_anim_idx;
+    const hover_changed = previous_hover != st.hover_card_idx;
+    if (hover_changed) {
+        st.hover_anim_ns = now_ns;
+        st.hover_anim_idx = st.hover_card_idx;
+    }
     const active_path = st.currentMediaPath();
     const sel = st.selectedItem();
     const lay_from = @max(0.0, spec.vis_from - top_pad - 4.0);
@@ -475,9 +619,13 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
         const tkey = formatThumbKey(item.id, want_at, &key_buf);
         var fb_buf: [512]u8 = undefined;
         const fb_key = formatThumbKey(item.id, 0, &fb_buf);
-        const card_tag: zui.Tag = 1000 + @as(zui.Tag, @intCast(@min(vis_idx, 47)));
+        const card_tag = CARD_TAG_BASE + @as(zui.Tag, @intCast(@as(u32, @backingInt(st.page)) * 64 + @min(vis_idx, 47)));
+        const press_tag = CARD_PRESS_BASE + @as(zui.Tag, @intCast(@as(u32, @backingInt(st.page)) * 64 + @min(vis_idx, 47)));
         const anims = st.prefs.animations;
-        if (anims) ui.scene.push(card_tag, .{});
+        if (anims) {
+            ui.scene.push(card_tag, .{});
+            ui.scene.push(press_tag, .{});
+        }
         ui.rectFill(rect, 3.0, theme.rgba(0x10131d, 1.0));
         const has_main = tkey.len > 0 and ui.picture(tkey, rect, .cover, 3.0);
         if (!has_main and want_at > 0 and fb_key.len > 0) {
@@ -559,22 +707,9 @@ fn buildMondrianGrid(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall
         }
         if (anims) {
             ui.scene.pop();
-            if (now_ns -| st.anim_enter_ns < 720 * std.time.ns_per_ms and vis_idx < 24) {
-                const delay: f32 = @floatFromInt(vis_idx * 20);
-                ui.scene.animate(card_tag, .{ .property = .translation, .from = .{ 0, 8 }, .to = .{ 0, 0 }, .duration_ms = 260, .delay_ms = delay, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
-                ui.scene.animate(card_tag, .{ .property = .opacity, .from = .{ 0, 0 }, .to = .{ 1, 1 }, .duration_ms = 260, .delay_ms = delay, .curve = ANIM_CURVE }, st.anim_enter_ns) catch {};
-            }
-            if (hov) {
-                if (st.hover_anim_idx != item_idx) {
-                    st.hover_anim_idx = item_idx;
-                    st.hover_anim_ns = now_ns;
-                }
-                ui.scene.animate(card_tag, .{ .property = .translation, .from = .{ 0, 0 }, .to = .{ 0, -2 }, .duration_ms = 150, .curve = ANIM_CURVE }, st.hover_anim_ns) catch {};
-            }
-            if (st.press_anim_idx == item_idx and now_ns -| st.press_anim_ns < 400 * std.time.ns_per_ms) {
-                ui.scene.animate(card_tag, .{ .property = .tone, .from = .{ 0.88, 0.88 }, .to = .{ 1, 1 }, .duration_ms = 220, .curve = ANIM_CURVE }, st.press_anim_ns) catch {};
-            }
+            ui.scene.pop();
         }
+        animateCard(ui, st, card_tag, press_tag, vis_idx, item_idx, hov, previous_hover, hover_changed, now_ns);
         vis_idx += 1;
     }
     // Enqueue in reverse order (overscan first, on-screen visible second) so LIFO thumb_q pops top-left cards first.
@@ -622,6 +757,12 @@ fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zu
         @max(0.0, spec.vis_to - top_pad - 6.0),
     );
     const vis_items = st.filtered.items[range.first..range.end];
+    const previous_hover = st.hover_anim_idx;
+    const hover_changed = previous_hover != st.hover_card_idx;
+    if (hover_changed) {
+        st.hover_anim_ns = now_ns;
+        st.hover_anim_idx = st.hover_card_idx;
+    }
     for (vis_items, range.first..) |midx, i| {
         const item = &st.media.items[midx];
         const row_y = top_pad + 6.0 + @as(f32, @floatFromInt(i)) * row_h;
@@ -631,7 +772,15 @@ fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zu
         const fav_id = ID_CARD_FAV_BASE + @as(u32, @intCast(midx));
         const in_use = active_path != null and std.mem.eql(u8, active_path.?, item.path);
         const fav = st.isFavorite(item.id);
-        ui.rectBorder(rect, 10, theme.rgba(0x121520, if (ui.isHovered(cid) or ui.isHovered(fav_id)) 0.96 else 0.85), if (in_use) theme.rgba(0x72e6aa, 0.7) else theme.rgba(0xffffff, 0.08), 1.0);
+        const hov = ui.isHovered(cid) or ui.isHovered(fav_id);
+        const vis_idx: u32 = @intCast(i - range.first);
+        const card_tag = CARD_TAG_BASE + @as(zui.Tag, @intCast(@as(u32, @backingInt(st.page)) * 64 + @min(vis_idx, 47)));
+        const press_tag = CARD_PRESS_BASE + @as(zui.Tag, @intCast(@as(u32, @backingInt(st.page)) * 64 + @min(vis_idx, 47)));
+        if (st.prefs.animations) {
+            ui.scene.push(card_tag, .{});
+            ui.scene.push(press_tag, .{});
+        }
+        ui.rectBorder(rect, 10, theme.rgba(0x121520, if (hov) 0.96 else 0.85), if (in_use) theme.rgba(0x72e6aa, 0.7) else theme.rgba(0xffffff, 0.08), 1.0);
         var kb: [512]u8 = undefined;
         const tk = formatThumbKey(item.id, 0, &kb);
         const tr: zui.Rect = .{ .x = rect.x + 8, .y = rect.y + 4, .w = 104, .h = 64 };
@@ -674,6 +823,11 @@ fn buildListWall(ui: *Ui, st: *AppState, worker: *ipc_worker.IpcWorker, wall: zu
         ui.rectFill(fr, 13, theme.rgba(0x1c202e, if (ui.isHovered(fav_id)) 0.95 else 0.72));
         ui.label(fr, if (fav) "★" else "☆", 12.0, .bold, .center, if (fav) theme.rgba(0xffd166, 1.0) else theme.rgba(0xc8d2e8, 0.85));
         ui.registerHit(fav_id, "fav_star", st.t("收藏", "Favorite"), fr);
+        if (st.prefs.animations) {
+            ui.scene.pop();
+            ui.scene.pop();
+        }
+        animateCard(ui, st, card_tag, press_tag, vis_idx, midx, hov, previous_hover, hover_changed, now_ns);
     }
     for ([_]bool{ true, false }) |overscan_pass| {
         var ri = vis_items.len;
@@ -1431,7 +1585,13 @@ fn buildAboutPage(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u64)
     ui.drawScrollbar(.about, sc, st.scrollbar_drag_slot == .about);
 }
 
-fn buildTelemetryPopover(ui: *Ui, st: *const AppState, cx: f32) void {
+fn buildTelemetryPopover(ui: *Ui, st: *AppState, cx: f32, now_ns: u64) void {
+    const start_ns = layerStart(st, .telemetry, true, now_ns);
+    if (st.prefs.animations) ui.scene.push(TELEMETRY_TAG, .{ .exit = exitFade(140) });
+    defer if (st.prefs.animations) {
+        ui.scene.pop();
+        overlayEnter(ui, st, TELEMETRY_TAG, start_ns, 0, -6, 190);
+    };
     const r: zui.Rect = .{ .x = cx + 130, .y = 48, .w = 310, .h = 166 };
     ui.registerHit(ID_MODAL_BACKDROP, "popover", "telemetry", r);
     ui.scene.item(0, .{ .shadow = .{ .rect = r, .radii = @splat(10), .shadow = .{ .color = theme.rgba(0x000000, 0.5), .offset = .{ 0, 8 }, .blur = 20, .spread = 0 } } });
@@ -1464,7 +1624,7 @@ fn buildTelemetryPopover(ui: *Ui, st: *const AppState, cx: f32) void {
     ui.label(.{ .x = r.x + 14, .y = r.y + 138, .w = r.w - 28, .h = 18 }, if (st.prefs.liquid_glass) st.t("材质：zui-kit 液态玻璃折射（已开启）", "Material: zui-kit Liquid Glass (On)") else st.t("材质：纯色平面回退", "Material: Solid fallback (Off)"), 11.0, .regular, .start, theme.Palette.textMuted());
 }
 
-fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
+fn buildDropdownPopover(ui: *Ui, st: *AppState, w: f32, h: f32, now_ns: u64) void {
     var labels: [16][]const u8 = undefined;
     var count: usize = 0;
     var selected: usize = 0;
@@ -1617,6 +1777,8 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
         else => return,
     }
     if (count == 0) return;
+    const start_ns = layerStart(st, .dropdown, true, now_ns);
+    if (st.prefs.animations) ui.scene.push(DROPDOWN_TAG, .{ .exit = exitFade(120) });
     ui.registerHit(ID_MODAL_BACKDROP, "scrim", st.t("关闭下拉菜单", "Close dropdown"), .{ .x = 0, .y = 0, .w = w, .h = h });
     const row_h: f32 = 32.0;
     const mw: f32 = @min(w - 16.0, @max(st.dd_w, 168.0));
@@ -1629,6 +1791,10 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     else
         above_y;
     const r: zui.Rect = .{ .x = mx, .y = my, .w = mw, .h = mh };
+    defer if (st.prefs.animations) {
+        ui.scene.pop();
+        overlayEnter(ui, st, DROPDOWN_TAG, start_ns, 0, if (my == above_y) 6 else -6, 180);
+    };
     ui.scene.item(0, .{ .shadow = .{ .rect = r, .radii = @splat(10), .shadow = .{ .color = theme.rgba(0x000000, 0.55), .offset = .{ 0, 8 }, .blur = 22, .spread = 0 } } });
     ui.liquidGlass(r, 10, theme.rgba(0x141726, 0.36), 0.32, 0.0, theme.rgba(0xffffff, 0.16));
     for (0..count) |i| {
@@ -1649,9 +1815,15 @@ fn buildDropdownPopover(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     }
 }
 
-fn buildContextMenu(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
+fn buildContextMenu(ui: *Ui, st: *AppState, w: f32, h: f32, now_ns: u64) void {
     const idx = st.ctx_menu_idx orelse return;
     if (idx >= st.media.items.len) return;
+    const start_ns = layerStart(st, .context_menu, true, now_ns);
+    if (st.prefs.animations) ui.scene.push(CONTEXT_TAG, .{ .exit = exitFade(120) });
+    defer if (st.prefs.animations) {
+        ui.scene.pop();
+        overlayEnter(ui, st, CONTEXT_TAG, start_ns, 0, -4, 180);
+    };
     const item = &st.media.items[idx];
     ui.registerHit(ID_MODAL_BACKDROP, "scrim", st.t("关闭菜单", "Close menu"), .{ .x = 0, .y = 0, .w = w, .h = h });
     const mw: f32 = 224;
@@ -1677,7 +1849,13 @@ fn buildContextMenu(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     }
 }
 
-fn buildNoticeBar(ui: *Ui, st: *const AppState, cx: f32, cw: f32, h: f32) void {
+fn buildNoticeBar(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, now_ns: u64) void {
+    const start_ns = layerStart(st, .notice, true, now_ns);
+    if (st.prefs.animations) ui.scene.push(NOTICE_TAG, .{ .exit = exitFade(150) });
+    defer if (st.prefs.animations) {
+        ui.scene.pop();
+        overlayEnter(ui, st, NOTICE_TAG, start_ns, 0, 10, 220);
+    };
     const r: zui.Rect = .{ .x = cx, .y = h - 42, .w = cw, .h = 42 };
     ui.rectFill(r, 0, theme.rgba(0x28131a, 0.94));
     ui.divider(cx, h - 42, cw, 1, theme.rgba(0xe05561, 0.45));
@@ -1695,9 +1873,9 @@ fn buildNoticeBar(ui: *Ui, st: *const AppState, cx: f32, cw: f32, h: f32) void {
     ui.registerHit(ID_NOTICE_CLOSE, "icon_btn", st.t("关闭提示", "Dismiss"), cr);
 }
 
-fn buildConfirmDeletePlaylistModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
-    ui.rectFill(.{ .x = 0, .y = 0, .w = w, .h = h }, 0, theme.rgba(0x05070c, 0.58));
-    ui.registerHit(ID_MODAL_CLOSE, "scrim", st.t("取消删除", "Cancel delete"), .{ .x = 0, .y = 0, .w = w, .h = h });
+fn buildConfirmDeletePlaylistModal(ui: *Ui, st: *AppState, w: f32, h: f32, now_ns: u64) void {
+    const enter_ns = modalBegin(ui, st, .confirm, w, h, now_ns, st.t("取消删除", "Cancel delete"));
+    defer modalEnd(ui, st, .confirm, enter_ns);
     const mw: f32 = 380;
     const mh: f32 = 176;
     const mx = (w - mw) * 0.5;
@@ -1721,9 +1899,9 @@ fn buildConfirmDeletePlaylistModal(ui: *Ui, st: *const AppState, w: f32, h: f32)
     ui.registerHit(ID_PL_CONFIRM_DELETE, "danger_button", st.t("确认删除", "Confirm delete"), del_r);
 }
 
-fn buildAboutModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
-    ui.rectFill(.{ .x = 0, .y = 0, .w = w, .h = h }, 0, theme.rgba(0x05070c, 0.58));
-    ui.registerHit(ID_MODAL_CLOSE, "scrim", st.t("关闭关于", "Close about"), .{ .x = 0, .y = 0, .w = w, .h = h });
+fn buildAboutModal(ui: *Ui, st: *AppState, w: f32, h: f32, now_ns: u64) void {
+    const enter_ns = modalBegin(ui, st, .about, w, h, now_ns, st.t("关闭关于", "Close about"));
+    defer modalEnd(ui, st, .about, enter_ns);
     const mw: f32 = 430;
     const mh: f32 = 340;
     const mx = (w - mw) * 0.5;
@@ -1754,16 +1932,22 @@ fn drawSettingsTextRow(ui: *Ui, st: *AppState, field: state_mod.FocusedField, ti
     ui.registerHit(id, "text_input", title, r);
 }
 
-fn buildToast(ui: *Ui, cx: f32, cw: f32, h: f32, msg: []const u8) void {
+fn buildToast(ui: *Ui, st: *AppState, cx: f32, cw: f32, h: f32, msg: []const u8, now_ns: u64) void {
+    const start_ns = layerStart(st, .toast, true, now_ns);
+    if (st.prefs.animations) ui.scene.push(TOAST_TAG, .{ .exit = exitFade(160) });
+    defer if (st.prefs.animations) {
+        ui.scene.pop();
+        overlayEnter(ui, st, TOAST_TAG, start_ns, 0, 12, 240);
+    };
     const tw: f32 = 380;
     const r: zui.Rect = .{ .x = cx + (cw - tw) * 0.5, .y = h - 64, .w = tw, .h = 38 };
     ui.liquidGlass(r, 19, theme.rgba(0x1b2030, 0.38), 0.35, 0.0, theme.rgba(0xffffff, 0.18));
     ui.label(r, msg, 12.5, .medium, .center, theme.Palette.textPrimary());
 }
 
-fn buildShortcutsModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
-    ui.rectFill(.{ .x = 0, .y = 0, .w = w, .h = h }, 0, theme.rgba(0x05070c, 0.58));
-    ui.registerHit(ID_MODAL_CLOSE, "scrim", st.t("关闭快捷键", "Close shortcuts"), .{ .x = 0, .y = 0, .w = w, .h = h });
+fn buildShortcutsModal(ui: *Ui, st: *AppState, w: f32, h: f32, now_ns: u64) void {
+    const enter_ns = modalBegin(ui, st, .shortcuts, w, h, now_ns, st.t("关闭快捷键", "Close shortcuts"));
+    defer modalEnd(ui, st, .shortcuts, enter_ns);
     const mw: f32 = 520;
     const mh: f32 = 520;
     const mx = (w - mw) * 0.5;
@@ -1798,9 +1982,9 @@ fn buildShortcutsModal(ui: *Ui, st: *const AppState, w: f32, h: f32) void {
     }
 }
 
-fn buildCommandPalette(ui: *Ui, st: *AppState, w: f32, h: f32) void {
-    ui.rectFill(.{ .x = 0, .y = 0, .w = w, .h = h }, 0, theme.rgba(0x05070c, 0.48));
-    ui.registerHit(ID_MODAL_CLOSE, "scrim", st.t("关闭命令面板", "Close command palette"), .{ .x = 0, .y = 0, .w = w, .h = h });
+fn buildCommandPalette(ui: *Ui, st: *AppState, w: f32, h: f32, now_ns: u64) void {
+    const enter_ns = modalBegin(ui, st, .palette, w, h, now_ns, st.t("关闭命令面板", "Close command palette"));
+    defer modalEnd(ui, st, .palette, enter_ns);
 
     var entries: [8]state_mod.PaletteEntry = undefined;
     var q_buf: [256]u8 = undefined;

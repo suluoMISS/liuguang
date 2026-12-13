@@ -271,6 +271,9 @@ pub const AppState = struct {
     hover_card_idx: ?usize = null,
     anim_page: Page = .library,
     anim_enter_ns: u64 = 0,
+    // Stable per-layer clocks: a dirty rebuild must not restart an entrance.
+    anim_layer_start_ns: [10]u64 = @splat(0),
+    anim_view_grid: bool = true,
     hover_anim_idx: ?usize = null,
     hover_anim_ns: u64 = 0,
     press_anim_idx: ?usize = null,
@@ -357,6 +360,8 @@ pub const AppState = struct {
             .prefs = prefs,
             .pal = .{ .frosted = prefs.frosted_glass },
         };
+        st.anim_page = st.page;
+        st.anim_view_grid = std.mem.eql(u8, st.prefs.view, "grid");
         if (st.config.outputs.items.len > 0) {
             const o = st.config.outputs.items[0];
             st.fit = o.fit;
