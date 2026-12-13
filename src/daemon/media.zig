@@ -497,7 +497,31 @@ fn applyPaperFilterBgr0(mem: []u8, w: u32, h: u32, stride: u32, fp: cfg.PaperPar
     }
 }
 
-pub fn decodeImageToShm(_: std.mem.Allocator, path: []const u8, max_w: u32, max_h: u32, fp: cfg.PaperParams) !ShmImage {
+/// Scales BGR0 pixels in place by `brightness` via a 256-entry LUT (supports 0.1..1.5).
+pub fn applyBrightnessBgr0(mem: []u8, w: u32, h: u32, stride: u32, brightness: f32) void {
+    const b = std.math.clamp(brightness, @as(f32, @floatCast(cfg.MIN_BRIGHTNESS)), @as(f32, @floatCast(cfg.MAX_BRIGHTNESS)));
+    if (@abs(b - 1.0) <= 0.003 or w == 0 or h == 0) return;
+    const total: usize = @as(usize, stride) * h;
+    if (total > mem.len or stride < w * 4) return;
+    var lut: [256]u8 = undefined;
+    for (0..256) |i| {
+        const v = std.math.clamp((@as(f32, @floatFromInt(i)) / 255.0) * b, 0.0, 1.0);
+        lut[i] = @intFromFloat(@round(v * 255.0));
+    }
+    var y: u32 = 0;
+    while (y < h) : (y += 1) {
+        const row = mem[@as(usize, y) * stride ..][0 .. @as(usize, w) * 4];
+        var x: u32 = 0;
+        while (x < w) : (x += 1) {
+            const o = @as(usize, x) * 4;
+            row[o + 0] = lut[row[o + 0]];
+            row[o + 1] = lut[row[o + 1]];
+            row[o + 2] = lut[row[o + 2]];
+        }
+    }
+}
+
+pub fn decodeImageToShm(_: std.mem.Allocator, path: []const u8, max_w: u32, max_h: u32, fp: cfg.PaperParams, brightness: f32) !ShmImage {
     const ff = ensureFfmpeg() orelse return error.ImageOpen;
     var zbuf: [4096]u8 = undefined;
     const z = try @import("core").pathguard.toZ(&zbuf, path);
@@ -556,6 +580,7 @@ pub fn decodeImageToShm(_: std.mem.Allocator, path: []const u8, max_w: u32, max_
     var dst_lines = [4]c_int{ @intCast(stride), 0, 0, 0 };
     _ = ff.sws_scale(sws, @ptrCast(&frame.*.data), &frame.*.linesize, 0, frame.*.height, @ptrCast(&dst_data), &dst_lines);
     applyPaperFilterBgr0(shm.mem, dst_w, dst_h, stride, fp);
+    applyBrightnessBgr0(shm.mem, dst_w, dst_h, stride, brightness);
     return .{ .fd = shm.fd, .width = dst_w, .height = dst_h, .stride = stride, .size = size };
 }
 fn selectHwFmt(comptime want: c.enum_AVPixelFormat) fn (?*c.AVCodecContext, [*c]const c.enum_AVPixelFormat) callconv(.c) c.enum_AVPixelFormat {
@@ -689,6 +714,7 @@ const FfmpegVideo = struct {
     hw_mode: HwMode = .sw,
     fp: cfg.PaperParams = .{},
     fp_seed: u32 = 0,
+    brightness: f32 = 1.0,
     rgb_policy: vaapi.RgbPolicy = .auto,
     force_rgb_compositor: bool = false,
     latch_vpp_rgb: bool = false,
@@ -923,7 +949,7 @@ const FfmpegVideo = struct {
                                 if (fc_hw.lock_frame) |lf| lf(fc, vkf);
                                 const cw: u32 = if (fc.width > 0) @intCast(fc.width) else vw;
                                 const ch: u32 = if (fc.height > 0) @intCast(fc.height) else vh;
-                                const push = vk_video.makePushParams(vw, vh, cw, ch, self.is_full_range, self.matrix_coeffs, self.fp, self.fp_seed);
+                                const push = vk_video.makePushParams(vw, vh, cw, ch, self.is_full_range, self.matrix_coeffs, self.fp, self.fp_seed, self.brightness);
                                 self.fp_seed += 1;
                                 const conv = pool.convertAvVkFrame(vkf, &push, busy_mask);
                                 if (fc_hw.unlock_frame) |uf| uf(fc, vkf);
@@ -1030,6 +1056,7 @@ const FfmpegVideo = struct {
         var dst_data = [4]?[*]u8{ shm.mem.ptr, null, null, null };
         var dst_lines = [4]c_int{ @intCast(stride), 0, 0, 0 };
         _ = self.ff.sws_scale(sws, @ptrCast(&frame.*.data), &frame.*.linesize, 0, frame.*.height, @ptrCast(&dst_data), &dst_lines);
+        applyBrightnessBgr0(shm.mem, w, h, stride, self.brightness);
         return .{ .fd = shm.fd, .width = w, .height = h, .stride = stride, .size = size };
     }
 };
@@ -1127,6 +1154,13 @@ pub const VideoDecoder = union(enum) {
             .ffmpeg => |*f| f.fp = fp,
         }
     }
+    pub fn setBrightness(self: *VideoDecoder, brightness: f32) void {
+        const b = std.math.clamp(brightness, @as(f32, @floatCast(cfg.MIN_BRIGHTNESS)), @as(f32, @floatCast(cfg.MAX_BRIGHTNESS)));
+        switch (self.*) {
+            .vk_h264 => |d| d.brightness = b,
+            .ffmpeg => |*f| f.brightness = b,
+        }
+    }
 
     /// True when an active paper filter cannot be applied on this decode path
     /// (only the Vulkan paths run the shader; everything else is bypassed).
@@ -1218,4 +1252,16 @@ test "hardware backend ordering and vulkan env parsing" {
     try std.testing.expectEqual([3]HwMode{ .vaapi, .vulkan, .cuda }, hwBackendOrder("vaapi", 0x10de, false));
     try std.testing.expectEqual([3]HwMode{ .vaapi, .vulkan, .cuda }, hwBackendOrder("vaapi", 0x10de, true));
     try std.testing.expectEqual([3]HwMode{ .cuda, .vulkan, .vaapi }, hwBackendOrder("nvdec", 0x8086, false));
+}
+test "applyBrightnessBgr0 dims, preserves identity, and clamps boost at 255" {
+    var px = [_]u8{ 100, 200, 255, 0xff, 40, 80, 120, 0xaa };
+    applyBrightnessBgr0(&px, 2, 1, 8, 1.0);
+    try std.testing.expectEqualSlices(u8, &.{ 100, 200, 255, 0xff, 40, 80, 120, 0xaa }, &px);
+
+    applyBrightnessBgr0(&px, 2, 1, 8, 0.5);
+    try std.testing.expectEqualSlices(u8, &.{ 50, 100, 128, 0xff, 20, 40, 60, 0xaa }, &px);
+
+    var boost = [_]u8{ 100, 200, 250, 0xff };
+    applyBrightnessBgr0(&boost, 1, 1, 4, 1.5);
+    try std.testing.expectEqualSlices(u8, &.{ 150, 255, 255, 0xff }, &boost);
 }

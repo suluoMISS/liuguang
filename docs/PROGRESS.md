@@ -9,11 +9,16 @@
 | **v0.4.0** | 全面迁移至纯 Zig 0.17.1 + ZUI/Vulkan 1.3 与零拷贝 Vulkan Video 重写 | 已发布（Tag `v0.4.0`） |
 | **v0.4.1** | **设置实时生效、VA-API 节点下拉与解码重开、Wayland 层级热切换与并发 `show` CLI** | 已发布（Tag `v0.4.1`） |
 | **v0.4.2** | **纸质滤镜（宣纸/棉纸/细颗粒）、GUI 界面动画与安全加固** | 已发布（Tag `v0.4.2`） |
-| **v0.4.3（当前）** | **GUI 全量切换动效体系打磨与 ZUI 首帧入场修复** | **已发布并验证通过**（Arch/DEB/RPM/源码与二进制 tarball 全量资产同发） |
+| **v0.4.3（当前）** | **亮度调节全路径修复（0.1–1.5）、GUI 全量切换动效体系打磨与 ZUI 首帧入场修复** | **已发布并验证通过**（Arch/DEB/RPM/源码与二进制 tarball 全量资产同发） |
 
 ---
 
 ## v0.4.3 更新清单
+
+- **壁纸亮度调节全路径修复（`0.1..=1.5`）**：
+  - 修复仅依赖 `wp_alpha_modifier_v1` 导致在无该协议的 Wayland 合成器（如 `niri`）上亮度调节完全失效，以及全平台 `> 1.0`（105%–150%）增亮被 `[0, 1]` 夹断的问题。
+  - 在 `nv12_bgra.comp`（SPIR-V 计算着色器，104 字节 `PushParams`）与 `media.zig`（256 项 LUT `applyBrightnessBgr0`）直接实现 `0.1..=1.5` 像素级亮度缩放，覆盖 Vulkan Video（`VkH264Decoder` 与 FFmpeg Vulkan）、FFmpeg 软解 / CUDA、静态图片、`liuguang show` 及 DRM/KMS。
+  - 在 `wayland.zig` 增加 `pixel_brightness_applied` 追踪避免与 `wp_alpha_modifier_v1` / DRM `pl_alpha` 双重压暗；对于无 `wp_alpha_modifier_v1` 合成器下的 VA-API 直通 DMA-BUF，补充 1×1 `ARGB8888` 零开销遮罩子面实现 `< 1.0` 压暗兜底；修复静态图在 `set_output_transform` 调整亮度时未重渲染及重复触发转场的问题。
 
 - **GUI 动效语言统一与重塑**：
   - **页面转场**：按导航方向执行 18px 横向滑移与轻微纵向补偿，配合每页独立 Tag 实现旧页面同步淡出与新页面淡入，顶栏标题/副标题随之错峰过渡。

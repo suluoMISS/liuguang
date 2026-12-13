@@ -185,6 +185,7 @@ install -d %{buildroot}/srv/wallpapers/videos
 
 %changelog
 * Sun Dec 13 2026 Liuguang Maintainers <maintainers@liuguang.invalid> - 0.4.3-1
+- Fix wallpaper brightness control (0.1..1.5) across compositors without wp_alpha_modifier_v1 (such as niri), support >1.0 boost in nv12_bgra.comp and CPU LUT, add 1x1 dim subsurface fallback for VA-API DMA-BUF, and re-render static images on transform updates without triggering transitions
 - Refine GUI motion system: directional page transitions with outgoing dissolve, spring-damped sidebar indicator glide, staggered card entrances, bidirectional hover/press feedback, and slide/fade overlays with persistent layer clocks
 - Fix ZUI Scene.known() so newly pushed groups accept entrance animations on their very first build frame before finish()
 - Sync Flake, Arch .SRCINFO, packaging metadata, and bilingual documentation; remove leftover local metadata

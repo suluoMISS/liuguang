@@ -937,9 +937,8 @@ pub const DrmHost = struct {
             pl_cnt += 1;
         }
         if (out.props.pl_alpha != 0) {
-            const b_clamped = std.math.clamp(out.transform.brightness, 0.1, 1.0);
             pids[p_idx] = out.props.pl_alpha;
-            pvals[p_idx] = @intFromFloat(@round(b_clamped * 65535.0));
+            pvals[p_idx] = 65535;
             p_idx += 1;
             pl_cnt += 1;
         }

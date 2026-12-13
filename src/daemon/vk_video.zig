@@ -313,6 +313,7 @@ pub const PushParams = extern struct {
     lift: f32 = 0.0,
     seed: u32 = 0,
     fiber_aniso: f32 = 1.0,
+    brightness: f32 = 1.0,
 };
 pub fn applyPaperFilter(p: *PushParams, fp: cfg.PaperParams, seed: u32) void {
     p.tint_r = fp.tint_r;
@@ -330,7 +331,7 @@ pub fn applyPaperFilter(p: *PushParams, fp: cfg.PaperParams, seed: u32) void {
     p.seed = seed;
     p.fiber_aniso = fp.fiber_aniso;
 }
-pub fn makePushParams(vis_w: u32, vis_h: u32, coded_w: u32, coded_h: u32, full: bool, mc: u16, fp: cfg.PaperParams, seed: u32) PushParams {
+pub fn makePushParams(vis_w: u32, vis_h: u32, coded_w: u32, coded_h: u32, full: bool, mc: u16, fp: cfg.PaperParams, seed: u32, brightness: f32) PushParams {
     const is_sd = vis_w < 1280 and vis_h < 720;
     const eff_mc: u16 = if (mc == 2) (if (is_sd) 6 else 1) else mc;
     const coeffs: [4]f32 = if (eff_mc == 5 or eff_mc == 6) .{ 1.4020, 0.344136, 0.714136, 1.7720 } else if (eff_mc == 9 or eff_mc == 10) .{ 1.4746, 0.164553, 0.571353, 1.8814 } else .{ 1.5748, 0.187324, 0.468124, 1.8556 };
@@ -360,6 +361,7 @@ pub fn makePushParams(vis_w: u32, vis_h: u32, coded_w: u32, coded_h: u32, full: 
         .lift = fp.lift,
         .seed = seed,
         .fiber_aniso = fp.fiber_aniso,
+        .brightness = std.math.clamp(brightness, @as(f32, @floatCast(cfg.MIN_BRIGHTNESS)), @as(f32, @floatCast(cfg.MAX_BRIGHTNESS))),
     };
 }
 pub const ExportSlotInfo = struct {
@@ -1425,6 +1427,7 @@ pub const VkH264Decoder = struct {
     push: PushParams = undefined,
     fp: cfg.PaperParams = .{},
     fp_seed: u32 = 0,
+    brightness: f32 = 1.0,
 
     pub fn open(gpa: std.mem.Allocator, path: []const u8, vk: *VkVideoContext, fps_limit: u32) !*VkH264Decoder {
         return openWithHints(gpa, path, vk, fps_limit, .{});
@@ -1469,7 +1472,7 @@ pub const VkH264Decoder = struct {
             .coded_w = sps.coded_w,
             .coded_h = sps.coded_h,
             .frame_interval_ns = @max(@as(u64, @intFromFloat(@as(f64, std.time.ns_per_s) / fps)), 4 * std.time.ns_per_ms),
-            .push = makePushParams(vw, vh, sps.coded_w, sps.coded_h, full, mc, .{}, 0),
+            .push = makePushParams(vw, vh, sps.coded_w, sps.coded_h, full, mc, .{}, 0, 1.0),
         };
         errdefer self.destroyResources();
         try self.initSession(hints);
@@ -1876,6 +1879,7 @@ pub const VkH264Decoder = struct {
             while (self.reorderCount() < self.dst_layers) if (!try self.decodeNextPacket()) break;
             if (self.popMinReorder()) |item| {
                 applyPaperFilter(&self.push, self.fp, self.fp_seed);
+                self.push.brightness = std.math.clamp(self.brightness, @as(f32, @floatCast(cfg.MIN_BRIGHTNESS)), @as(f32, @floatCast(cfg.MAX_BRIGHTNESS)));
                 self.fp_seed += 1;
                 const info = if (self.use_coincide) blk: {
                     try self.transitionDecSlotToGeneral(item.dst_layer);
@@ -2020,4 +2024,12 @@ test "vk_video decodes real wallpapers cleanly including staging-copy & lazy 3-s
             @memcpy(prev_px, px);
         }
     }
+}
+
+test "PushParams carries brightness at 104-byte push-constant layout" {
+    try std.testing.expectEqual(@as(usize, 104), @sizeOf(PushParams));
+    const p = makePushParams(1920, 1080, 1920, 1088, false, 1, .{}, 7, 1.35);
+    try std.testing.expectApproxEqAbs(@as(f32, 1.35), p.brightness, 1e-5);
+    const p_clamped = makePushParams(1920, 1080, 1920, 1088, false, 1, .{}, 0, 0.01);
+    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(cfg.MIN_BRIGHTNESS)), p_clamped.brightness, 1e-5);
 }

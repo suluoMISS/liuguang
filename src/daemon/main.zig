@@ -851,7 +851,7 @@ const Daemon = struct {
                 const ch = &self.channels.items[ci];
                 var ok = false;
                 if (ch.mediaPath()) |mp| {
-                    if (media.decodeImageToShm(self.gpa, mp, 2560, 1600, cfg.paperParamsFor(ch.transform.paper_filter, ch.transform.filter_intensity))) |img| {
+                    if (media.decodeImageToShm(self.gpa, mp, 2560, 1600, cfg.paperParamsFor(ch.transform.paper_filter, ch.transform.filter_intensity), @floatCast(ch.transform.brightness))) |img| {
                         ok = self.presentPauseImage(ch, img);
                     } else |_| {}
                 }
@@ -907,6 +907,7 @@ const Daemon = struct {
             };
             const dec = &ch.decoder.?;
             dec.setPaperFilter(cfg.paperParamsFor(ch.transform.paper_filter, ch.transform.filter_intensity));
+            dec.setBrightness(@floatCast(ch.transform.brightness));
             const busy: u8 = if (ch.wl_out) |wo| wo.busyMask() else 0;
             const frame = dec.nextFrame(busy) catch |err| {
                 if (err == error.EndOfStream) {
@@ -1259,7 +1260,7 @@ const Daemon = struct {
         const same_media = if (ch.mediaPath()) |old| std.mem.eql(u8, old, canon) else false;
         if (kind == .image) {
             if (!self.headless) {
-                var img = try media.decodeImageToShm(self.gpa, canon, 3840, 2160, cfg.paperParamsFor(ch.transform.paper_filter, ch.transform.filter_intensity));
+                var img = try media.decodeImageToShm(self.gpa, canon, 3840, 2160, cfg.paperParamsFor(ch.transform.paper_filter, ch.transform.filter_intensity), @floatCast(ch.transform.brightness));
                 var presented = false;
                 if (self.drm) |dh| {
                     defer img.deinit();
@@ -1275,13 +1276,13 @@ const Daemon = struct {
                 } else {
                     if (self.wl) |w| if (ch.wl_out) |wo| {
                         wo.transform = ch.transform;
-                        self.startChannelTransition(ch, wo);
+                        if (!same_media) self.startChannelTransition(ch, wo) else w.endTransition(wo);
                         presented = w.presentShm(wo, img);
                     };
                     if (presented) ch.recordPresentOk() else img.deinit();
                 }
             } else {
-                var img = try media.decodeImageToShm(self.gpa, canon, 1920, 1080, .{});
+                var img = try media.decodeImageToShm(self.gpa, canon, 1920, 1080, .{}, 1.0);
                 img.deinit();
                 ch.recordPresentOk();
             }
@@ -1332,6 +1333,8 @@ const Daemon = struct {
                 break :blk true;
             });
             ch.decoder = dec;
+            ch.decoder.?.setPaperFilter(cfg.paperParamsFor(ch.transform.paper_filter, ch.transform.filter_intensity));
+            ch.decoder.?.setBrightness(@floatCast(ch.transform.brightness));
             ch.using_transcode_cache = used_cache;
             ch.next_frame_ns = loop.monoNs();
             if (ch.drm_out) |dout| dout.transform = ch.transform;
@@ -2208,6 +2211,7 @@ const Daemon = struct {
                         if (ju.getOptFloat(ps, "offset_x")) |v| ch.transform.offset_x = v;
                         if (ju.getOptFloat(ps, "offset_y")) |v| ch.transform.offset_y = v;
                         if (parseOptRotation(ps, "rotation")) |r| ch.transform.rotation = r;
+                        const bri_changed = ps.get("brightness") != null;
                         if (ju.getOptFloat(ps, "brightness")) |b| ch.transform.brightness = b;
                         const paper_changed = ps.get("paper_filter") != null or ps.get("filter_intensity") != null;
                         if (ju.getOptStr(ps, "paper_filter")) |pf| if (cfg.PaperFilter.parse(pf)) |v| {
@@ -2220,11 +2224,8 @@ const Daemon = struct {
                         }
                         if (ch.drm_out) |dout| {
                             dout.transform = ch.transform;
-                            if (ch.kind == .image) if (ch.mediaPath()) |p| {
-                                d.setChannelMedia(ch, p, null) catch {};
-                            };
                         }
-                        if (paper_changed and ch.kind == .image and ch.drm_out == null) {
+                        if (ch.kind == .image and (ch.drm_out != null or paper_changed or bri_changed)) {
                             if (ch.mediaPath()) |p| d.setChannelMedia(ch, p, null) catch {};
                         }
                         if (d.config.upsertOutput(d.gpa, ch.outputName())) |oc| {
@@ -3484,7 +3485,7 @@ fn runShow(
         defer dh.deinit();
         const out = dh.findOutput(out_name) orelse return 1;
         out.transform = tr;
-        var img = media.decodeImageToShm(gpa, media_path, 3840, 2160, cfg.paperParamsFor(tr.paper_filter, tr.filter_intensity)) catch return 1;
+        var img = media.decodeImageToShm(gpa, media_path, 3840, 2160, cfg.paperParamsFor(tr.paper_filter, tr.filter_intensity), @floatCast(tr.brightness)) catch return 1;
         defer img.deinit();
         Daemon.presentShmToDrm(dh, out, img) catch return 1;
         var lp = loop.Loop.init() catch return 1;
@@ -3531,7 +3532,7 @@ fn runShow(
         _ = linux.close(frame_tfd);
     };
     if (kind == .image) {
-        var img = media.decodeImageToShm(gpa, media_path, 3840, 2160, cfg.paperParamsFor(tr.paper_filter, tr.filter_intensity)) catch return 1;
+        var img = media.decodeImageToShm(gpa, media_path, 3840, 2160, cfg.paperParamsFor(tr.paper_filter, tr.filter_intensity), @floatCast(tr.brightness)) catch return 1;
         defer img.deinit();
         for (targets[0..n_targets]) |o| {
             const cp = dupShmImage(img) orelse continue;
@@ -3548,6 +3549,7 @@ fn runShow(
         var dec = media.VideoDecoder.open(gpa, media_path, &vk, &va, fps_lim, true, rgb_p, Daemon.compositorNeedsRgb(env), allow_vk, true, pref, wl.dmabufHints()) catch return 1;
         dec.setLoopOnEof(true);
         dec.setPaperFilter(cfg.paperParamsFor(tr.paper_filter, tr.filter_intensity));
+        dec.setBrightness(@floatCast(tr.brightness));
         vdec = dec;
         if (frame_tfd >= 0) {
             lp.add(frame_tfd, linux.EPOLL.IN, 3) catch {};

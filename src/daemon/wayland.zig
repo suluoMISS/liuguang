@@ -60,6 +60,13 @@ pub const WlOutput = struct {
     prev_obj: ?*c.wl_subsurface = null,
     prev_viewport: ?*c.wp_viewport = null,
     prev_alpha: ?*c.wp_alpha_modifier_surface_v1 = null,
+    dim_surface: ?*c.wl_surface = null,
+    dim_obj: ?*c.wl_subsurface = null,
+    dim_viewport: ?*c.wp_viewport = null,
+    dim_alpha: i16 = -1,
+    dim_w: i32 = 0,
+    dim_h: i32 = 0,
+    pixel_brightness_applied: bool = false,
     parent: *WaylandHost = undefined,
     src_w: u32 = 0,
     src_h: u32 = 0,
@@ -241,6 +248,9 @@ pub const WaylandHost = struct {
         }
         for (self.toplevels.items) |tr| tr.removeOutput(out.wl_output);
         self.clearPersistentBuffers(out);
+        if (out.dim_viewport) |p| c.wp_viewport_destroy(p);
+        if (out.dim_obj) |p| c.wl_subsurface_destroy(p);
+        if (out.dim_surface) |p| c.wl_surface_destroy(p);
         if (out.prev_alpha) |p| c.wp_alpha_modifier_surface_v1_destroy(p);
         if (out.prev_viewport) |p| c.wp_viewport_destroy(p);
         if (out.prev_obj) |p| c.wl_subsurface_destroy(p);
@@ -412,6 +422,19 @@ pub const WaylandHost = struct {
                 if (self.viewporter) |vp| out.sub_viewport = c.wp_viewporter_get_viewport(vp, sub_s);
                 if (self.alpha_mgr) |am| out.sub_alpha = c.wp_alpha_modifier_v1_get_surface(am, sub_s);
             }
+            if (c.wl_compositor_create_surface(comp)) |dim_s| {
+                out.dim_surface = dim_s;
+                if (c.wl_compositor_create_region(comp)) |reg| {
+                    c.wl_surface_set_input_region(dim_s, reg);
+                    c.wl_region_destroy(reg);
+                }
+                if (c.wl_subcompositor_get_subsurface(subc, dim_s, surf)) |do| {
+                    out.dim_obj = do;
+                    c.wl_subsurface_set_desync(do);
+                    if (out.sub_surface) |ss| c.wl_subsurface_place_above(do, ss);
+                }
+                if (self.viewporter) |vp| out.dim_viewport = c.wp_viewporter_get_viewport(vp, dim_s);
+            }
         }
         c.wl_surface_commit(surf);
     }
@@ -426,6 +449,7 @@ pub const WaylandHost = struct {
             std.mem.swap(?*c.wp_alpha_modifier_surface_v1, &out.sub_alpha, &out.prev_alpha);
             if (out.sub_obj != null and out.prev_surface != null) {
                 c.wl_subsurface_place_above(out.sub_obj.?, out.prev_surface.?);
+                if (out.dim_obj) |do| if (out.sub_surface) |ss| c.wl_subsurface_place_above(do, ss);
                 if (out.configured) if (out.parent_surface) |ps| if (out.parent_committed_w > 0) {
                     c.wl_surface_commit(ps);
                 };
@@ -595,7 +619,8 @@ pub const WaylandHost = struct {
         const src_y_fix = c.wl_fixed_from_double(base_y + std.math.clamp(src_y, 0.0, eff_sh - 1.0));
         const src_w_fix = c.wl_fixed_from_double(std.math.clamp(src_w, 1.0, eff_sw));
         const src_h_fix = c.wl_fixed_from_double(std.math.clamp(src_h, 1.0, eff_sh));
-        const mult = std.math.clamp(out.transform.brightness * fade_mult, 0.0, 1.0);
+        const alpha_bri: f64 = if (out.pixel_brightness_applied) 1.0 else out.transform.brightness;
+        const mult = std.math.clamp(alpha_bri * fade_mult, 0.0, 1.0);
         const alpha_u32: u32 = @intFromFloat(@round(mult * @as(f64, 0xffff_ffff)));
         const geom: AppliedGeom = .{
             .sub_s = sub_s,
@@ -625,9 +650,60 @@ pub const WaylandHost = struct {
             out.applied_geom = geom;
         }
         c.wl_surface_commit(sub_s);
+        self.applyDimOverlay(out);
         if (pos_changed) if (out.parent_surface) |ps| {
             c.wl_surface_commit(ps);
         };
+    }
+    fn applyDimOverlay(self: *WaylandHost, out: *WlOutput) void {
+        const ds = out.dim_surface orelse return;
+        const need_dim = !out.pixel_brightness_applied and self.alpha_mgr == null and out.transform.brightness < 0.995;
+        if (!need_dim) {
+            if (out.dim_alpha >= 0) {
+                c.wl_surface_attach(ds, null, 0, 0);
+                c.wl_surface_commit(ds);
+                out.dim_alpha = -1;
+                out.dim_w = 0;
+                out.dim_h = 0;
+            }
+            return;
+        }
+        const want_alpha: u8 = @intFromFloat(@round(std.math.clamp(1.0 - out.transform.brightness, 0.0, 0.95) * 255.0));
+        if (out.dim_alpha == @as(i16, want_alpha) and out.dim_w == out.logical_w and out.dim_h == out.logical_h) return;
+        if (out.dim_alpha != @as(i16, want_alpha)) {
+            const shm = self.shm orelse return;
+            const m = media.createMemfd(4) catch return;
+            m.mem[0] = 0;
+            m.mem[1] = 0;
+            m.mem[2] = 0;
+            m.mem[3] = want_alpha;
+            _ = linux.munmap(m.mem.ptr, m.mem.len);
+            const pool = c.wl_shm_create_pool(shm, m.fd, 4) orelse {
+                _ = linux.close(m.fd);
+                return;
+            };
+            const buf = c.wl_shm_pool_create_buffer(pool, 0, 1, 1, 4, c.WL_SHM_FORMAT_ARGB8888) orelse {
+                c.wl_shm_pool_destroy(pool);
+                _ = linux.close(m.fd);
+                return;
+            };
+            const rel = self.gpa.create(BufferRelease) catch {
+                c.wl_buffer_destroy(buf);
+                c.wl_shm_pool_destroy(pool);
+                _ = linux.close(m.fd);
+                return;
+            };
+            rel.* = .{ .gpa = self.gpa, .host = self, .buf = buf, .shm_pool = pool, .shm_fd = m.fd };
+            self.linkRelease(rel);
+            _ = c.wl_buffer_add_listener(buf, &buffer_listener, rel);
+            c.wl_surface_attach(ds, buf, 0, 0);
+            c.wl_surface_damage_buffer(ds, 0, 0, 1, 1);
+            out.dim_alpha = want_alpha;
+        }
+        if (out.dim_viewport) |dvp| c.wp_viewport_set_destination(dvp, out.logical_w, out.logical_h);
+        out.dim_w = out.logical_w;
+        out.dim_h = out.logical_h;
+        c.wl_surface_commit(ds);
     }
     pub fn clearPersistentBuffers(self: *WaylandHost, out: *WlOutput) void {
         _ = self;
@@ -691,6 +767,7 @@ pub const WaylandHost = struct {
         out.src_h = info.height;
         out.buf_w = info.width;
         out.buf_h = info.height;
+        out.pixel_brightness_applied = true;
         out.vk_busy[info.slot] = true;
         if (self.vsync_enabled) out.armFrameCallback(core.loop.monoNs());
         c.wl_surface_attach(sub_s, out.vk_bufs[info.slot].?, 0, 0);
@@ -726,6 +803,7 @@ pub const WaylandHost = struct {
         out.src_h = img.height;
         out.buf_w = img.width;
         out.buf_h = img.height;
+        out.pixel_brightness_applied = true;
         if (self.vsync_enabled) out.armFrameCallback(core.loop.monoNs());
         c.wl_surface_attach(sub_s, buf, 0, 0);
         c.wl_surface_damage_buffer(sub_s, 0, 0, @intCast(img.width), @intCast(img.height));
@@ -808,6 +886,7 @@ pub const WaylandHost = struct {
         out.src_h = visible_h;
         out.buf_w = desc.width;
         out.buf_h = desc.height;
+        out.pixel_brightness_applied = false;
         if (self.vsync_enabled) out.armFrameCallback(core.loop.monoNs());
         c.wl_surface_attach(sub_s, buf, 0, 0);
         c.wl_surface_damage_buffer(sub_s, 0, 0, @intCast(visible_w), @intCast(visible_h));

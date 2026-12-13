@@ -32,6 +32,7 @@ layout(push_constant) uniform Push {
     float lift;
     uint seed;
     float fiber_aniso;
+    float brightness;
 } pc;
 layout(set = 0, binding = 0) uniform sampler2D y_plane;
 layout(set = 0, binding = 1) uniform sampler2D uv_plane;
@@ -105,6 +106,7 @@ void main() {
         }
         col = mix(orig, col, pc.intensity);
     }
+    col *= pc.brightness;
     vec3 clamped = clamp(col, 0.0, 1.0);
     imageStore(out_img, ivec2(id), vec4(clamped, 1.0));
 }
